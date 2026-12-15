@@ -133,7 +133,7 @@ export class Roam {
         await this.queue(async () => {
           this.assertConfigured()
           await this.models.check(this.state.settings)
-          if (this.alive && this.active) await this.connect(false)
+          if (this.alive && this.active) await this.connect('background')
         })
       } catch (e) {
         this.fail(e)
@@ -150,6 +150,10 @@ export class Roam {
     this.memory.clear()
   }
   async control(op: 'connect' | 'manual' | 'start' | 'pause' | 'stop' | 'logout') {
+    const loggingIn =
+      this.phase !== 'unconfirmed' &&
+      (!this.state.account || ['login', 'confirm', 'verify', 'manualLogin'].includes(this.phase))
+    const takingOver = this.phase === 'manualLogin' || this.phase === 'manual'
     // Invalidate in-flight work before waiting for slow browser I/O.
     this.stopNow()
     const epoch = this.epoch
@@ -181,10 +185,11 @@ export class Roam {
           this.active = true
           await this.browser.release()
           if (this.browser.alive() && this.connected) await this.identify(true)
-          else await this.connect(false)
+          else await this.connect('background')
         } else {
           this.retries = 0
-          await this.connect(op === 'manual')
+          if (op === 'manual') await this.connect(loggingIn ? 'manualLogin' : 'manual')
+          else await this.connect(takingOver ? 'restoring' : 'background')
         }
       } catch (e) {
         if (epoch === this.epoch) {
@@ -202,15 +207,21 @@ export class Roam {
     if (!this.state.friends.some((f) => f.enabled && !this.state.pending[f.id]))
       throw new Notice('请先启用至少一位已确认的互关好友。')
   }
-  private async connect(manual: boolean) {
+  private async connect(mode: 'manual' | 'manualLogin' | 'background' | 'restoring') {
     const epoch = this.epoch
     this.connected = false
-    this.status('starting', '正在启动专用浏览器…')
-    await this.browser.open(this.state.directory, manual)
+    if (mode === 'restoring') this.status(mode, '正在恢复后台并核对登录账号…')
+    else this.status('starting', '正在启动专用浏览器…')
+    await this.browser.open(this.state.directory, mode === 'manual' || mode === 'manualLogin')
     if (epoch !== this.epoch) return
     this.loginSince = this.clock()
-    if (manual) {
-      this.status('manual', '请在专用窗口中完成登录或验证，然后点击「恢复后台」。')
+    if (mode === 'manualLogin') {
+      this.status(
+        mode,
+        '请在专用窗口完成登录或验证。如再次出现二维码，请在窗口内扫码。登录成功后窗口会自动关闭并恢复后台。',
+      )
+    } else if (mode === 'manual') {
+      this.status(mode, '已暂停回复。关闭专用窗口或点击「恢复后台」后，插件会重新核对账号。')
     } else {
       this.connected = true
       await this.identify(this.active)
@@ -220,6 +231,13 @@ export class Roam {
     const epoch = this.epoch
     const who = await this.browser.identity(refresh)
     if (epoch !== this.epoch) return
+    // During startup the login dialog can render before the saved profile finishes loading.
+    if (
+      this.phase === 'restoring' &&
+      (who.kind === 'login' || who.kind === 'unconfirmed') &&
+      this.clock() - this.loginSince < 6000
+    )
+      return
     if (who.kind !== 'ready') {
       if (this.phase === 'running' || this.active) {
         this.stopNow()
@@ -227,9 +245,25 @@ export class Roam {
         await this.browser.release()
         await this.save()
       }
-      if (who.kind === 'verify') this.status('verify', '请点击「打开浏览器接管」完成抖音安全验证。')
-      else {
-        this.status('login', who.qr ? '请用抖音扫码并在手机确认。' : '正在等待登录，可打开浏览器手动完成。')
+      if (who.kind === 'unconfirmed') {
+        this.status(
+          'unconfirmed',
+          '暂时无法从个人主页核对抖音号，正在自动重试。你也可以打开浏览器查看「我」页面。',
+        )
+      } else if (who.kind === 'verify') {
+        const method = who.method === 'sms' ? '短信验证' : '安全验证'
+        this.status('verify', `抖音需要${method}。请打开专用浏览器完成验证，登录成功后会自动恢复后台。`)
+      } else if (who.kind === 'confirm') {
+        if (this.phase !== 'confirm') this.loginSince = this.clock()
+        this.status(
+          'confirm',
+          who.mobile ? '已扫码，请在手机上的抖音 App 确认登录。' : '正在确认登录结果，请稍候。',
+        )
+      } else {
+        this.status(
+          'login',
+          who.qr ? '请用抖音扫码并在手机确认。' : '抖音显示了登录入口，正在获取二维码。也可以打开浏览器登录。',
+        )
         this.qr = who.qr
       }
       return
@@ -504,19 +538,36 @@ export class Roam {
       try {
         if (this.reconnectAt && this.clock() >= this.reconnectAt) {
           this.reconnectAt = 0
-          await this.connect(false)
+          await this.connect('background')
           return
         }
-        if (this.phase === 'login') {
-          if (this.clock() - this.loginSince > 180000) {
+        if (this.phase === 'manualLogin' || this.phase === 'manual') {
+          // Closing the window can race the last login check. Reopen the same profile once
+          // and let the background browser verify the account before reporting success.
+          const closed = !this.browser.alive()
+          if (!closed && (this.phase === 'manual' || !(await this.browser.loginComplete()))) return
+          if (epoch === this.epoch && this.alive) await this.connect('restoring')
+        } else if (
+          this.phase === 'login' ||
+          this.phase === 'confirm' ||
+          this.phase === 'verify' ||
+          this.phase === 'unconfirmed' ||
+          this.phase === 'restoring'
+        ) {
+          if (this.phase === 'verify') this.loginSince = this.clock()
+          else if (this.clock() - this.loginSince > 180000) {
             await this.browser.close()
-            this.status('stopped', '扫码已超时，请重新登录。')
+            if (this.phase === 'unconfirmed')
+              this.status(
+                'error',
+                '未能从个人主页核对抖音号，已停止重试。请检查网络或打开浏览器查看「我」页面。',
+              )
+            else
+              this.status('stopped', '登录超时。若扫码后还需短信或安全验证，请打开浏览器接管并在窗口内登录。')
             return
           }
           await this.identify(false)
-        } else if (this.phase === 'manual' && !this.browser.alive())
-          this.status('stopped', '接管结束，请恢复后台。')
-        else if (this.phase === 'running' && this.active) {
+        } else if (this.phase === 'running' && this.active) {
           if (!this.browser.alive()) throw new Error('closed')
           if (this.clock() - this.checked >= 60000) {
             await this.models.check(this.state.settings)

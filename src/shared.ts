@@ -51,7 +51,19 @@ export function formatReply(prefix: string, body: string) {
 }
 export type Draft = { id: string; peer: string; input: string; text: string; prefix: string; expires: number }
 export type Stats = { day: string; received: number; sent: number; calls: number; tokens: number }
-export type Phase = 'stopped' | 'starting' | 'login' | 'verify' | 'ready' | 'manual' | 'running' | 'error'
+export type Phase =
+  | 'stopped'
+  | 'starting'
+  | 'restoring'
+  | 'unconfirmed'
+  | 'login'
+  | 'confirm'
+  | 'verify'
+  | 'ready'
+  | 'manualLogin'
+  | 'manual'
+  | 'running'
+  | 'error'
 export type View = {
   phase: Phase
   note: string
@@ -69,9 +81,13 @@ export type View = {
 export const states: Record<Phase, string> = {
   stopped: '已停止',
   starting: '连接中',
-  login: '等待扫码',
+  restoring: '核对账号中',
+  unconfirmed: '账号待核对',
+  login: '等待登录',
+  confirm: '等待确认',
   verify: '需要验证',
   ready: '已暂停',
+  manualLogin: '窗口登录中',
   manual: '手动接管',
   running: '后台运行中',
   error: '运行中断',

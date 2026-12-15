@@ -85,6 +85,190 @@ async function harness(mode = 'auto', reply, send, restore) {
     },
   }
 }
+test('manual verification returns to the same background profile without starting replies', async () => {
+  let now = 0
+  let identity = { kind: 'login', qr: 'temporary-qr' }
+  const opens = []
+  const saved = []
+  const browser = {
+    async open(directory, manual) {
+      opens.push([directory, manual])
+    },
+    async identity() {
+      assert.equal(opens.at(-1)[1], false)
+      return identity
+    },
+    async loginComplete() {
+      assert.equal(opens.at(-1)[1], true)
+      return identity.kind === 'ready'
+    },
+    alive: () => true,
+    async close() {},
+  }
+  const state = initial()
+  const engine = new Roam(
+    state,
+    async (value) => saved.push(value),
+    browser,
+    {},
+    () => now,
+  )
+  await engine.control('connect')
+  assert.equal(engine.view().qr, 'temporary-qr')
+  now = 179000
+  identity = { kind: 'confirm', mobile: true }
+  await engine.tick()
+  assert.equal(engine.view().phase, 'confirm')
+  assert.match(engine.view().note, /手机/)
+  assert.equal(engine.view().qr, undefined)
+  now += 4000
+  identity = { kind: 'verify', method: 'sms' }
+  await engine.tick()
+  assert.equal(engine.view().phase, 'verify')
+  assert.match(engine.view().note, /短信验证/)
+  assert.equal(engine.view().qr, undefined)
+  assert.deepEqual(opens, [[state.directory, false]])
+  await engine.control('manual')
+  now += 200000
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manualLogin')
+  assert.match(engine.view().note, /自动关闭并恢复后台/)
+  assert.equal(opens.length, 2)
+  identity = { kind: 'ready', id: 'owner', label: '昵称' }
+  await Promise.all([engine.tick(), engine.tick()])
+  assert.equal(engine.view().phase, 'ready')
+  assert.equal(engine.view().account, '昵称')
+  assert.deepEqual(
+    opens,
+    [false, true, false].map((manual) => [state.directory, manual]),
+  )
+  assert.doesNotMatch(JSON.stringify(saved), /temporary-qr/)
+  assert.equal(engine.view().stats.calls, 0)
+  await engine.dispose()
+})
+
+test('closing the login window before the next poll rechecks the saved session once', async () => {
+  for (const loggedIn of [true, false]) {
+    let now = 0
+    const opens = []
+    const browser = {
+      open: async (_, manual) => opens.push(manual),
+      alive: () => false,
+      identity: async () =>
+        loggedIn && now ? { kind: 'ready', id: 'owner', label: '昵称' } : { kind: 'login', qr: 'new-qr' },
+      close: async () => {},
+    }
+    const engine = new Roam(
+      initial(),
+      async () => {},
+      browser,
+      {},
+      () => now,
+    )
+    await engine.control('manual')
+    assert.equal(engine.view().phase, 'manualLogin')
+    await engine.tick()
+    assert.equal(engine.view().phase, 'restoring')
+    assert.equal(engine.view().qr, undefined)
+    now = loggedIn ? 2000 : 6000
+    await engine.tick()
+    assert.equal(engine.view().phase, loggedIn ? 'ready' : 'login')
+    assert.equal(engine.view().qr, loggedIn ? undefined : 'new-qr')
+    assert.deepEqual(opens, [true, false])
+    await engine.dispose()
+  }
+})
+
+test('an intentional takeover stays open until closed and leaves replies paused', async () => {
+  const h = await harness()
+  await h.engine.control('manual')
+  await h.tick(200000)
+  assert.equal(h.engine.view().phase, 'manual')
+  await h.engine.control('connect')
+  assert.equal(h.engine.view().phase, 'ready')
+  assert.equal(h.saved.resume, false)
+  await h.engine.dispose()
+})
+
+test('manual restore waits for a verified identity when no login prompt is visible', async () => {
+  let now = 0
+  let result = { kind: 'unconfirmed' }
+  const browser = {
+    open: async () => {},
+    close: async () => {},
+    identity: async () => result,
+  }
+  const engine = new Roam(
+    initial(),
+    async () => {},
+    browser,
+    {},
+    () => now,
+  )
+  await engine.control('manual')
+  await engine.control('connect')
+  now = 8000
+  await engine.tick()
+  assert.equal(engine.view().phase, 'unconfirmed')
+  assert.doesNotMatch(engine.view().note, /等待登录|扫码/)
+  assert.equal(engine.view().qr, undefined)
+  assert.equal(engine.view().account, '')
+  result = { kind: 'ready', id: 'owner', label: '昵称' }
+  await engine.tick()
+  assert.equal(engine.view().phase, 'ready')
+  assert.equal(engine.view().account, '昵称')
+  assert.equal(engine.view().stats.calls, 0)
+  await engine.dispose()
+})
+
+test('stopping during a pending login check prevents automatic reopening', async () => {
+  const check = Promise.withResolvers()
+  const opens = []
+  const browser = {
+    open: async (_, manual) => opens.push(manual),
+    alive: () => true,
+    loginComplete: () => check.promise,
+    close: async () => {},
+  }
+  const engine = new Roam(initial(), async () => {}, browser, {})
+  await engine.control('manual')
+  const tick = engine.tick()
+  await settle()
+  const stop = engine.control('stop')
+  check.resolve(true)
+  await Promise.all([tick, stop])
+  assert.equal(engine.view().phase, 'stopped')
+  assert.deepEqual(opens, [true])
+  await engine.dispose()
+})
+
+test('background verification can resolve without takeover and a different account is never accepted', async () => {
+  for (const manual of [false, true]) {
+    const state = { ...initial(), account: 'owner', accountName: '原账号' }
+    let identity = { kind: 'verify' }
+    const browser = {
+      open: async () => {},
+      alive: () => true,
+      loginComplete: async () => true,
+      identity: async () => identity,
+      close: async () => {},
+    }
+    const engine = new Roam(state, async () => {}, browser, {})
+    await engine.control('connect')
+    assert.equal(engine.view().phase, 'verify')
+    if (manual) {
+      await engine.control('manual')
+      assert.equal(engine.view().phase, 'manualLogin')
+    }
+    identity = { kind: 'ready', id: manual ? 'other' : 'owner', label: manual ? '其他账号' : '原账号' }
+    await engine.tick()
+    assert.equal(engine.view().phase, manual ? 'error' : 'ready')
+    if (manual) assert.match(engine.view().note, /账号变更/)
+    assert.equal(engine.view().account, '原账号')
+    await engine.dispose()
+  }
+})
+
 test('start at newest message, merge bursts, dedupe, isolate friends and strip all chat from storage', async () => {
   const h = await harness()
   assert.equal(h.calls.length, 0)

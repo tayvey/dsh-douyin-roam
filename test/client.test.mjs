@@ -16,6 +16,8 @@ async function renderSettings(
     github = () => new Response(null, { status: 404 }),
     manager,
     phase = 'stopped',
+    note = '',
+    qr,
     stop,
     drafts = [],
     installed = pkg.version,
@@ -30,7 +32,8 @@ async function renderSettings(
   const state = {
     phase,
     settings: defaults,
-    note: '',
+    note,
+    qr,
     revision: 0,
     account: '',
     friends: [],
@@ -73,6 +76,7 @@ async function renderSettings(
         models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider' }],
       })
     if (data.op === 'efforts') return Response.json([{ id: 'lite', name: 'Lite' }])
+    if (data.op === 'manual') state.phase = state.phase === 'verify' ? 'manualLogin' : 'manual'
     if (data.op === 'stop') {
       if (stop) return stop(state)
       state.phase = 'stopped'
@@ -131,6 +135,60 @@ async function renderSettings(
     })
   return { root, open, click, button, select, checks, ops, dispose }
 }
+
+test('login shows a fallback for additional verification before the QR is scanned', async (t) => {
+  const { button, ops } = await renderSettings(t, { phase: 'login', qr: 'data:image/png;base64,AA==' })
+  assert.ok(document.querySelector('img.qr'))
+  assert.match(document.body.textContent, /短信或安全验证/)
+  assert.ok(button('打开浏览器接管'))
+  assert(!ops.some((op) => op.op === 'manual'))
+})
+
+test('verification replaces QR and refresh with an explicit manual handoff', async (t) => {
+  const { button, click, ops } = await renderSettings(t, {
+    phase: 'verify',
+    note: '抖音需要短信验证。',
+    qr: 'data:image/png;base64,AA==',
+  })
+  assert.match(document.querySelector('[role=alert]').textContent, /短信验证/)
+  assert.equal(document.querySelector('img.qr'), null)
+  assert.equal(button('刷新登录'), undefined)
+  assert.equal(button('扫码登录'), undefined)
+  assert.ok(button('打开浏览器验证').classList.contains('main'))
+  await click('打开浏览器验证')
+  assert.deepEqual(ops.at(-1), { op: 'manual' })
+  assert.match(document.body.textContent, /窗口登录中/)
+  assert.equal(button('扫码登录'), undefined)
+  assert.equal(button('打开浏览器接管'), undefined)
+  assert(!button('手动恢复后台').classList.contains('main'))
+  assert.equal(document.querySelector('img.qr'), null)
+  await click('恢复后台')
+  assert.deepEqual(ops.at(-1), { op: 'connect' })
+})
+
+test('rechecking a saved session hides stale login controls and allows stopping', async (t) => {
+  const { button } = await renderSettings(t, { phase: 'restoring', qr: 'data:image/png;base64,AA==' })
+  assert.match(document.body.textContent, /核对账号中/)
+  assert.equal(document.querySelector('img.qr'), null)
+  for (const label of ['扫码登录', '恢复后台', '打开浏览器接管', '立即暂停'])
+    assert.equal(button(label), undefined)
+  assert.ok(button('停止'))
+})
+
+test('an unresolved profile offers another check without suggesting a new login', async (t) => {
+  const { button, click, ops } = await renderSettings(t, {
+    phase: 'unconfirmed',
+    qr: 'data:image/png;base64,AA==',
+  })
+  assert.match(document.body.textContent, /账号待核对/)
+  assert.equal(document.querySelector('img.qr'), null)
+  assert.equal(button('扫码登录'), undefined)
+  assert.equal(button('刷新登录'), undefined)
+  assert.equal(button('开始运行'), undefined)
+  assert.ok(button('打开浏览器接管'))
+  await click('重新核对账号')
+  assert.deepEqual(ops.at(-1), { op: 'connect' })
+})
 
 test('settings remain usable with an unavailable update repository', async (t) => {
   const { select, ops, click, checks } = await renderSettings(t)

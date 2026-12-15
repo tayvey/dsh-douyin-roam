@@ -58,6 +58,7 @@ const css = `
 .dy-roam details[open]>summary{margin-bottom:12px}
 .dy-roam .notice{position:sticky;top:0;z-index:1;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:9px;margin-top:8px;padding:10px}
 .dy-roam .qr{display:block;background:white;border:10px solid white;border-radius:8px;max-width:185px;margin:auto}
+.dy-roam .verification{padding:10px 12px;border-left:3px solid #d98c22;border-radius:6px;background:color-mix(in srgb,#d98c22 10%,transparent)}
 .dy-roam .updates{display:grid;gap:5px}
 .dy-roam .updates button{padding:4px 10px}
 .dy-roam .new-release{margin-top:5px}
@@ -236,7 +237,10 @@ export function Panel({ updates }: { updates: Updates }) {
   if (!v) return <div role="status">{error || '正在连接抖音漫游…'}</div>
   const running = v.phase === 'running'
   const ready = v.phase === 'ready'
-  const active = v.phase === 'manual'
+  const connecting = v.phase === 'starting' || v.phase === 'restoring'
+  const active = v.phase === 'manual' || v.phase === 'manualLogin'
+  const verifying = v.phase === 'verify'
+  const confirming = v.phase === 'confirm'
   const modelIndex = cat.models.findIndex((m) => m.provider === s.provider && m.id === s.model)
   const changed = dirty.current
   const numeric = (
@@ -291,14 +295,24 @@ export function Panel({ updates }: { updates: Updates }) {
             </button>
           )}
         </div>
-        <p role="status">{v.note}</p>
-        {v.qr && <img className="qr" alt="请用抖音扫码登录" src={v.qr} />}
+        {verifying ? (
+          <div role="alert" className="verification">
+            <strong>{v.note}</strong>
+            <p>验证码只在抖音官方页面输入，插件不会向你索取验证码。</p>
+          </div>
+        ) : (
+          <p role="status">{v.note}</p>
+        )}
+        {v.phase === 'login' && v.qr && <img className="qr" alt="请用抖音扫码登录" src={v.qr} />}
+        {(v.phase === 'login' || confirming) && (
+          <small>手机已确认却仍未登录？可能还有短信或安全验证，请打开浏览器接管查看。</small>
+        )}
         <div className="bar">
-          {running || v.phase === 'starting' ? (
+          {running ? (
             <button className="main" onClick={() => run({ op: 'pause' })}>
               立即暂停
             </button>
-          ) : ready ? (
+          ) : connecting ? null : ready ? (
             <button
               className="main"
               disabled={busy || changed || !consent || s.mode === 'off' || !v.friends.some((f) => f.enabled)}
@@ -306,12 +320,30 @@ export function Panel({ updates }: { updates: Updates }) {
             >
               {s.mode === 'auto' ? '开始自动回复' : '开始运行'}
             </button>
+          ) : verifying || confirming ? (
+            <button className="main" disabled={busy} onClick={() => run({ op: 'manual' })}>
+              {verifying ? '打开浏览器验证' : '打开浏览器接管'}
+            </button>
+          ) : active ? (
+            <button
+              className={v.phase === 'manual' ? 'main' : undefined}
+              disabled={busy}
+              onClick={() => run({ op: 'connect' })}
+            >
+              {v.phase === 'manualLogin' ? '手动恢复后台' : '恢复后台'}
+            </button>
           ) : (
             <button className="main" disabled={busy} onClick={() => run({ op: 'connect' })}>
-              {active ? '恢复后台' : v.phase === 'login' ? '刷新登录' : v.account ? '连接后台' : '扫码登录'}
+              {v.phase === 'unconfirmed'
+                ? '重新核对账号'
+                : v.phase === 'login'
+                  ? '刷新登录'
+                  : v.account || v.phase === 'error'
+                    ? '连接后台'
+                    : '扫码登录'}
             </button>
           )}
-          {!active && (
+          {!active && !verifying && !confirming && !connecting && (
             <button disabled={busy} onClick={() => run({ op: 'manual' })}>
               打开浏览器接管
             </button>

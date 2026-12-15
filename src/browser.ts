@@ -2,16 +2,22 @@ import { existsSync } from 'node:fs'
 import { mkdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type BrowserContext, type Page } from 'playwright-core'
+import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
 import { digest, Notice, profileId } from './state.js'
 
-export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'login' | 'verify'; qr?: string }
+type LoginStep = { kind: 'confirm'; mobile: boolean } | { kind: 'verify'; method?: 'sms' }
+export type Identity =
+  | { kind: 'ready'; id: string; label: string }
+  | { kind: 'login'; qr?: string }
+  | { kind: 'unconfirmed' }
+  | LoginStep
 export type Bubble = { id: string; side: 'in' | 'out' | 'unknown'; text: string; time?: number }
 export interface Channel {
   open(directory: string, manual: boolean): Promise<void>
   close(): Promise<void>
   erase(directory: string): Promise<void>
   identity(refresh?: boolean): Promise<Identity>
+  loginComplete(): Promise<boolean>
   inspect(id: string): Promise<string>
   read(id: string): Promise<Bubble[]>
   send(
@@ -60,6 +66,14 @@ const base = 'https://www.douyin.com'
 const editor =
   '[class*="chatMain"] [contenteditable="true"], [class*="inputArea"] [contenteditable="true"], [data-e2e="chat-input"], .public-DraftEditor-content[contenteditable="true"], .ProseMirror[contenteditable="true"]'
 const verifyText = /验证码中间页|完成安全验证|请完成.{0,6}验证|拖动.{0,8}滑块|环境存在风险/
+const smsText =
+  /^(?:短信验证|手机(?:号|短信)?验证|验证(?:绑定)?手机(?:号)?|短信验证码验证)$|请(?:使用|通过|完成|进行)?(?:绑定)?(?:手机(?:号|短信)?|短信)验证(?!码)|请验证(?:绑定的?)?手机号|验证码已发送|已(?:向|给).{1,30}发送.{0,6}验证码|请输入.{0,10}收到的.{0,4}验证码/
+const challengeText =
+  /^(?:安全验证|身份验证|身份核验|验证身份|选择验证方式|账号验证)$|请选择验证方式|为保障.{0,12}安全.{0,16}验证/
+const confirmText = /扫码成功|已扫码|请在.{0,12}(?:手机|抖音|App).{0,10}确认(?:登录)?$/i
+const loginButton = '[data-e2e="top-login-button"],button:text-is("登录"), [role="button"]:text-is("登录")'
+const qrImage =
+  '[class*="qrcode" i] canvas, [class*="qrcode" i] img, [class*="qr-code" i] img, img[alt*="二维码"]'
 const userInfo = '[data-e2e="user-info"], [data-e2e="user-detail"], [class*="userInfo"]'
 const sendButton =
   'button:text-is("发送"), [role="button"]:text-is("发送"), [class*="sendButton"]:text-is("发送"), [data-e2e="chat-send"]'
@@ -71,25 +85,73 @@ async function blocked(p: Page) {
   return (
     (await p
       .locator('iframe[src*="captcha"], #captcha_container, [id*="captcha-verify"]')
+      .filter({ visible: true })
       .first()
-      .isVisible()) || (await p.getByText(verifyText).first().isVisible())
+      .isVisible()) || (await p.getByText(verifyText).filter({ visible: true }).first().isVisible())
   )
+}
+
+// A login page may offer SMS sign-in next to a perfectly valid QR code.
+// Check the active challenge without extracting any phone numbers or codes.
+async function loginStep(frame: Frame, afterQR: boolean): Promise<LoginStep | undefined> {
+  const shows = (text: RegExp) => frame.getByText(text).filter({ visible: true }).first().isVisible()
+  const title = await frame.title()
+  if (smsText.test(title) || (await shows(smsText))) return { kind: 'verify', method: 'sms' }
+  if (afterQR) {
+    const has = (selector: string) => frame.locator(selector).filter({ visible: true }).first().isVisible()
+    if (
+      (await has('input[autocomplete="one-time-code"],input[placeholder*="验证码"]')) &&
+      !(await has('input[placeholder*="手机号"],input[autocomplete="tel"]')) &&
+      (await shows(/重新发送|重新获取|秒后重发|发送短信|获取验证码|发送验证码/))
+    )
+      return { kind: 'verify', method: 'sms' }
+  }
+  if (
+    challengeText.test(title) ||
+    verifyText.test(title) ||
+    (await shows(challengeText)) ||
+    (await shows(verifyText))
+  )
+    return { kind: 'verify' }
+  for (const child of frame.childFrames()) {
+    const el = await child.frameElement().catch(() => null)
+    if (!el) continue
+    try {
+      if (!(await el.isVisible())) continue
+      const step = await loginStep(child, afterQR)
+      if (step) return step
+    } catch (error) {
+      if (!child.isDetached()) throw error
+    } finally {
+      await el.dispose()
+    }
+  }
+  if (await shows(confirmText)) return { kind: 'confirm', mobile: true }
 }
 
 async function profile(p: Page) {
   return p.evaluate((selector) => {
     const visible = (el: Element) => el.getClientRects().length > 0
-    const nickname = Array.from(
-      document.querySelectorAll('[data-e2e="user-info-name"], [data-e2e="user-name"], h1'),
-    ).find(visible)
-    const root =
-      nickname?.closest(selector) ??
-      Array.from(document.querySelectorAll(selector)).find(visible) ??
-      nickname?.parentElement?.parentElement
+    const info = Array.from(document.querySelectorAll(selector)).find(visible)
+    const names = '[data-e2e="user-info-name"], [data-e2e="user-name"], h1'
+    const nickname =
+      Array.from(info?.querySelectorAll(names + ', h2') ?? []).find(visible) ??
+      Array.from(document.querySelectorAll(names)).find(visible)
+    const root = nickname?.closest(selector) ?? info ?? nickname?.parentElement?.parentElement
     const text = (root as HTMLElement)?.innerText ?? ''
     const name = nickname?.textContent?.trim().slice(0, 80) ?? ''
     const number =
-      (text + '\n' + document.body.innerText.slice(0, 1500)).match(/抖音号[：:\s]+([a-zA-Z0-9_.-]+)/)?.[1] ?? ''
+      (text + '\n' + document.body.innerText.slice(0, 1500))
+        .replace(/[\u200b-\u200d\ufeff]/g, '')
+        .match(/抖音号[：:\s]+([a-zA-Z0-9_.-]+)/)?.[1] ?? ''
+    const edit = /^(?:编辑(?:个人)?(?:资料|主页|信息)|修改个人资料)$/
+    const self = Array.from(
+      document.querySelectorAll('button, [role=button], a, [title], [aria-label], span, div'),
+    ).some((el) => {
+      if (el.childElementCount > 2) return false
+      const label = el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent?.trim() || ''
+      return edit.test(label) && visible(el) && (!!root?.contains(el) || el.matches('button, [role=button], a'))
+    })
     const avatar = (root?.querySelector('img') as HTMLImageElement | null)?.src
     const relation = Array.from(document.querySelectorAll('button, [role=button],span,div')).some(
       (el) =>
@@ -106,9 +168,25 @@ async function profile(p: Page) {
       number,
       avatar: avatar?.split('?')[0]?.split('/').at(-1)?.split('~')[0] ?? '',
       mutual: relation,
-      self: /编辑资料|编辑个人资料|编辑主页/.test(text + '\n' + document.body.innerText.slice(0, 1500)),
+      self,
     }
   }, userInfo)
+}
+
+// The feed can replace /user/self on startup. Only follow the account navigation,
+// never author links in videos or arbitrary redirects. The destination must still
+// identify itself as the owner's profile before it can be used.
+async function accountPath(p: Page) {
+  return p.evaluate((origin) => {
+    for (const item of document.querySelectorAll('[data-e2e="top-avatar"], nav a, aside a')) {
+      if (!item.getClientRects().length) continue
+      if (!item.matches('[data-e2e="top-avatar"]') && !/^(我|个人主页)$/.test(item.textContent?.trim() ?? ''))
+        continue
+      const link = item.closest('a') ?? item.querySelector('a')
+      if (link?.origin === origin && /^\/user\/[a-zA-Z0-9_-]{5,200}\/?$/.test(link.pathname))
+        return link.pathname
+    }
+  }, base)
 }
 
 type Peer = Awaited<ReturnType<typeof profile>> & { id: string }
@@ -212,6 +290,7 @@ export class DouyinBrowser implements Channel {
   private authAt = 0
   private prompted = false
   private hadQR = false
+  private probeAt = 0
   constructor(
     private root = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'data', 'douyin-roam'),
   ) {}
@@ -244,6 +323,7 @@ export class DouyinBrowser implements Channel {
       this.home = page
       this.prompted = false
       this.hadQR = false
+      this.probeAt = 0
       this.authAt = 0
       await page.goto(base + '/user/self', { waitUntil: 'domcontentloaded' })
     } catch {
@@ -263,22 +343,104 @@ export class DouyinBrowser implements Channel {
     await this.close()
     await rm(join(this.root, directory), { recursive: true, force: true, maxRetries: 3 })
   }
+  private async visitSelf(p: Page, probePath?: string) {
+    await p.goto(base + (probePath ?? '/user/self'), { waitUntil: 'domcontentloaded' })
+    await p
+      .locator(userInfo + ',h1' + (probePath ? ', ' + qrImage : ''))
+      .filter({ visible: true })
+      .first()
+      .waitFor({ timeout: 5000 })
+      .catch(() => {})
+  }
+  private async checkPage(p: Page, manual = false): Promise<Identity | undefined> {
+    const step = await loginStep(p.mainFrame(), manual || this.hadQR)
+    if (step && (manual || step.kind === 'verify')) return step
+    if (await blocked(p)) return { kind: 'verify' }
+    const self = await profile(p)
+    if (self.self && self.number && new URL(p.url()).pathname.startsWith('/user/')) {
+      this.authAt = Date.now()
+      this.hadQR = false
+      this.probeAt = 0
+      return {
+        kind: 'ready',
+        id: digest(self.number),
+        label: (self.name || '抖音号') + ' · 尾号 ' + self.number.slice(-4),
+      }
+    }
+    return step
+  }
+  // Never navigate, click or capture the window where the user is entering a code.
+  // A signed-in header on the feed is only a cue to recheck /user/self in the background.
+  async loginComplete() {
+    let signedIn = false
+    try {
+      for (const page of this.context?.pages() ?? []) {
+        const visible = (selector: string) =>
+          page.locator(selector).filter({ visible: true }).first().isVisible()
+        if (await visible('input[autocomplete="one-time-code"], input[placeholder*="验证码"]')) return false
+        const result = await this.checkPage(page, true)
+        if (result?.kind === 'verify' || result?.kind === 'confirm') return false
+        if (result?.kind === 'ready') signedIn = true
+        else {
+          if (await visible(loginButton + ', ' + qrImage)) return false
+          if (
+            await visible(
+              '[data-e2e="top-avatar"] img, img[data-e2e="top-avatar"], a[href^="/user/self"] img, button:text-is("退出登录")',
+            )
+          )
+            signedIn = true
+        }
+      }
+    } catch {
+      // A redirect or closing popup can destroy the execution context mid-check.
+      return false
+    }
+    return signedIn
+  }
+  private async probeLogin(path = '/user/self', immediate = false) {
+    // A cached QR or confirmation can outlive the login. Only probe from headless
+    // mode, and keep the original tab intact in case it still needs verification.
+    if (!this.probeAt && !immediate) this.probeAt = Date.now() + 6000
+    if (Date.now() < this.probeAt) return
+    this.probeAt = Date.now() + 30000
+    return this.temporary(async (probe) => {
+      await this.visitSelf(probe, path)
+      const result = await this.checkPage(probe)
+      if (result || path !== '/user/self') return result
+      const link = await accountPath(probe)
+      if (!link) return
+      await this.visitSelf(probe, link)
+      return this.checkPage(probe)
+    }).catch(() => undefined)
+  }
   async identity(refresh = false): Promise<Identity> {
     const p = this.home
     if (!p || p.isClosed()) throw new Notice('浏览器已关闭，请重新连接。')
     if (refresh || (Date.now() - this.authAt > 180000 && this.authAt !== 0)) {
-      await p.goto(base + '/user/self', { waitUntil: 'domcontentloaded' })
-      await p
-        .locator(userInfo + ',h1')
-        .first()
-        .waitFor({ timeout: 5000 })
-        .catch(() => {})
+      this.probeAt = 0
+      await this.visitSelf(p)
     }
-    if (await blocked(p)) return { kind: 'verify' }
-    const self = await profile(p)
-    if (self.self && self.number && self.name) {
-      this.authAt = Date.now()
-      return { kind: 'ready', id: digest(self.number), label: self.name + ' · 尾号 ' + self.number.slice(-4) }
+    if (this.hadQR) {
+      for (const popup of p.context().pages()) {
+        if (popup === p || (await popup.opener()) !== p) continue
+        const step = await loginStep(popup.mainFrame(), true).catch((error) => {
+          if (!popup.isClosed()) throw error
+        })
+        if (step?.kind === 'verify') return step
+      }
+    }
+    const result = await this.checkPage(p)
+    if (result?.kind !== 'ready') this.authAt = 0
+    if (result) {
+      if (result.kind === 'confirm') {
+        this.hadQR = true
+        return (await this.probeLogin()) ?? result
+      }
+      return result
+    }
+    if (this.hadQR) {
+      const check = await this.probeLogin(await accountPath(p))
+      if (check) return check
     }
     // The web login dialog also uses generated class names. Only consider
     // square images in the nearest QR panel, never screenshot the whole page.
@@ -286,13 +448,7 @@ export class DouyinBrowser implements Channel {
       .getByText('扫码登录', { exact: true })
       .filter({ visible: true })
       .locator('xpath=ancestor::*[.//img or .//canvas][1]')
-    const qr = panel
-      .locator('img,canvas')
-      .or(
-        p.locator(
-          '[class*="qrcode" i] canvas, [class*="qrcode" i] img, [class*="qr-code" i] img, img[alt*="二维码"]',
-        ),
-      )
+    const qr = panel.locator('img,canvas').or(p.locator(qrImage))
     for (const image of (await qr.all()).slice(0, 10)) {
       const rect = await image.boundingBox()
       if (
@@ -307,24 +463,24 @@ export class DouyinBrowser implements Channel {
         const png = await image.screenshot({ type: 'png', timeout: 1800 }).catch(() => null)
         if (png) {
           this.hadQR = true
+          if (!this.probeAt) this.probeAt = Date.now() + 6000
           return { kind: 'login', qr: 'data:image/png;base64,' + png.toString('base64') }
         }
       }
     }
-    if (this.hadQR && !refresh && !(await p.getByText('扫码登录', { exact: true }).first().isVisible())) {
-      this.hadQR = false
-      return this.identity(true)
-    }
-    if (!this.prompted) {
-      const login = p
-        .locator('[data-e2e="top-login-button"],button:text-is("登录"), [role="button"]:text-is("登录")')
-        .first()
-      if (await login.isVisible()) {
+    if (this.hadQR) return { kind: 'confirm', mobile: false }
+    const login = p.locator(loginButton).filter({ visible: true }).first()
+    if (await login.isVisible()) {
+      if (!this.prompted) {
         this.prompted = true
         await login.click({ timeout: 1500 }).catch(() => {})
       }
+      return { kind: 'login' }
     }
-    return { kind: 'login' }
+    if (await p.getByText('扫码登录', { exact: true }).filter({ visible: true }).first().isVisible())
+      return { kind: 'login' }
+    const path = await accountPath(p)
+    return (await this.probeLogin(path, !!path || refresh)) ?? { kind: 'unconfirmed' }
   }
   private async verified(p: Page, id: string): Promise<Peer> {
     profileId.parse(id)
