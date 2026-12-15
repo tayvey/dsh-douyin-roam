@@ -11,12 +11,11 @@ import {defaults,firstReplyPrefix,formatReply} from './lib/shared.js'
 const pkg=__DEMO_PKG__
 const next=pkg.version.replace(/[0-9]+$/, n=>String(Number(n)+1))
 const sha='a'.repeat(40)
-let marked=false
 const state={
-  account:'小漫 · 尾号 0726',phase:'ready',note:'账号已登录，点击「开始运行」后才会读取指定会话。',
-  settings:{...defaults,mode:'draft',workspace:'chat',provider:'demo',model:'demo-chat'},
+  account:'小漫 · 尾号 0726',phase:'ready',note:'账号已登录，开启自动回复后才会读取指定会话。',
+  settings:{...defaults,workspace:'chat',provider:'demo',model:'demo-chat'},
   revision:0,checked:Date.now(),friends:[{name:'阿澈',id:'test_01232A',enabled:true,until:0}],
-  stats:{received:12,sent:6,calls:8,tokens:1840},logs:[],uncertain:[],drafts:[]
+  stats:{received:12,sent:6,calls:8,tokens:1840},logs:[],uncertain:[],resumeAfterTakeover:false
 }
 window.fetch=async(url,init)=>{
   const body=JSON.parse(init.body||'{}')
@@ -30,25 +29,19 @@ window.fetch=async(url,init)=>{
   if(body.op==='catalog')return json({workspaces:[{id:'chat',name:'抖音漫游'}],models:[{id:'demo-chat',name:'示例模型',providerName:'本地预览',provider:'demo'}]})
   if(body.op==='efforts')return json([{id:'low',name:'低'},{id:'high',name:'高'}])
   if(body.op==='configure'){
-    if(state.phase==='running'){state.phase='ready';state.note='已暂停，设置已保存。';state.drafts=[]}
+    if(state.phase==='running'){state.phase='ready';state.note='已暂停，设置已保存。'}
     state.settings=body.settings;state.revision++
   }
   if(body.op==='start'){
     state.phase='running';state.note='模拟运行中，不会向外发送消息。'
-    state.drafts=state.settings.mode==='draft'?[{id:'test',peer:state.friends[0].id,input:'周末想去海边走走，你觉得呢？',text:'好呀，记得帮我看看落日！',prefix:marked?'':firstReplyPrefix(state.settings),expires:Date.now()+300000}]:[]
   }
   if(body.op==='trial'){
     const text=body.settings.role==='assistant'?'我是帮忙回消息的 AI 助手。':'我是小漫呀，怎么啦？'
     return json({action:'reply',text:formatReply(firstReplyPrefix(body.settings),text)})
   }
-  if(body.op==='draft'){
-    if(body.text && state.drafts[0]?.prefix)marked=true
-    state.drafts=[]
-  }
   if(body.op==='pause'||body.op==='stop'){
     state.phase=body.op==='stop'?'stopped':'ready'
     state.note=body.op==='stop'?'模拟后台已停止，保留本机登录。':'模拟已暂停'
-    state.drafts=[]
   }
   if(body.op==='connect'){state.phase='ready';state.note='模拟后台已连接。'}
   if(body.op==='friend'&&['enable','disable'].includes(body.action))state.friends[0].enabled=body.action==='enable'

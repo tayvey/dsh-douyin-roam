@@ -23,7 +23,6 @@ const action = z.union([
     id: profileId,
     action: z.enum(['disable', 'enable', 'forget', 'remove', 'resolve']),
   }),
-  z.strictObject({ op: z.literal('draft'), key: z.uuid(), text: z.string().trim().min(1).max(300).optional() }),
 ])
 
 export function controller(engine: Roam, models: Models) {
@@ -59,10 +58,7 @@ export function controller(engine: Roam, models: Models) {
           await engine.friend(a.id, a.action)
           break
         case 'forgetAll':
-          engine.forgetAll()
-          break
-        case 'draft':
-          await engine.draft(a.key, a.text)
+          await engine.forgetAll()
           break
         default:
           await engine.control(a.op)

@@ -7,12 +7,11 @@ import {
   defaults,
   assistantLabel,
   firstReplyPrefix,
-  formatReply,
+  needsLogin,
   type Choice,
   type Settings,
   type Catalog,
   type View,
-  type Draft,
 } from './shared.js'
 
 async function call<T>(body?: unknown): Promise<T> {
@@ -43,6 +42,9 @@ const css = `
 .dy-roam input:not([type=checkbox]),.dy-roam select,.dy-roam textarea{width:100%;background:var(--soft)}
 .dy-roam input[type=checkbox]{accent-color:var(--act);width:16px;height:16px;margin:0}
 .dy-roam select option{background:Canvas;color:CanvasText}
+.dy-roam button[role=switch]{display:inline-flex;align-items:center;gap:8px;border:none;padding:6px 0;font-weight:500}
+.dy-roam button[role=switch]:before{content:'';width:32px;height:18px;border-radius:12px;background:radial-gradient(circle at 9px 50%,white 6px,transparent 7px) var(--mute)}
+.dy-roam button[role=switch][aria-checked=true]:before{background:radial-gradient(circle at 23px 50%,white 6px,transparent 7px) var(--act)}
 .dy-roam button,.dy-roam summary{cursor:pointer}
 .dy-roam button:hover:not(:disabled){border-color:var(--act)}
 .dy-roam button:disabled{opacity:.48;cursor:default}
@@ -57,8 +59,7 @@ const css = `
 .dy-roam .bubble{background:var(--soft);padding:10px 14px;border-radius:10px;white-space:pre-wrap;user-select:text}
 .dy-roam details[open]>summary{margin-bottom:12px}
 .dy-roam .notice{position:sticky;top:0;z-index:1;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:9px;margin-top:8px;padding:10px}
-.dy-roam .qr{display:block;background:white;border:10px solid white;border-radius:8px;max-width:185px;margin:auto}
-.dy-roam .verification{padding:10px 12px;border-left:3px solid #d98c22;border-radius:6px;background:color-mix(in srgb,#d98c22 10%,transparent)}
+.dy-roam .takeover{display:grid;gap:4px;padding:10px 12px;border-left:3px solid var(--act);border-radius:6px;background:color-mix(in srgb,var(--act) 7%,transparent)}
 .dy-roam .updates{display:grid;gap:5px}
 .dy-roam .updates button{padding:4px 10px}
 .dy-roam .new-release{margin-top:5px}
@@ -88,43 +89,8 @@ function Icon({ size = 18, active }: { size?: number; active?: boolean }) {
   )
 }
 type Run = (data: object, success?: string) => Promise<boolean>
-function DraftCard({ draft, peer, run, busy }: { draft: Draft; peer: string; run: Run; busy: boolean }) {
-  const [text, set] = React.useState(draft.text)
-  return (
-    <div className="row">
-      <strong>{peer}</strong> <small>{time(draft.expires)} 前有效</small>
-      <div className="bubble">{draft.input}</div>
-      <textarea
-        aria-label={'编辑回复给' + peer}
-        rows={3}
-        value={text}
-        maxLength={300}
-        onChange={(e) => set(e.target.value)}
-      />
-      {draft.prefix && text.trim() && (
-        <div>
-          <small>发送预览</small>
-          <div className="bubble" aria-label="发送预览">
-            {formatReply(draft.prefix, text.trim())}
-          </div>
-        </div>
-      )}
-      <div className="bar">
-        <button disabled={busy} onClick={() => run({ op: 'draft', key: draft.id })}>
-          丢弃
-        </button>
-        <button
-          disabled={busy || !text.trim()}
-          className="main"
-          onClick={() => run({ op: 'draft', key: draft.id, text })}
-        >
-          确认发送给 {peer}
-        </button>
-      </div>
-    </div>
-  )
-}
 export function Panel({ updates }: { updates: Updates }) {
+  const takeoverHint = React.useId()
   const updateState = React.useSyncExternalStore(updates.subscribe, updates.getSnapshot)
   const installing = updateState.phase === 'installing'
   const [v, view] = React.useState<View>()
@@ -239,8 +205,9 @@ export function Panel({ updates }: { updates: Updates }) {
   const ready = v.phase === 'ready'
   const connecting = v.phase === 'starting' || v.phase === 'restoring'
   const active = v.phase === 'manual' || v.phase === 'manualLogin'
-  const verifying = v.phase === 'verify'
-  const confirming = v.phase === 'confirm'
+  const login = needsLogin(v.phase, v.account)
+  const historyHint = v.settings.history ? '接管期间的对话只用作上下文，不补发。' : '接管期间的消息会跳过。'
+  const resumeHint = '核对原账号后会恢复自动回复。' + historyHint
   const modelIndex = cat.models.findIndex((m) => m.provider === s.provider && m.id === s.model)
   const changed = dirty.current
   const numeric = (
@@ -295,66 +262,69 @@ export function Panel({ updates }: { updates: Updates }) {
             </button>
           )}
         </div>
-        {verifying ? (
-          <div role="alert" className="verification">
-            <strong>{v.note}</strong>
-            <p>验证码只在抖音官方页面输入，插件不会向你索取验证码。</p>
+        {active ? (
+          <div className="takeover" role="status">
+            <strong>接管期间，AI 回复已暂停</strong>
+            <p>
+              {v.note}关闭专用窗口后自动恢复后台连接。{v.resumeAfterTakeover ? resumeHint : 'AI 回复保持暂停。'}
+            </p>
           </div>
         ) : (
-          <p role="status">{v.note}</p>
-        )}
-        {v.phase === 'login' && v.qr && <img className="qr" alt="请用抖音扫码登录" src={v.qr} />}
-        {(v.phase === 'login' || confirming) && (
-          <small>手机已确认却仍未登录？可能还有短信或安全验证，请打开浏览器接管查看。</small>
+          <p role={v.phase === 'verify' ? 'alert' : 'status'}>
+            {v.note}
+            {v.resumeAfterTakeover && resumeHint}
+          </p>
         )}
         <div className="bar">
-          {running ? (
-            <button className="main" onClick={() => run({ op: 'pause' })}>
-              立即暂停
-            </button>
-          ) : connecting ? null : ready ? (
+          {running || ready ? (
             <button
-              className="main"
-              disabled={busy || changed || !consent || s.mode === 'off' || !v.friends.some((f) => f.enabled)}
-              onClick={() => run({ op: 'start' })}
+              role="switch"
+              aria-checked={running}
+              disabled={
+                !running &&
+                (busy ||
+                  changed ||
+                  !consent ||
+                  !s.workspace ||
+                  !s.model ||
+                  !v.friends.some((f) => f.enabled && !v.uncertain.includes(f.id)))
+              }
+              onClick={() => run({ op: running ? 'pause' : 'start' })}
             >
-              {s.mode === 'auto' ? '开始自动回复' : '开始运行'}
+              自动回复
             </button>
-          ) : verifying || confirming ? (
+          ) : connecting ? null : login ? (
             <button className="main" disabled={busy} onClick={() => run({ op: 'manual' })}>
-              {verifying ? '打开浏览器验证' : '打开浏览器接管'}
+              {v.phase === 'verify' ? '打开浏览器验证' : '打开浏览器登录'}
             </button>
-          ) : active ? (
-            <button
-              className={v.phase === 'manual' ? 'main' : undefined}
-              disabled={busy}
-              onClick={() => run({ op: 'connect' })}
-            >
-              {v.phase === 'manualLogin' ? '手动恢复后台' : '恢复后台'}
-            </button>
-          ) : (
+          ) : v.phase === 'manualLogin' ? null : (
             <button className="main" disabled={busy} onClick={() => run({ op: 'connect' })}>
-              {v.phase === 'unconfirmed'
-                ? '重新核对账号'
-                : v.phase === 'login'
-                  ? '刷新登录'
-                  : v.account || v.phase === 'error'
-                    ? '连接后台'
-                    : '扫码登录'}
+              {v.phase === 'manual' ? '恢复后台' : v.phase === 'unconfirmed' ? '重新核对账号' : '连接后台'}
             </button>
           )}
-          {!active && !verifying && !confirming && !connecting && (
-            <button disabled={busy} onClick={() => run({ op: 'manual' })}>
+          {!active && !login && !connecting && (
+            <button
+              aria-describedby={running ? takeoverHint : undefined}
+              disabled={busy}
+              onClick={() => run({ op: 'manual' })}
+            >
               打开浏览器接管
             </button>
           )}
           {v.phase !== 'stopped' && <button onClick={() => run({ op: 'stop' })}>停止</button>}
         </div>
+        {running && (
+          <small id={takeoverHint}>接管会暂停 AI 回复并取消待发内容。关窗后自动恢复。{historyHint}</small>
+        )}
         {ready && (
-          <label className="bar">
-            <input type="checkbox" checked={consent} onChange={(e) => consented(e.target.checked)} />
-            我同意向所选模型提供方发送指定好友的聊天文本。打开会话可能改变已读状态。
-          </label>
+          <>
+            <label className="bar">
+              <input type="checkbox" checked={consent} onChange={(e) => consented(e.target.checked)} />
+              我同意将指定好友的聊天文本{v.settings.history > 0 && '（含暂停期间的上下文）'}
+              发送给所选模型提供方。
+            </label>
+            <small>开启后，AI 会直接发送回复，无需逐条确认。打开会话可能改变已读状态。</small>
+          </>
         )}
         {confirmLogout && (
           <div className="row">
@@ -383,20 +353,6 @@ export function Panel({ updates }: { updates: Updates }) {
           。仅在符合平台规则并获得授权时启用。
         </small>
       </div>
-      {!!v.drafts.length && (
-        <div className="box" inert={installing}>
-          <h3>待确认回复 · {v.drafts.length}</h3>
-          {v.drafts.map((d) => (
-            <DraftCard
-              key={d.id}
-              draft={d}
-              peer={v.friends.find((f) => f.id === d.peer)?.name ?? ''}
-              run={run}
-              busy={busy}
-            />
-          ))}
-        </div>
-      )}
       <div className="box" inert={installing}>
         <h3>指定好友 · {v.friends.filter((f) => f.enabled).length} 人启用</h3>
         <p className="muted">
@@ -423,6 +379,7 @@ export function Panel({ updates }: { updates: Updates }) {
         {v.friends.map((f) => {
           const action = (action: string) => run({ op: 'friend', id: f.id, action })
           const pending = v.uncertain.includes(f.id)
+          const held = f.enabled && f.until > 0
           return (
             <div className="bar row" key={f.id}>
               <div className="grow">
@@ -430,8 +387,10 @@ export function Panel({ updates }: { updates: Updates }) {
                 <p className="muted">
                   {pending
                     ? '发送结果不明，请先在抖音核对'
-                    : f.until > Date.now() && f.enabled
-                      ? '本人接管至 ' + time(f.until)
+                    : held
+                      ? f.until > Date.now()
+                        ? '本人接管，' + time(f.until) + ' 复查'
+                        : '本人接管，等待复查'
                       : f.enabled
                         ? '已启用'
                         : '已暂停'}
@@ -442,11 +401,8 @@ export function Panel({ updates }: { updates: Updates }) {
                   我已核对，保持暂停
                 </button>
               ) : (
-                <button
-                  disabled={busy}
-                  onClick={() => action(f.enabled && f.until <= Date.now() ? 'disable' : 'enable')}
-                >
-                  {f.enabled && f.until <= Date.now() ? '暂停' : '启用'}
+                <button disabled={busy} onClick={() => action(f.enabled && !held ? 'disable' : 'enable')}>
+                  {held ? '提前恢复' : f.enabled ? '暂停' : '启用'}
                 </button>
               )}
               <button disabled={busy} onClick={() => action('forget')}>
@@ -542,21 +498,6 @@ export function Panel({ updates }: { updates: Updates }) {
           <small>AI 把这个账号当作自己的，用设定的名字和性格聊天。回复不加助手前缀。</small>
         )}
         {s.role !== v.settings.role && <small>保存新角色后，会清空原角色的对话记忆和待发回复。</small>}
-        <label>
-          回复方式
-          <select
-            value={s.mode}
-            onChange={(e) => {
-              update('mode', e.target.value as Settings['mode'])
-              consented(false)
-            }}
-          >
-            <option value="off">关闭</option>
-            <option value="draft">仅生成草稿 · 发送前确认</option>
-            <option value="auto">自动回复 · 无需逐条确认</option>
-          </select>
-        </label>
-        <p className="muted">建议先用「仅生成草稿」看看语气是否合适，再开启自动回复。</p>
         <div className="bar row">
           <h3 className="grow">性格与说话习惯</h3>
           <button onClick={() => update('persona', defaults.persona)}>恢复默认</button>
@@ -606,6 +547,9 @@ export function Panel({ updates }: { updates: Updates }) {
               <input type="time" value={s.quietTo} onChange={(e) => update('quietTo', e.target.value)} />
             </label>
           </div>
+          <small>
+            检测到本人发言后，只暂停这位好友。到期时复查，若你又发了消息，从最后一次发言重新计时。恢复时只补充上下文，不补发回复。
+          </small>
           <label className="bar" style={{ marginTop: 12 }}>
             <input type="checkbox" checked={s.restore} onChange={(e) => update('restore', e.target.checked)} />
             下次启动 DSH 时恢复上次仍在运行的回复任务
@@ -613,7 +557,13 @@ export function Panel({ updates }: { updates: Updates }) {
         </details>
         <div className="bar row">
           <span className="muted grow">
-            {changed ? (running ? '保存后会暂停并清除待发内容' : '有未保存的修改') : '设置已同步'}
+            {!changed
+              ? '设置已同步'
+              : running
+                ? '保存后会暂停并清除待发内容'
+                : v.resumeAfterTakeover
+                  ? '保存后将取消本次自动恢复'
+                  : '有未保存的修改'}
           </span>
           {changed && <button onClick={() => accept(v, true)}>放弃更改</button>}
           <button
@@ -629,7 +579,7 @@ export function Panel({ updates }: { updates: Updates }) {
         <div className="bar">
           <h3 className="grow">运行记录</h3>
           <button disabled={busy} onClick={() => run({ op: 'forgetAll' })}>
-            清空全部记忆和草稿
+            清空全部记忆
           </button>
         </div>
         <small>最近 25 条记录仅保留在本次运行中，不记录聊天正文。</small>

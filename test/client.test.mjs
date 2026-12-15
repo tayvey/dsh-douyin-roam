@@ -16,10 +16,11 @@ async function renderSettings(
     github = () => new Response(null, { status: 404 }),
     manager,
     phase = 'stopped',
+    settings = defaults,
+    friends = [],
     note = '',
-    qr,
+    account = '',
     stop,
-    drafts = [],
     installed = pkg.version,
   } = {},
 ) {
@@ -31,13 +32,12 @@ async function renderSettings(
   const root = createRoot(w.document.querySelector('main'))
   const state = {
     phase,
-    settings: defaults,
+    settings,
+    resumeAfterTakeover: false,
     note,
-    qr,
     revision: 0,
-    account: '',
-    friends: [],
-    drafts,
+    account,
+    friends,
     logs: [],
     stats: initial().stats,
     uncertain: [],
@@ -76,12 +76,18 @@ async function renderSettings(
         models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider' }],
       })
     if (data.op === 'efforts') return Response.json([{ id: 'lite', name: 'Lite' }])
-    if (data.op === 'manual') state.phase = state.phase === 'verify' ? 'manualLogin' : 'manual'
+    if (data.op === 'start') state.phase = 'running'
+    if (data.op === 'pause') state.phase = 'ready'
+    if (data.op === 'manual') {
+      state.resumeAfterTakeover = state.phase === 'running'
+      state.phase = !state.account || ['login', 'verify'].includes(state.phase) ? 'manualLogin' : 'manual'
+    }
     if (data.op === 'stop') {
       if (stop) return stop(state)
       state.phase = 'stopped'
     }
     if (data.op === 'configure') {
+      state.resumeAfterTakeover = false
       state.revision++
       state.settings = data.settings
     }
@@ -136,41 +142,64 @@ async function renderSettings(
   return { root, open, click, button, select, checks, ops, dispose }
 }
 
-test('login shows a fallback for additional verification before the QR is scanned', async (t) => {
-  const { button, ops } = await renderSettings(t, { phase: 'login', qr: 'data:image/png;base64,AA==' })
-  assert.ok(document.querySelector('img.qr'))
-  assert.match(document.body.textContent, /短信或安全验证/)
-  assert.ok(button('打开浏览器接管'))
-  assert(!ops.some((op) => op.op === 'manual'))
+for (const phase of ['stopped', 'error', 'login', 'verify']) {
+  test(`settings offer just one browser entry for login or verification from ${phase}`, async (t) => {
+    const { button, click, ops } = await renderSettings(t, {
+      phase,
+      account: ['login', 'verify'].includes(phase) ? '原账号' : '',
+    })
+    const label = phase === 'verify' ? '打开浏览器验证' : '打开浏览器登录'
+    assert.ok(button(label).classList.contains('main'))
+    assert.equal(document.querySelector('img'), null)
+    for (const name of ['刷新登录', '扫码登录', '打开浏览器接管', '连接后台'])
+      assert.equal(button(name), undefined)
+    await click(label)
+    assert.deepEqual(ops.at(-1), { op: 'manual' })
+    assert.match(document.body.textContent, /窗口登录中/)
+    assert.match(document.body.textContent, /接管期间，AI 回复已暂停/)
+    assert.match(document.body.textContent, /关闭专用窗口后自动恢复后台连接/)
+    assert.match(document.body.textContent, /AI 回复保持暂停/)
+    assert.equal(button(label), undefined)
+    assert.equal(button('打开浏览器接管'), undefined)
+    assert.equal(button('恢复后台'), undefined)
+    assert.ok(button('停止'))
+  })
+}
+
+test('takeover explains restoring automatic replies until new settings are saved', async (t) => {
+  const { button, click, select } = await renderSettings(t, { account: '原账号', phase: 'running' })
+  const hint = document.getElementById(button('打开浏览器接管').getAttribute('aria-describedby'))
+  assert.match(hint.textContent, /接管会暂停 AI 回复并取消待发内容/)
+  assert.match(hint.textContent, /关窗后自动恢复。接管期间的对话只用作上下文/)
+  await click('打开浏览器接管')
+  const notice = document.querySelector('.takeover[role=status]')
+  assert.match(notice.textContent, /接管期间，AI 回复已暂停/)
+  assert.match(notice.textContent, /关闭专用窗口后自动恢复后台连接/)
+  assert.match(notice.textContent, /恢复自动回复/)
+  assert.match(notice.textContent, /只用作上下文，不补发/)
+  assert.equal(document.querySelector('[role=switch]'), null)
+  assert.ok(button('恢复后台'))
+  await select('账号角色', 'assistant')
+  assert.match(document.body.textContent, /保存后将取消本次自动恢复/)
+  await click('保存设置')
+  assert.match(notice.textContent, /AI 回复保持暂停/)
 })
 
-test('verification replaces QR and refresh with an explicit manual handoff', async (t) => {
-  const { button, click, ops } = await renderSettings(t, {
-    phase: 'verify',
-    note: '抖音需要短信验证。',
-    qr: 'data:image/png;base64,AA==',
-  })
-  assert.match(document.querySelector('[role=alert]').textContent, /短信验证/)
-  assert.equal(document.querySelector('img.qr'), null)
-  assert.equal(button('刷新登录'), undefined)
-  assert.equal(button('扫码登录'), undefined)
-  assert.ok(button('打开浏览器验证').classList.contains('main'))
-  await click('打开浏览器验证')
+test('a saved account can reconnect silently or open a persistent manual window', async (t) => {
+  const { button, click, ops } = await renderSettings(t, { account: '原账号' })
+  assert.ok(button('连接后台'))
+  assert.equal(button('打开浏览器登录'), undefined)
+  await click('打开浏览器接管')
   assert.deepEqual(ops.at(-1), { op: 'manual' })
-  assert.match(document.body.textContent, /窗口登录中/)
-  assert.equal(button('扫码登录'), undefined)
-  assert.equal(button('打开浏览器接管'), undefined)
-  assert(!button('手动恢复后台').classList.contains('main'))
-  assert.equal(document.querySelector('img.qr'), null)
   await click('恢复后台')
   assert.deepEqual(ops.at(-1), { op: 'connect' })
 })
 
 test('rechecking a saved session hides stale login controls and allows stopping', async (t) => {
-  const { button } = await renderSettings(t, { phase: 'restoring', qr: 'data:image/png;base64,AA==' })
+  const { button } = await renderSettings(t, { phase: 'restoring' })
   assert.match(document.body.textContent, /核对账号中/)
   assert.equal(document.querySelector('img.qr'), null)
-  for (const label of ['扫码登录', '恢复后台', '打开浏览器接管', '立即暂停'])
+  for (const label of ['打开浏览器登录', '恢复后台', '打开浏览器接管', '立即暂停'])
     assert.equal(button(label), undefined)
   assert.ok(button('停止'))
 })
@@ -178,11 +207,10 @@ test('rechecking a saved session hides stale login controls and allows stopping'
 test('an unresolved profile offers another check without suggesting a new login', async (t) => {
   const { button, click, ops } = await renderSettings(t, {
     phase: 'unconfirmed',
-    qr: 'data:image/png;base64,AA==',
   })
   assert.match(document.body.textContent, /账号待核对/)
   assert.equal(document.querySelector('img.qr'), null)
-  assert.equal(button('扫码登录'), undefined)
+  assert.equal(button('打开浏览器登录'), undefined)
   assert.equal(button('刷新登录'), undefined)
   assert.equal(button('开始运行'), undefined)
   assert.ok(button('打开浏览器接管'))
@@ -194,16 +222,15 @@ test('settings remain usable with an unavailable update repository', async (t) =
   const { select, ops, click, checks } = await renderSettings(t)
   assert.deepEqual(checks, [firstTags])
   assert.match(document.body.textContent, /GitHub 404/)
-  assert(document.body.textContent.includes('扫码登录'))
+  assert(document.body.textContent.includes('打开浏览器登录'))
   await select('工作区', 'w')
   await select('提供方 / 模型', '0')
   await select('思考强度', 'lite')
-  await select('回复方式', 'draft')
   await click('保存设置')
   assert.deepEqual(ops.at(-1), {
     op: 'configure',
     revision: 0,
-    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p', effort: 'lite', mode: 'draft' },
+    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p', effort: 'lite' },
   })
   assert.equal(
     ops.some((o) => ['connect', 'manual', 'start', 'draft'].includes(o.op)),
@@ -232,21 +259,28 @@ test('role selection controls the assistant label, persists the choice, and can 
   assert.equal(marker().querySelector('input').checked, false)
 })
 
-test('first assistant draft shows the final outgoing text before approval', async (t) => {
-  const drafts = [
-    {
-      id: 'id',
-      peer: 'p',
-      input: '你好',
-      prefix: '（AI 助手回复）',
-      text: '早啊',
-      expires: Date.now() + 60000,
-    },
-  ]
-  const { click, ops } = await renderSettings(t, { phase: 'running', drafts })
-  assert.equal(document.querySelector('[aria-label="发送预览"]').textContent, '（AI 助手回复）早啊')
-  await click('确认发送给')
-  assert.deepEqual(ops.at(-1), { op: 'draft', key: 'id', text: '早啊' })
+test('one automatic reply switch starts with consent and pauses directly, even with unsaved changes', async (t) => {
+  const { click, select, ops } = await renderSettings(t, {
+    phase: 'ready',
+    account: '已登录',
+    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
+    friends: [{ id: 'friend-a', enabled: true, name: '好友', until: 0 }],
+  })
+  const toggle = () => document.querySelector('button[role=switch]')
+  assert.equal(document.querySelectorAll('[role=switch]').length, 1)
+  assert.equal(toggle().getAttribute('aria-checked'), 'false')
+  assert.equal(toggle().disabled, true)
+  assert.doesNotMatch(document.body.textContent, /草稿|回复方式|待确认回复/)
+  assert.match(document.body.textContent, /暂停期间的上下文/)
+  await act(async () => document.querySelector('label.bar input[type=checkbox]').click())
+  await click('自动回复')
+  assert.equal(ops.at(-1).op, 'start')
+  assert.equal(toggle().getAttribute('aria-checked'), 'true')
+  await select('账号角色', 'assistant')
+  await click('自动回复')
+  assert.equal(ops.at(-1).op, 'pause')
+  assert.equal(toggle().getAttribute('aria-checked'), 'false')
+  assert.equal(toggle().disabled, true)
 })
 
 const head = 'a'.repeat(40)
@@ -566,7 +600,7 @@ test('unloading while waiting for stop cancels installation', async (t) => {
   assert(button('检查更新').disabled)
   dispose()
   await act(async () =>
-    pending.resolve(Response.json({ ...initial(), phase: 'stopped', logs: [], drafts: [], uncertain: [] })),
+    pending.resolve(Response.json({ ...initial(), phase: 'stopped', logs: [], uncertain: [] })),
   )
   assert.deepEqual(manager.calls, [])
 })

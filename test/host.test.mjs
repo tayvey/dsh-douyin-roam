@@ -118,8 +118,9 @@ test('DSH 0.3 host loads plugin, persists profile and sends no tools, path or pr
       provider: 'offline',
       model: 'mock-chat',
       effort: 'lite',
-      mode: 'draft',
     }
+    await h.call({ op: 'draft', key: 'f302c7ed-2f64-477d-a7de-48c4335f3a85', text: '不再支持' }, 400)
+    await h.call({ op: 'configure', settings: { ...settings, mode: 'draft' }, revision: 0 }, 400)
     await h.call({ op: 'configure', settings, revision: 0 })
     await h.call({ op: 'configure', settings, revision: 0 }, 400)
     await h.call({ op: 'trial', settings: { ...settings, effort: 'invalid' }, input: 'hi' }, 400)

@@ -1,12 +1,12 @@
 {
   "name": "dsh-douyin-roam",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tayvey/dsh-douyin-roam.git"
   },
   "license": "MIT",
-  "description": "独立浏览器登录抖音，在 DSH 中为指定好友生成私信草稿或自动回复",
+  "description": "独立浏览器登录抖音，在 DSH 中自动回复指定好友的文字私信",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {

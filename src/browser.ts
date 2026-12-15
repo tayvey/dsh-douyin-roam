@@ -3,23 +3,21 @@ import { mkdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
+import { imSnapshot, messageTime, webProfile, type WebProfile } from './im.js'
 import { digest, Notice, profileId } from './state.js'
 
-type LoginStep = { kind: 'confirm'; mobile: boolean } | { kind: 'verify'; method?: 'sms' }
-export type Identity =
-  | { kind: 'ready'; id: string; label: string }
-  | { kind: 'login'; qr?: string }
-  | { kind: 'unconfirmed' }
-  | LoginStep
+type LoginStep = { kind: 'login' } | { kind: 'verify' }
+export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
 export type Bubble = { id: string; side: 'in' | 'out' | 'unknown'; text: string; time?: number }
 export interface Channel {
   open(directory: string, manual: boolean): Promise<void>
   close(): Promise<void>
   erase(directory: string): Promise<void>
+  hasSession(): Promise<boolean>
   identity(refresh?: boolean): Promise<Identity>
   loginComplete(): Promise<boolean>
   inspect(id: string): Promise<string>
-  read(id: string): Promise<Bubble[]>
+  read(id: string, catchUp?: boolean): Promise<Bubble[]>
   send(
     id: string,
     account: string,
@@ -64,7 +62,7 @@ export function browserPath() {
 }
 const base = 'https://www.douyin.com'
 const editor =
-  '[class*="chatMain"] [contenteditable="true"], [class*="inputArea"] [contenteditable="true"], [data-e2e="chat-input"], .public-DraftEditor-content[contenteditable="true"], .ProseMirror[contenteditable="true"]'
+  '.messageEditorinputArea[contenteditable="true"], [class*="chatMain"] [contenteditable="true"], [class*="inputArea"] [contenteditable="true"], [data-e2e="chat-input"], .public-DraftEditor-content[contenteditable="true"], .ProseMirror[contenteditable="true"]'
 const verifyText = /验证码中间页|完成安全验证|请完成.{0,6}验证|拖动.{0,8}滑块|环境存在风险/
 const smsText =
   /^(?:短信验证|手机(?:号|短信)?验证|验证(?:绑定)?手机(?:号)?|短信验证码验证)$|请(?:使用|通过|完成|进行)?(?:绑定)?(?:手机(?:号|短信)?|短信)验证(?!码)|请验证(?:绑定的?)?手机号|验证码已发送|已(?:向|给).{1,30}发送.{0,6}验证码|请输入.{0,10}收到的.{0,4}验证码/
@@ -72,11 +70,9 @@ const challengeText =
   /^(?:安全验证|身份验证|身份核验|验证身份|选择验证方式|账号验证)$|请选择验证方式|为保障.{0,12}安全.{0,16}验证/
 const confirmText = /扫码成功|已扫码|请在.{0,12}(?:手机|抖音|App).{0,10}确认(?:登录)?$/i
 const loginButton = '[data-e2e="top-login-button"],button:text-is("登录"), [role="button"]:text-is("登录")'
-const qrImage =
-  '[class*="qrcode" i] canvas, [class*="qrcode" i] img, [class*="qr-code" i] img, img[alt*="二维码"]'
 const userInfo = '[data-e2e="user-info"], [data-e2e="user-detail"], [class*="userInfo"]'
 const sendButton =
-  'button:text-is("发送"), [role="button"]:text-is("发送"), [class*="sendButton"]:text-is("发送"), [data-e2e="chat-send"]'
+  '.componentsRightPanelwrapper .messageMsgInputpublishBtn, button:text-is("发送"), [role="button"]:text-is("发送"), [class*="sendButton"]:text-is("发送"), [data-e2e="chat-send"]'
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const latest = (messages: Bubble[]) => messages.at(-1)?.id ?? 'empty'
 
@@ -91,22 +87,16 @@ async function blocked(p: Page) {
   )
 }
 
-// A login page may offer SMS sign-in next to a perfectly valid QR code.
-// Check the active challenge without extracting any phone numbers or codes.
-async function loginStep(frame: Frame, afterQR: boolean): Promise<LoginStep | undefined> {
+// Only detect whether the user still has a login or verification step to complete.
+async function loginStep(frame: Frame): Promise<LoginStep | undefined> {
   const shows = (text: RegExp) => frame.getByText(text).filter({ visible: true }).first().isVisible()
   const title = await frame.title()
-  if (smsText.test(title) || (await shows(smsText))) return { kind: 'verify', method: 'sms' }
-  if (afterQR) {
-    const has = (selector: string) => frame.locator(selector).filter({ visible: true }).first().isVisible()
-    if (
-      (await has('input[autocomplete="one-time-code"],input[placeholder*="验证码"]')) &&
-      !(await has('input[placeholder*="手机号"],input[autocomplete="tel"]')) &&
-      (await shows(/重新发送|重新获取|秒后重发|发送短信|获取验证码|发送验证码/))
-    )
-      return { kind: 'verify', method: 'sms' }
-  }
+  const has = (selector: string) => frame.locator(selector).filter({ visible: true }).first().isVisible()
+  const code = await has('input[autocomplete="one-time-code"],input[placeholder*="验证码"]')
   if (
+    smsText.test(title) ||
+    (await shows(smsText)) ||
+    (code && !(await has('input[placeholder*="手机号"],input[autocomplete="tel"]'))) ||
     challengeText.test(title) ||
     verifyText.test(title) ||
     (await shows(challengeText)) ||
@@ -118,7 +108,7 @@ async function loginStep(frame: Frame, afterQR: boolean): Promise<LoginStep | un
     if (!el) continue
     try {
       if (!(await el.isVisible())) continue
-      const step = await loginStep(child, afterQR)
+      const step = await loginStep(child)
       if (step) return step
     } catch (error) {
       if (!child.isDetached()) throw error
@@ -126,7 +116,13 @@ async function loginStep(frame: Frame, afterQR: boolean): Promise<LoginStep | un
       await el.dispose()
     }
   }
-  if (await shows(confirmText)) return { kind: 'confirm', mobile: true }
+  if (
+    code ||
+    (await shows(confirmText)) ||
+    (await shows(/^扫码登录$/)) ||
+    (await has(loginButton + ', input[type=password]'))
+  )
+    return { kind: 'login' }
 }
 
 async function profile(p: Page) {
@@ -189,13 +185,13 @@ async function accountPath(p: Page) {
   }, base)
 }
 
-type Peer = Awaited<ReturnType<typeof profile>> & { id: string }
+type Peer = Awaited<ReturnType<typeof profile>> & { id: string; uid?: string }
 type Chat = { page: Page; peer: Peer; opened: number }
 
-// All selectors operate on the rendered page. No cookies, private APIs or chat traffic are read.
-async function snapshot(p: Page, peer: Peer) {
-  const result = await p.evaluate(
-    ({ peer, editor, base }) => {
+// Older layouts can only be used when the header links unambiguously identify this friend.
+async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
+  const data = await p.evaluate(
+    ({ peer, editor, base, catchUp }) => {
       if (location.origin !== base) return null
       const visible = (el: Element) => el.getClientRects().length > 0
       const pick = (root: Element | Document, s: string) =>
@@ -239,7 +235,7 @@ async function snapshot(p: Page, peer: Peer) {
             if (itemSet.has(node)) return false
           return true
         })
-        .slice(-60)
+        .slice(catchUp ? 0 : -60)
       const rows = outer.map((el) => {
         const attr = el.dataset.direction ?? ''
         const cls = el.className
@@ -261,8 +257,15 @@ async function snapshot(p: Page, peer: Peer) {
         )
         const text = unsupported ? '' : (content?.innerText ?? '').trim()
         const raw = el.dataset.messageId || el.dataset.msgId || el.getAttribute('data-client-message-id') || ''
-        const time = Number(el.dataset.timestamp || 0)
-        return { raw, side, text, time: time > 0 ? (time < 1e12 ? time * 1000 : time) : undefined }
+        // Use the message's own metadata, never dates typed into the chat body.
+        const stamp =
+          el.dataset.timestamp ||
+          el.dataset.sendTime ||
+          el.dataset.createTime ||
+          el.dataset.time ||
+          el.querySelector('time[datetime]')?.getAttribute('datetime') ||
+          ''
+        return { raw, side, text, stamp }
       })
       return {
         rows,
@@ -270,8 +273,14 @@ async function snapshot(p: Page, peer: Peer) {
         draft: (box.innerText || box.getAttribute('value') || '').trim(),
       }
     },
-    { peer, editor, base },
+    { peer: { id: peer.id, avatar: peer.avatar }, editor, base, catchUp },
   )
+  if (!data) return
+  return { ...data, rows: data.rows.map(({ stamp, ...row }) => ({ ...row, time: messageTime(stamp) })) }
+}
+
+async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
+  const result = (await imSnapshot(p, peer, owner, catchUp)) ?? (await renderedSnapshot(p, peer, catchUp))
   if (!result || (!result.rows.length && !result.empty))
     throw new Notice('无法可靠确认单聊对象或消息列表，已暂停。请打开浏览器核对页面。')
   const messages = result.rows.map((r, i) => {
@@ -287,9 +296,9 @@ export class DouyinBrowser implements Channel {
   private context?: BrowserContext
   private home?: Page
   private chats = new Map<string, Chat>()
+  private owner?: string
+  private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
   private authAt = 0
-  private prompted = false
-  private hadQR = false
   private probeAt = 0
   constructor(
     private root = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'data', 'douyin-roam'),
@@ -321,10 +330,9 @@ export class DouyinBrowser implements Channel {
       const page = ctx.pages()[0] ?? (await ctx.newPage())
       for (const extra of ctx.pages().slice(1)) await extra.close()
       this.home = page
-      this.prompted = false
-      this.hadQR = false
       this.probeAt = 0
       this.authAt = 0
+      if (!manual) this.selfData.set(page, webProfile(page))
       await page.goto(base + '/user/self', { waitUntil: 'domcontentloaded' })
     } catch {
       await this.close()
@@ -334,6 +342,8 @@ export class DouyinBrowser implements Channel {
   async close() {
     const ctx = this.context
     this.context = undefined
+    this.selfData = new WeakMap()
+    this.owner = undefined
     this.chats.clear()
     this.home = undefined
     if (ctx) await ctx.close()
@@ -344,22 +354,30 @@ export class DouyinBrowser implements Channel {
     await rm(join(this.root, directory), { recursive: true, force: true, maxRetries: 3 })
   }
   private async visitSelf(p: Page, probePath?: string) {
+    this.selfData.set(p, webProfile(p))
     await p.goto(base + (probePath ?? '/user/self'), { waitUntil: 'domcontentloaded' })
     await p
-      .locator(userInfo + ',h1' + (probePath ? ', ' + qrImage : ''))
+      .locator(userInfo + ', h1')
       .filter({ visible: true })
       .first()
       .waitFor({ timeout: 5000 })
       .catch(() => {})
   }
-  private async checkPage(p: Page, manual = false): Promise<Identity | undefined> {
-    const step = await loginStep(p.mainFrame(), manual || this.hadQR)
-    if (step && (manual || step.kind === 'verify')) return step
+  private async checkPage(p: Page): Promise<Identity | undefined> {
     if (await blocked(p)) return { kind: 'verify' }
-    const self = await profile(p)
-    if (self.self && self.number && new URL(p.url()).pathname.startsWith('/user/')) {
+    const step = await loginStep(p.mainFrame())
+    if (step) return step
+    const dom = await profile(p)
+    const response = this.selfData.get(p)
+    const api =
+      dom.self && !this.owner ? await Promise.race([response, wait(500).then(() => undefined)]) : await response
+    if (api && this.owner && this.owner !== api.uid) throw new Notice('账号身份变化，请重新连接。')
+    if (api && (await blocked(p))) return { kind: 'verify' }
+    if (api?.number && dom.self && dom.number && dom.number !== api.number) return { kind: 'unconfirmed' }
+    const self = api?.number ? api : dom
+    if ((api?.number || (dom.self && new URL(p.url()).pathname.startsWith('/user/'))) && self.number) {
+      this.owner = api?.uid
       this.authAt = Date.now()
-      this.hadQR = false
       this.probeAt = 0
       return {
         kind: 'ready',
@@ -367,39 +385,45 @@ export class DouyinBrowser implements Channel {
         label: (self.name || '抖音号') + ' · 尾号 ' + self.number.slice(-4),
       }
     }
-    return step
   }
-  // Never navigate, click or capture the window where the user is entering a code.
-  // A signed-in header on the feed is only a cue to recheck /user/self in the background.
+  // Keep cookie data local to this check. Callers only receive a boolean.
+  async hasSession() {
+    if (!this.context) return false
+    const now = Date.now() / 1000
+    return (await this.context.cookies(base + '/')).some(
+      ({ name, value, expires, partitionKey }) =>
+        (name === 'sessionid' || name === 'sessionid_ss') &&
+        !partitionKey &&
+        value.length > 0 &&
+        value !== 'deleted' &&
+        (expires === -1 || expires > now),
+    )
+  }
+  // During login only look for blockers. Never navigate, click or capture the user's window.
   async loginComplete() {
-    let signedIn = false
     try {
-      for (const page of this.context?.pages() ?? []) {
-        const visible = (selector: string) =>
-          page.locator(selector).filter({ visible: true }).first().isVisible()
-        if (await visible('input[autocomplete="one-time-code"], input[placeholder*="验证码"]')) return false
-        const result = await this.checkPage(page, true)
-        if (result?.kind === 'verify' || result?.kind === 'confirm') return false
-        if (result?.kind === 'ready') signedIn = true
-        else {
-          if (await visible(loginButton + ', ' + qrImage)) return false
-          if (
-            await visible(
-              '[data-e2e="top-avatar"] img, img[data-e2e="top-avatar"], a[href^="/user/self"] img, button:text-is("退出登录")',
-            )
-          )
-            signedIn = true
-        }
+      if (!(await this.hasSession())) return false
+      const pages = this.context?.pages() ?? []
+      for (const page of pages) {
+        if (await blocked(page)) return false
+        if (
+          await page
+            .locator('[role="dialog"], [aria-modal="true"], dialog[open]')
+            .filter({ visible: true })
+            .first()
+            .isVisible()
+        )
+          return false
+        if (await loginStep(page.mainFrame())) return false
       }
+      return pages.length > 0
     } catch {
       // A redirect or closing popup can destroy the execution context mid-check.
       return false
     }
-    return signedIn
   }
   private async probeLogin(path = '/user/self', immediate = false) {
-    // A cached QR or confirmation can outlive the login. Only probe from headless
-    // mode, and keep the original tab intact in case it still needs verification.
+    // Only probe from the background browser when the feed replaces the profile.
     if (!this.probeAt && !immediate) this.probeAt = Date.now() + 6000
     if (Date.now() < this.probeAt) return
     this.probeAt = Date.now() + 30000
@@ -416,83 +440,48 @@ export class DouyinBrowser implements Channel {
   async identity(refresh = false): Promise<Identity> {
     const p = this.home
     if (!p || p.isClosed()) throw new Notice('浏览器已关闭，请重新连接。')
+    // Check before navigating and again before trusting the result. A redirect
+    // can revoke the cookie, and a cached profile can outlive a session.
+    if (!(await this.hasSession())) return { kind: 'login' }
     if (refresh || (Date.now() - this.authAt > 180000 && this.authAt !== 0)) {
       this.probeAt = 0
       await this.visitSelf(p)
     }
-    if (this.hadQR) {
-      for (const popup of p.context().pages()) {
-        if (popup === p || (await popup.opener()) !== p) continue
-        const step = await loginStep(popup.mainFrame(), true).catch((error) => {
-          if (!popup.isClosed()) throw error
-        })
-        if (step?.kind === 'verify') return step
-      }
+    let result = await this.checkPage(p)
+    if (!result) {
+      const path = await accountPath(p)
+      result = await this.probeLogin(path, !!path || refresh)
     }
-    const result = await this.checkPage(p)
     if (result?.kind !== 'ready') this.authAt = 0
-    if (result) {
-      if (result.kind === 'confirm') {
-        this.hadQR = true
-        return (await this.probeLogin()) ?? result
-      }
-      return result
-    }
-    if (this.hadQR) {
-      const check = await this.probeLogin(await accountPath(p))
-      if (check) return check
-    }
-    // The web login dialog also uses generated class names. Only consider
-    // square images in the nearest QR panel, never screenshot the whole page.
-    const panel = p
-      .getByText('扫码登录', { exact: true })
-      .filter({ visible: true })
-      .locator('xpath=ancestor::*[.//img or .//canvas][1]')
-    const qr = panel.locator('img,canvas').or(p.locator(qrImage))
-    for (const image of (await qr.all()).slice(0, 10)) {
-      const rect = await image.boundingBox()
-      if (
-        rect &&
-        rect.width > 110 &&
-        Math.abs(rect.width - rect.height) < 12 &&
-        rect.width < 410 &&
-        (await image.evaluate(
-          (el) => !(el instanceof HTMLImageElement) || (el.complete && el.naturalWidth > 100),
-        ))
-      ) {
-        const png = await image.screenshot({ type: 'png', timeout: 1800 }).catch(() => null)
-        if (png) {
-          this.hadQR = true
-          if (!this.probeAt) this.probeAt = Date.now() + 6000
-          return { kind: 'login', qr: 'data:image/png;base64,' + png.toString('base64') }
-        }
-      }
-    }
-    if (this.hadQR) return { kind: 'confirm', mobile: false }
-    const login = p.locator(loginButton).filter({ visible: true }).first()
-    if (await login.isVisible()) {
-      if (!this.prompted) {
-        this.prompted = true
-        await login.click({ timeout: 1500 }).catch(() => {})
-      }
-      return { kind: 'login' }
-    }
-    if (await p.getByText('扫码登录', { exact: true }).filter({ visible: true }).first().isVisible())
-      return { kind: 'login' }
-    const path = await accountPath(p)
-    return (await this.probeLogin(path, !!path || refresh)) ?? { kind: 'unconfirmed' }
+    if (!(await this.hasSession())) return { kind: 'login' }
+    return result ?? { kind: 'unconfirmed' }
   }
   private async verified(p: Page, id: string): Promise<Peer> {
     profileId.parse(id)
+    const response = webProfile(p, id)
     await p.goto(base + '/user/' + id, { waitUntil: 'domcontentloaded' })
-    await p
-      .getByText(/^(互相关注|相互关注|互关)$/)
-      .first()
-      .waitFor({ timeout: 6000 })
-      .catch(() => {})
+    // Modern pages can display a cached follow button before the relationship response.
+    const api = this.owner
+      ? await response
+      : await Promise.race([
+          response,
+          p
+            .getByText(/^(互相关注|相互关注|互关)$/)
+            .first()
+            .waitFor({ timeout: 6000 })
+            .catch(() => {})
+            .then(() => wait(400))
+            .then(() => undefined),
+        ])
     if (await blocked(p)) throw new Notice('抖音要求安全验证，请打开浏览器接管。')
+    if (new URL(p.url()).pathname.split('/')[2] !== id) throw new Notice('好友主页发生跳转，请核对账号。')
+    if (api) {
+      if (!api.mutual || api.uid === this.owner)
+        throw new Notice('未能从好友主页确认互相关注，请核对账号、好友关系和页面。')
+      return { uid: api.uid, name: api.name, id, mutual: true, self: false, avatar: '', number: '' }
+    }
     const data = await profile(p)
-    if (new URL(p.url()).pathname.split('/')[2] !== id || !data.mutual || !data.name || data.self)
+    if (!data.mutual || !data.name || data.self)
       throw new Notice('未能从好友主页确认互相关注，请核对账号、好友关系和页面。')
     return { ...data, id }
   }
@@ -532,6 +521,10 @@ export class DouyinBrowser implements Channel {
     try {
       const peer = await this.verified(p, id)
       const action = p.getByText(/^私信$/).filter({ visible: true })
+      await action
+        .first()
+        .waitFor({ timeout: 5000 })
+        .catch(() => {})
       if ((await action.count()) !== 1) throw new Notice('未找到唯一的私信入口，已暂停。')
       const popup = p.waitForEvent('popup', { timeout: 1800 }).catch(() => null)
       await action.click()
@@ -539,7 +532,14 @@ export class DouyinBrowser implements Channel {
       if (page !== p) await p.close()
       await page.locator(editor).filter({ visible: true }).first().waitFor({ timeout: 9000 })
       if (await blocked(page)) throw new Notice('需要验证后才能查看私信。')
-      await wait(700)
+      if (peer.uid)
+        await page
+          .locator('[data-message-server-id]')
+          .filter({ visible: true })
+          .first()
+          .waitFor({ timeout: 5000 })
+          .catch(() => {})
+      else await wait(700)
       const chat = { page, peer, opened: Date.now() }
       this.chats.set(id, chat)
       return chat
@@ -548,31 +548,33 @@ export class DouyinBrowser implements Channel {
       throw e
     }
   }
-  async read(id: string) {
+  async read(id: string, catchUp = false) {
     const { page, peer } = await this.chat(id)
-    const v = await snapshot(page, peer)
+    const v = await snapshot(page, peer, this.owner, catchUp)
     if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
     return v.messages
   }
   async send(id: string, account: string, expected: string, text: string, valid: () => boolean) {
     const who = await this.identity(true)
+    if (who.kind === 'login') return false
     if (who.kind !== 'ready' || who.id !== account) throw new Notice('账号身份变化，停止发送。')
     const peer = await this.temporary((p) => this.verified(p, id))
     const { page } = await this.chat(id)
-    const before = await snapshot(page, peer)
+    const before = await snapshot(page, peer, this.owner)
     if (!valid() || latest(before.messages) !== expected || before.draft) return false
     const input = page.locator(editor).filter({ visible: true })
     if ((await input.count()) !== 1) return false
     await input.fill(text)
-    const check = await snapshot(page, peer)
+    const check = await snapshot(page, peer, this.owner)
     if (!valid() || latest(check.messages) !== expected || check.draft !== text) {
       if (check.draft === text) await input.fill('')
       return false
     }
     const send = page.locator(sendButton).filter({ visible: true })
     const count = await send.count()
-    const final = await snapshot(page, peer)
-    if (!valid() || latest(final.messages) !== expected || final.draft !== text) {
+    const session = await this.hasSession()
+    const final = await snapshot(page, peer, this.owner)
+    if (!session || !valid() || latest(final.messages) !== expected || final.draft !== text) {
       if (final.draft === text) await input.fill('')
       return false
     }
@@ -581,7 +583,7 @@ export class DouyinBrowser implements Channel {
     else throw new Notice('发送按钮不唯一，请人工核对。')
     for (let i = 0; i < 8; i++) {
       await wait(350)
-      const after = await snapshot(page, peer)
+      const after = await snapshot(page, peer, this.owner)
       const last = after.messages.at(-1)
       if (!after.draft && last?.side === 'out' && last.text === text && last.id !== expected) return last.id
     }

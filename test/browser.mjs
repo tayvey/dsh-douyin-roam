@@ -19,6 +19,16 @@ let account = 'myaccount',
   chatPage,
   context
 const uid = 'uid_test123'
+// Synthetic cookies in an isolated offline profile. The fixture cannot reach Douyin.
+const cookie = {
+  name: 'sessionid',
+  value: 'offline-test-session',
+  domain: '.douyin.com',
+  path: '/',
+  httpOnly: true,
+  secure: true,
+  expires: Math.floor(Date.now() / 1000) + 3600,
+}
 const html = (path) => {
   if (path === '/user/self' && account === 'feed')
     return '<header><a data-e2e="top-avatar" href="/user/my_profile?from=header"><img width="32" height="32"></a></header><main>首页</main>'
@@ -56,6 +66,23 @@ chromium.launchPersistentContext = async (profile, settings) => {
 try {
   console.log('Using', browserPath())
   await channel.open(dir, false)
+  assert.equal(await channel.hasSession(), false)
+  assert.deepEqual(await channel.identity(), { kind: 'login' })
+  assert.equal(await channel.loginComplete(), false)
+  await context.addCookies([
+    { ...cookie, name: 'ttwid' },
+    { ...cookie, name: 'LOGIN_STATUS', value: '1' },
+    { ...cookie, domain: '.example.com' },
+    { ...cookie, name: 'sessionid_ss', value: '' },
+    { ...cookie, path: '/other' },
+    { ...cookie, expires: Math.floor(Date.now() / 1000) - 60 },
+  ])
+  assert.equal(await channel.hasSession(), false)
+  await context.addCookies([{ ...cookie, name: 'sessionid_ss', expires: -1 }])
+  assert.equal(await channel.hasSession(), true)
+  await context.clearCookies()
+  await context.addCookies([cookie])
+  assert.equal(await channel.hasSession(), true)
   const me = await channel.identity()
   assert.equal(me.kind, 'ready')
   assert(!me.label.includes('myaccount'))
@@ -70,6 +97,38 @@ try {
   assert.equal(receipt, latest(after))
   assert.equal(after.at(-1).text, '本地回复')
   assert.equal(after.at(-1).side, 'out')
+  // Expire the synthetic session between filling the editor and clicking Send.
+  const editor = chatPage.locator('[contenteditable]')
+  const hasSession = channel.hasSession.bind(channel)
+  channel.hasSession = async () => {
+    if ((await editor.innerText()) === '取消这条') await context.clearCookies()
+    return hasSession()
+  }
+  assert.equal(await channel.send(uid, me.id, receipt, '取消这条', () => true), false)
+  delete channel.hasSession
+  assert.equal(await channel.hasSession(), false)
+  assert.equal((await editor.innerText()).trim(), '')
+  await context.addCookies([cookie])
+  assert.equal(latest(await channel.read(uid)), receipt)
+  // Message times are scoped to individual bubbles. Never parse the text the friend typed.
+  const first = chatPage.locator('[data-message-id=msg1]')
+  const timestamp = Date.UTC(2026, 11, 16, 10, 20)
+  for (const [attr, value] of [
+    ['data-timestamp', timestamp / 1000],
+    ['data-send-time', timestamp],
+    ['data-create-time', new Date(timestamp).toISOString()],
+  ]) {
+    await first.evaluate((el, [name, value]) => el.setAttribute(name, value), [attr, String(value)])
+    assert.equal((await channel.read(uid))[0].time, timestamp)
+    await first.evaluate((el, name) => el.removeAttribute(name), attr)
+  }
+  await first.evaluate(
+    (el, time) => el.insertAdjacentHTML('afterbegin', '<time datetime="' + time + '"></time>'),
+    new Date(timestamp).toISOString(),
+  )
+  assert.equal((await channel.read(uid))[0].time, timestamp)
+  await first.locator('time').evaluate((el) => el.remove())
+  assert.equal((await channel.read(uid))[0].time, undefined)
   const profile = chatPage.locator('header a')
   await profile.evaluate((el) => el.removeAttribute('href'))
   await assert.rejects(channel.read(uid), /单聊/)
@@ -103,47 +162,18 @@ try {
   account = 'captcha'
   assert.equal((await channel.identity(true)).kind, 'verify')
   account = 'qr'
+  await context.clearCookies()
   await channel.open(dir, false)
-  assert.match((await channel.identity()).qr, /^data:image\/png/)
+  assert.deepEqual(await channel.identity(), { kind: 'login' })
   const login = context.pages()[0]
-  const alternateLogin = `<button>短信验证码登录</button><input placeholder="请输入手机号">
-    <input placeholder="请输入验证码"><button>获取验证码</button>
-    <div hidden>短信验证</div><iframe hidden srcdoc="<p>手机验证</p>"></iframe>`
-  await login.evaluate((form) => document.body.insertAdjacentHTML('beforeend', form), alternateLogin)
-  assert.match((await channel.identity()).qr, /^data:image\/png/)
-  const [popup] = await Promise.all([
-    login.waitForEvent('popup'),
-    login.evaluate(() => {
-      window.open('about:blank')
-    }),
-  ])
-  await popup.setContent('<title>短信验证</title><p>请输入短信验证码</p>')
-  assert.deepEqual(await channel.identity(), { kind: 'verify', method: 'sms' })
-  await popup.close()
-  await login.evaluate(() =>
-    document.body.insertAdjacentHTML('afterbegin', '<p>扫码成功，请在手机上确认登录</p>'),
-  )
-  assert.deepEqual(await channel.identity(), { kind: 'confirm', mobile: true })
-  await login.setContent('<main>正在登录</main>')
-  assert.deepEqual(await channel.identity(), { kind: 'confirm', mobile: false })
-  assert.equal(await login.locator('main').textContent(), '正在登录')
-  await login.setContent(
-    `<div role="dialog"><h2>短信验证</h2>验证码已发送至 138****1234
-    <input autocomplete="one-time-code" value="012345"></div>` + html('/user/self'),
-  )
-  assert.deepEqual(await channel.identity(), { kind: 'verify', method: 'sms' })
-  await login.setContent(
-    '<iframe srcdoc="<p>请验证绑定手机号</p><input placeholder=请输入短信验证码>"></iframe>',
-  )
-  assert.deepEqual(await channel.identity(), { kind: 'verify', method: 'sms' })
-  await login.setContent('<input placeholder="请输入验证码"><button>重新发送</button>')
-  assert.deepEqual(await channel.identity(), { kind: 'verify', method: 'sms' })
-  await login.setContent('<h2>请选择验证方式</h2>')
-  assert.equal((await channel.identity()).kind, 'verify')
-  await login.setContent('<p>请拖动滑块完成验证</p>')
-  assert.equal((await channel.identity()).kind, 'verify')
+  await context.addCookies([cookie])
+  await login.setContent('<button onclick="this.remove()">登录</button>')
+  assert.deepEqual(await channel.identity(), { kind: 'login' })
+  assert.equal(await login.locator('button').count(), 1)
+  assert.equal(context.pages().length, 1)
   await login.setContent('<main>首页</main>')
   account = 'myaccount'
+  assert.deepEqual(await channel.identity(), { kind: 'unconfirmed' })
   await new Promise((resolve) => setTimeout(resolve, 6100))
   assert.deepEqual(await channel.identity(), me)
   assert.equal(await login.locator('main').textContent(), '首页')
@@ -151,20 +181,23 @@ try {
   mutual = false
   await assert.rejects(channel.inspect(uid), /互相关注/)
 
-  // The original QR can stay on screen after the session has authenticated.
-  account = 'qr'
-  await channel.open(dir, false)
-  const stale = context.pages()[0]
-  assert.match((await channel.identity()).qr, /^data:image\/png/)
-  assert.match((await channel.identity()).qr, /^data:image\/png/)
-  account = 'myaccount'
-  await new Promise((resolve) => setTimeout(resolve, 6100))
-  assert.deepEqual(await channel.identity(), me)
-  assert.equal(await stale.locator('canvas').count(), 1)
-  assert.equal(context.pages().length, 1)
-
   // Rehearse a login in a dedicated window, including a challenge over a signed-in page.
-  const engine = new Roam({ ...initial(), directory: dir }, async () => {}, channel, {})
+  await context.clearCookies()
+  let now = Date.now()
+  const requests = []
+  const engine = new Roam(
+    { ...initial(), directory: dir },
+    async () => {},
+    channel,
+    {
+      check: async () => {},
+      async reply(_, history, input) {
+        requests.push({ history, input })
+        return { action: 'skip' }
+      },
+    },
+    () => now,
+  )
   account = 'qr'
   manual = true
   await engine.control('manual')
@@ -175,14 +208,36 @@ try {
   await engine.tick()
   assert.equal(engine.view().phase, 'manualLogin')
   assert.equal(await visible.locator('button').count(), 1)
-  assert.equal(engine.view().qr, undefined)
+  assert.equal(await visible.locator('canvas').count(), 1)
+  assert.equal('qr' in engine.view(), false)
   account = 'myaccount'
-  await visible.setContent(html('/user/self') + '<iframe srcdoc="<h2>短信验证</h2>"></iframe>')
+  await visible.setContent(html('/user/self'))
   await engine.tick()
   assert.equal(engine.view().phase, 'manualLogin')
-  await visible.setContent(html('/user/self') + '<input autocomplete="one-time-code">')
-  await engine.tick()
-  assert.equal(engine.view().phase, 'manualLogin')
+  assert.equal(await channel.loginComplete(), false)
+  await context.addCookies([cookie])
+  // Verification or an unfamiliar modal must keep the window open, even over a signed-in profile.
+  for (const step of [
+    '<p>扫码成功，请在手机上确认登录</p>',
+    '<button>短信验证码登录</button><input placeholder="请输入手机号"><input placeholder="请输入验证码">',
+    '<div role="dialog"><h2>短信验证</h2>验证码已发送至 138****1234<input autocomplete="one-time-code" value="012345"></div>',
+    '<iframe srcdoc="<p>请验证绑定手机号</p><input placeholder=请输入短信验证码>"></iframe>',
+    '<input placeholder="请输入验证码"><button>重新发送</button>',
+    '<input type="password">',
+    '<input autocomplete="one-time-code">',
+    '<h2>请选择验证方式</h2>',
+    '<p>请拖动滑块完成验证</p>',
+    '<div role="dialog">继续完成操作</div>',
+  ]) {
+    await visible.setContent(html('/user/self') + step)
+    now += 210000
+    assert.equal(await channel.loginComplete(), false, step)
+    await engine.tick()
+    assert.equal(engine.view().phase, 'manualLogin', step)
+    assert.equal(context.pages().length, 1)
+    assert.equal(visible.isClosed(), false)
+    assert.doesNotMatch(JSON.stringify(engine.view()), /012345|138\*|base64/)
+  }
   await visible.setContent(html('/user/self'))
   const [challenge] = await Promise.all([
     visible.waitForEvent('popup'),
@@ -190,19 +245,38 @@ try {
       window.open('about:blank')
     }),
   ])
+  await challenge.goto('https://www.douyin.com/user/self')
   await challenge.setContent('<h2>请完成安全验证</h2>')
   await engine.tick()
   assert.equal(engine.view().phase, 'manualLogin')
   await challenge.close()
   assert.equal(await channel.loginComplete(), true)
-  await visible.setContent(
-    '<main>首页</main><a href="/user/self"><img src="/avatar.png" width=32 height=32></a>',
-  )
+  await visible.setContent('<main>首页，没有头像和个人资料</main>')
+  assert.equal(await channel.loginComplete(), true)
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manualLogin')
+  assert.equal(visible.isClosed(), false)
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manual')
+  assert.match(engine.view().note, /已检测到登录/)
+  now += 600000
+  await engine.tick()
+  assert.equal(visible.isClosed(), false)
+  assert.equal(context.pages().length, 1)
+  assert.equal(await visible.locator('main').textContent(), '首页，没有头像和个人资料')
+  await visible.close()
+  // On restart, a stale login page can survive until the first profile reload.
+  account = 'qr'
   manual = false
   await engine.tick()
   assert.equal(visible.isClosed(), true)
+  assert.equal(engine.view().phase, 'restoring')
+  account = 'myaccount'
+  now += 6100
+  await engine.tick()
   assert.equal(engine.view().phase, 'ready')
   assert.equal(engine.view().account, me.label)
+  assert.doesNotMatch(JSON.stringify(engine.view()), /offline-test-session|sessionid/)
   assert.equal(engine.view().stats.calls, 0)
 
   // Explicit restore can land on the feed without ever showing a QR in the new browser.
@@ -215,6 +289,79 @@ try {
   assert.equal(engine.view().account, me.label)
   assert.deepEqual(await channel.identity(true), me)
   assert.equal(context.pages().length, 1)
+
+  // Closing the last page of an active takeover must resume the original task without a UI click.
+  account = 'myaccount'
+  mutual = true
+  const { settings, revision } = engine.view()
+  await engine.configure(
+    { ...settings, workspace: 'test', model: 'offline', provider: 'test', merge: 0 },
+    revision,
+  )
+  await engine.add('https://www.douyin.com/user/' + uid)
+  await engine.friend(uid, 'enable')
+  await engine.control('start')
+  await engine.tick()
+  assert.equal(engine.view().phase, 'running')
+  manual = true
+  await engine.control('manual')
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manual')
+  assert.equal(engine.view().resumeAfterTakeover, true)
+  await context.pages()[0].close()
+  manual = false
+  await engine.tick()
+  assert.equal(engine.view().phase, 'running')
+  assert.equal('mode' in engine.view().settings, false)
+  await engine.tick()
+  assert.equal(engine.view().stats.calls, 0)
+  // A later manual reply is older than the live 60-bubble window but still rendered on the page.
+  const inbox = context
+    .pages()
+    .find((page) => page.url().endsWith(uid))
+    .locator('#messages')
+  const append = (id, side, text, timestamp) =>
+    inbox.evaluate(
+      (el, data) => {
+        const item = document.createElement('div')
+        item.dataset.messageId = data.id
+        item.dataset.direction = data.side
+        item.dataset.timestamp = String(data.timestamp)
+        const span = document.createElement('span')
+        span.className = 'textMessage'
+        span.textContent = data.text
+        item.append(span)
+        el.append(item)
+      },
+      { id, side, text, timestamp },
+    )
+  const minute = 60000
+  await append('manual1', 'out', '开会中', now)
+  await engine.tick()
+  assert.equal(engine.view().friends[0].until, now + 30 * minute)
+  await append('manual2', 'out', '稍后聊', now + 20 * minute)
+  await inbox.evaluate((el) => {
+    for (let i = 0; i < 61; i++)
+      el.insertAdjacentHTML(
+        'beforeend',
+        '<div data-message-id="media' + i + '" data-direction="in"><video></video></div>',
+      )
+  })
+  await append('during', 'in', '好的', now + 22 * minute)
+  now += 30 * minute
+  await engine.tick()
+  assert.equal(engine.view().friends[0].until, now + 20 * minute)
+  now += 20 * minute
+  await engine.tick()
+  assert.equal(engine.view().friends[0].until, 0)
+  assert.equal(requests.length, 0)
+  await append('new', 'in', '忙完了吗', now)
+  await engine.tick()
+  assert.deepEqual(
+    requests.map(({ history, input }) => [history.map((x) => x.text), input]),
+    [[['开会中', '稍后聊', '好的'], '忙完了吗']],
+  )
+  await engine.control('pause')
 
   // A header, an unrelated account, or an empty page cannot prove the account identity.
   const feed = context.pages()[0]
@@ -232,7 +379,106 @@ try {
   assert.deepEqual(await channel.identity(), { ...me, label: '抖音号 · 尾号 ount' })
   await feed.setContent('<button>登录</button>')
   assert.equal((await channel.identity()).kind, 'login')
+  account = 'myaccount'
+  await feed.setContent(html('/user/self'))
+  await context.clearCookies()
+  assert.equal((await channel.identity()).kind, 'login')
+  await engine.tick()
+  assert.equal(engine.view().phase, 'login')
+  assert.equal(channel.alive(), false)
   await engine.dispose()
+  // Use the same navigation, IM object binding, newest-first list and editor as the web client.
+  // This fixture has no "edit profile" button, chat profile link or readable message text in the DOM.
+  await channel.open(dir, false)
+  await context.addCookies([cookie])
+  const ownerUid = '9007199254740992',
+    friendUid = '9007199254740993'
+  const profileBase = '/aweme/v1/web/user/profile/'
+  const conversation = '0:1:' + ownerUid + ':' + friendUid
+  const calls = []
+  await context.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin !== 'https://www.douyin.com') return route.abort()
+    if (url.pathname.startsWith(profileBase)) {
+      const own = url.pathname.endsWith('/self/')
+      calls.push(own ? 'self' : 'other')
+      return route.fulfill({
+        json: {
+          status_code: 0,
+          user: {
+            uid: own ? ownerUid : friendUid,
+            sec_uid: own ? 'self_test' : uid,
+            unique_id: own ? 'myaccount' : 'testfriend',
+            nickname: own ? '测试账号' : '接口好友',
+            follow_status: mutual ? 2 : 1,
+            follower_status: 1,
+          },
+        },
+      })
+    }
+    if (route.request().resourceType() !== 'document') return route.abort()
+    const self = url.pathname === '/user/self'
+    const response = profileBase + (self ? 'self/' : 'other/?sec_user_id=' + uid)
+    const page = self
+      ? '<h1>当前用户</h1>'
+      : `
+      <button>互相关注</button>
+      <button onclick="document.querySelector('main').hidden=false">私信</button>
+      <main class="imContainer" hidden>
+        <h2 class="StackLayoutStackChatHeadertitle">测试好友</h2>
+        <section class="componentsRightPanelwrapper">
+          <div contenteditable="true" class="messageEditorinputArea">&#8203;</div>
+          <button class="messageMsgInputpublishBtn">发出</button>
+        </section>
+      </main>
+      <script>
+        const panel=document.querySelector('section')
+        const box=panel.querySelector('[contenteditable]')
+        const props={curConversation:{id:'${conversation}'},opponentUserProfile:{uid:'${friendUid}',sec_uid:'${uid}'}}
+        document.querySelector('h2').__reactFiber$mock={return:{memoizedProps:props}}
+        function add(n,text,isFromMe){
+          const serverId=String(9200000000000000000n+BigInt(n))
+          const message={
+            serverId, indexInConversation:serverId,conversationId:'${conversation}',conversationType:1,
+            type:7,isNormalMsg:true,isStrangerMessage:false,isRecalled:false,serverStatus:0,
+            sender:isFromMe?'${ownerUid}':'${friendUid}',secSender:isFromMe?'self_test':'${uid}',isFromMe,
+            createdAt:new Date(1700000000000+n),content:JSON.stringify({text})
+          }
+          const row=document.createElement('div')
+          row.dataset.messageServerId=serverId
+          row.__reactFiber$mock={return:{memoizedProps:{message}}}
+          row.innerText='仅按接口读取'
+          panel.prepend(row)
+        }
+        add(1,'第一条',true)
+        add(2,'新来信',false)
+        panel.querySelector('button').onclick=()=>{add(3,box.innerText,true);box.innerText=''}
+      </script>`
+    return route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: '<!doctype html><body>' + page + '<script>fetch("' + response + '")</script></body>',
+    })
+  })
+  assert.deepEqual(await channel.identity(true), me)
+  assert.equal(await channel.inspect(uid), '接口好友')
+  const current = await channel.read(uid, true)
+  assert.deepEqual(
+    current.map((r) => [r.side, r.text, r.time]),
+    [
+      ['out', '第一条', 1700000000001],
+      ['in', '新来信', 1700000000002],
+    ],
+  )
+  const confirmed = await channel.send(uid, me.id, latest(current), '测试回执', () => true)
+  assert.ok(confirmed)
+  assert.equal(latest(await channel.read(uid)), confirmed)
+  mutual = false
+  await assert.rejects(
+    channel.send(uid, me.id, confirmed, '取消互关后禁止发送', () => true),
+    /互相关注/,
+  )
+  assert.ok(calls.includes('self') && calls.includes('other'))
+  await channel.close()
   await channel.erase(dir)
   assert.equal(channel.alive(), false)
   console.log('Passed offline browser checks with all page requests intercepted.')

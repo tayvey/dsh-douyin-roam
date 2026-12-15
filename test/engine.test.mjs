@@ -10,14 +10,15 @@ import { peerId } from '../lib/browser.js'
 const a = 'friend-a',
   b = 'friend-b'
 const msg = (id, text = 'hi', side = 'in') => ({ id, text, side })
-async function harness(mode = 'auto', reply, send, restore) {
+async function harness(reply, send, restore, history) {
   let now = new Date(2026, 11, 16, 14, 30).valueOf(),
     open = false,
+    session = true,
     saved,
     who = 'owner'
   const calls = [],
     sends = [],
-    rows = { [a]: [msg('old')], [b]: [] }
+    rows = history ?? { [a]: [msg('old')], [b]: [] }
   const bridge = {
     open: async () => {
       open = true
@@ -27,7 +28,8 @@ async function harness(mode = 'auto', reply, send, restore) {
     },
     erase: async () => {},
     alive: () => open,
-    identity: async () => ({ kind: 'ready', id: who, label: '昵称' }),
+    hasSession: async () => session,
+    identity: async () => (session ? { kind: 'ready', id: who, label: '昵称' } : { kind: 'login' }),
     release: async () => {},
     read: async (id) => rows[id],
     inspect: async () => '好友',
@@ -47,9 +49,9 @@ async function harness(mode = 'auto', reply, send, restore) {
       return { action: 'reply', text: '回' + input }
     },
   }
-  const state = restore ?? initial()
+  const state = restore ?? { ...initial(), account: 'owner', accountName: '昵称' }
   if (!restore) {
-    state.settings = { ...state.settings, workspace: 'work', provider: 'test', model: 'test', mode, merge: 0 }
+    state.settings = { ...state.settings, workspace: 'work', provider: 'test', model: 'test', merge: 0 }
     state.friends = [a, b].map((id) => ({ id, name: id, enabled: true, until: 0 }))
   }
   const engine = new Roam(
@@ -72,77 +74,96 @@ async function harness(mode = 'auto', reply, send, restore) {
   await tick()
   return {
     engine,
+    bridge,
+    models,
     tick,
     state,
     rows,
     calls,
     sends,
+    get now() {
+      return now
+    },
     get saved() {
       return saved
     },
     switch() {
       who = 'second'
     },
+    expire() {
+      session = false
+    },
   }
 }
-test('manual verification returns to the same background profile without starting replies', async () => {
+test('a successful login keeps the window open until the user closes it, then verifies without replying', async () => {
   let now = 0
-  let identity = { kind: 'login', qr: 'temporary-qr' }
+  let complete = false
+  let open = false
   const opens = []
-  const saved = []
   const browser = {
     async open(directory, manual) {
       opens.push([directory, manual])
+      open = true
     },
     async identity() {
       assert.equal(opens.at(-1)[1], false)
-      return identity
+      return { kind: 'ready', id: 'owner', label: '昵称' }
     },
     async loginComplete() {
       assert.equal(opens.at(-1)[1], true)
-      return identity.kind === 'ready'
+      return complete
     },
-    alive: () => true,
+    alive: () => open,
+    hasSession: async () => complete,
     async close() {},
   }
   const state = initial()
   const engine = new Roam(
     state,
-    async (value) => saved.push(value),
+    async () => {},
     browser,
     {},
     () => now,
   )
   await engine.control('connect')
-  assert.equal(engine.view().qr, 'temporary-qr')
-  now = 179000
-  identity = { kind: 'confirm', mobile: true }
-  await engine.tick()
-  assert.equal(engine.view().phase, 'confirm')
-  assert.match(engine.view().note, /手机/)
-  assert.equal(engine.view().qr, undefined)
-  now += 4000
-  identity = { kind: 'verify', method: 'sms' }
-  await engine.tick()
-  assert.equal(engine.view().phase, 'verify')
-  assert.match(engine.view().note, /短信验证/)
-  assert.equal(engine.view().qr, undefined)
-  assert.deepEqual(opens, [[state.directory, false]])
-  await engine.control('manual')
+  assert.equal(engine.view().phase, 'manualLogin')
+  assert.equal('qr' in engine.view(), false)
   now += 200000
   await engine.tick()
   assert.equal(engine.view().phase, 'manualLogin')
-  assert.match(engine.view().note, /自动关闭并恢复后台/)
-  assert.equal(opens.length, 2)
-  identity = { kind: 'ready', id: 'owner', label: '昵称' }
+  assert.match(engine.view().note, /完成登录和验证/)
+  assert.deepEqual(opens, [[state.directory, true]])
+  complete = true
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manualLogin')
+  complete = false
+  await engine.tick()
+  complete = true
   await Promise.all([engine.tick(), engine.tick()])
+  assert.equal(engine.view().phase, 'manual')
+  assert.match(engine.view().note, /已检测到登录/)
+  now += 600000
+  await engine.tick()
+  assert.deepEqual(opens, [[state.directory, true]])
+  assert.equal(engine.view().account, '')
+  complete = false
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manualLogin')
+  complete = true
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manualLogin')
+  await engine.tick()
+  assert.equal(engine.view().phase, 'manual')
+  assert.deepEqual(opens, [[state.directory, true]])
+  open = false
+  await engine.tick()
   assert.equal(engine.view().phase, 'ready')
+  assert.match(engine.view().note, /AI 回复已暂停/)
   assert.equal(engine.view().account, '昵称')
-  assert.deepEqual(
-    opens,
-    [false, true, false].map((manual) => [state.directory, manual]),
-  )
-  assert.doesNotMatch(JSON.stringify(saved), /temporary-qr/)
+  assert.deepEqual(opens, [
+    [state.directory, true],
+    [state.directory, false],
+  ])
   assert.equal(engine.view().stats.calls, 0)
   await engine.dispose()
 })
@@ -153,9 +174,10 @@ test('closing the login window before the next poll rechecks the saved session o
     const opens = []
     const browser = {
       open: async (_, manual) => opens.push(manual),
-      alive: () => false,
+      alive: () => opens.at(-1) === false,
+      hasSession: async () => loggedIn,
       identity: async () =>
-        loggedIn && now ? { kind: 'ready', id: 'owner', label: '昵称' } : { kind: 'login', qr: 'new-qr' },
+        loggedIn && now ? { kind: 'ready', id: 'owner', label: '昵称' } : { kind: 'login' },
       close: async () => {},
     }
     const engine = new Roam(
@@ -173,19 +195,146 @@ test('closing the login window before the next poll rechecks the saved session o
     now = loggedIn ? 2000 : 6000
     await engine.tick()
     assert.equal(engine.view().phase, loggedIn ? 'ready' : 'login')
-    assert.equal(engine.view().qr, loggedIn ? undefined : 'new-qr')
+    assert.equal('qr' in engine.view(), false)
+    now += 200000
+    await engine.tick()
+    assert.equal(engine.view().phase, loggedIn ? 'ready' : 'login')
     assert.deepEqual(opens, [true, false])
     await engine.dispose()
   }
 })
 
-test('an intentional takeover stays open until closed and leaves replies paused', async () => {
+for (const end of ['close', 'connect']) {
+  test(`${end} resumes auto replies and adds takeover messages only to context`, async () => {
+    const h = await harness()
+    h.state.settings.restore = end === 'connect'
+    h.state.settings.merge = 2
+    h.rows[a].push(msg('before', '你在吗'))
+    await h.tick()
+    await h.engine.control('manual')
+    assert.equal(h.engine.view().resumeAfterTakeover, true)
+    assert.equal(h.saved.resume, false)
+    assert.equal('drafts' in h.engine.view(), false)
+    await assert.rejects(h.engine.control('start'), /接管/)
+    h.rows[a].push(msg('manual', '在呢', 'out'), msg('during', '好呀'))
+    await h.tick(200000)
+    assert.equal(h.engine.view().phase, 'manual')
+    if (end === 'connect') await h.engine.control('connect')
+    else {
+      await h.bridge.close()
+      await h.tick()
+    }
+    assert.equal(h.engine.view().phase, 'running')
+    assert.equal(h.engine.view().resumeAfterTakeover, false)
+    assert.equal(h.saved.resume, h.state.settings.restore)
+    await h.tick()
+    await h.tick(2000)
+    assert.equal(h.calls.length, 0)
+    assert.equal(h.sends.length, 0)
+    h.rows[a].push(msg('after', '新消息'))
+    await h.tick()
+    await h.tick(2000)
+    assert.deepEqual(h.calls, [
+      {
+        input: '新消息',
+        context: [
+          { who: '好友', text: '你在吗' },
+          { who: '本账号手动发送', text: '在呢' },
+          { who: '好友', text: '好呀' },
+        ],
+      },
+    ])
+    assert.equal(h.sends.length, 1)
+    assert.equal(h.sends[0].text, '回新消息')
+    await h.engine.dispose()
+  })
+}
+
+test('closing a takeover keeps paused tasks paused and never starts a changed configuration', async () => {
+  for (const action of ['paused', 'pause', 'configure', 'disable']) {
+    const h = await harness()
+    if (action === 'paused') await h.engine.control('pause')
+    await h.engine.control('manual')
+    if (action === 'pause') await h.engine.control('pause')
+    if (action === 'configure') await h.engine.configure({ ...h.state.settings, history: 5 }, h.state.revision)
+    if (action === 'disable') {
+      await h.engine.friend(a, 'disable')
+      await h.engine.friend(b, 'disable')
+    }
+    assert.equal(h.engine.view().phase, 'manual')
+    assert.equal(h.engine.view().resumeAfterTakeover, false)
+    await h.bridge.close()
+    await h.tick()
+    assert.equal(h.engine.view().phase, 'ready')
+    assert.equal(h.saved.resume, false)
+    await h.engine.dispose()
+  }
+})
+
+test('takeover waits for identity and revalidates the model before resuming', async () => {
   const h = await harness()
   await h.engine.control('manual')
-  await h.tick(200000)
-  assert.equal(h.engine.view().phase, 'manual')
-  await h.engine.control('connect')
-  assert.equal(h.engine.view().phase, 'ready')
+  await h.bridge.close()
+  const identity = h.bridge.identity
+  h.bridge.identity = async () => ({ kind: 'unconfirmed' })
+  let checks = 0
+  h.models.check = async () => checks++
+  await h.tick()
+  assert.equal(h.engine.view().phase, 'restoring')
+  await h.tick(7000)
+  assert.equal(h.engine.view().phase, 'unconfirmed')
+  assert.equal(checks, 0)
+  assert.equal(h.calls.length, 0)
+  h.bridge.identity = identity
+  await h.tick()
+  assert.equal(checks, 1)
+  assert.equal(h.engine.view().phase, 'running')
+  await h.engine.dispose()
+})
+
+test('a failed account or model check cancels automatic takeover recovery', async () => {
+  for (const [action, phase] of [
+    ['switch', 'error'],
+    ['expire', 'login'],
+    ['verify', 'verify'],
+    ['timeout', 'error'],
+    ['model', 'error'],
+  ]) {
+    const h = await harness()
+    await h.engine.control('manual')
+    await h.bridge.close()
+    if (action === 'switch') h.switch()
+    if (action === 'expire') h.expire()
+    if (action === 'verify') h.bridge.identity = async () => ({ kind: 'verify' })
+    if (action === 'timeout') h.bridge.identity = async () => ({ kind: 'unconfirmed' })
+    if (action === 'model')
+      h.models.check = async () => {
+        throw new Error('offline')
+      }
+    await h.tick()
+    await h.tick(7000)
+    if (action === 'timeout') await h.tick(181000)
+    assert.equal(h.engine.view().phase, phase, action)
+    assert.equal(h.engine.view().resumeAfterTakeover, false)
+    assert.equal(h.saved.resume, false)
+    assert.equal(h.calls.length, 0)
+    await h.engine.dispose()
+  }
+})
+
+test('stopping while the model is checked prevents late takeover recovery', async () => {
+  const h = await harness()
+  await h.engine.control('manual')
+  await h.bridge.close()
+  const check = Promise.withResolvers()
+  h.models.check = () => check.promise
+  const restore = h.tick()
+  await settle()
+  const stop = h.engine.control('stop')
+  check.resolve()
+  await Promise.all([restore, stop])
+  assert.equal(h.engine.view().phase, 'stopped')
+  assert.equal(h.engine.view().resumeAfterTakeover, false)
   assert.equal(h.saved.resume, false)
   await h.engine.dispose()
 })
@@ -224,14 +373,20 @@ test('manual restore waits for a verified identity when no login prompt is visib
 test('stopping during a pending login check prevents automatic reopening', async () => {
   const check = Promise.withResolvers()
   const opens = []
+  let seen = false
   const browser = {
     open: async (_, manual) => opens.push(manual),
     alive: () => true,
-    loginComplete: () => check.promise,
+    loginComplete: async () => {
+      if (seen) return check.promise
+      seen = true
+      return true
+    },
     close: async () => {},
   }
   const engine = new Roam(initial(), async () => {}, browser, {})
   await engine.control('manual')
+  await engine.tick()
   const tick = engine.tick()
   await settle()
   const stop = engine.control('stop')
@@ -242,31 +397,100 @@ test('stopping during a pending login check prevents automatic reopening', async
   await engine.dispose()
 })
 
-test('background verification can resolve without takeover and a different account is never accepted', async () => {
-  for (const manual of [false, true]) {
+test('expired sessions wait for a user to open the browser, then recheck the bound account', async () => {
+  for (const kind of ['login', 'verify']) {
     const state = { ...initial(), account: 'owner', accountName: '原账号' }
-    let identity = { kind: 'verify' }
+    const opens = []
+    let identity = { kind }
+    let checks = 0
+    let open = false
     const browser = {
-      open: async () => {},
-      alive: () => true,
+      open: async (_, manual) => {
+        opens.push(manual)
+        open = true
+      },
+      alive: () => open,
       loginComplete: async () => true,
-      identity: async () => identity,
-      close: async () => {},
+      identity: async () => {
+        checks++
+        return identity
+      },
+      close: async () => {
+        open = false
+      },
     }
     const engine = new Roam(state, async () => {}, browser, {})
     await engine.control('connect')
-    assert.equal(engine.view().phase, 'verify')
-    if (manual) {
-      await engine.control('manual')
-      assert.equal(engine.view().phase, 'manualLogin')
-    }
-    identity = { kind: 'ready', id: manual ? 'other' : 'owner', label: manual ? '其他账号' : '原账号' }
+    assert.equal(engine.view().phase, kind)
+    assert.equal(open, false)
     await engine.tick()
-    assert.equal(engine.view().phase, manual ? 'error' : 'ready')
-    if (manual) assert.match(engine.view().note, /账号变更/)
+    assert.equal(checks, 1)
+    assert.deepEqual(opens, [false])
+    await engine.control('manual')
+    assert.equal(engine.view().phase, 'manualLogin')
+    const changed = kind === 'verify'
+    identity = { kind: 'ready', id: changed ? 'other' : 'owner', label: changed ? '其他账号' : '原账号' }
+    await engine.tick()
+    assert.equal(engine.view().phase, 'manualLogin')
+    await engine.tick()
+    assert.equal(engine.view().phase, 'manual')
+    assert.deepEqual(opens, [false, true])
+    await engine.control('connect')
+    assert.deepEqual(opens, [false, true, false])
+    assert.equal(engine.view().phase, changed ? 'error' : 'ready')
+    if (changed) assert.match(engine.view().note, /账号变更/)
     assert.equal(engine.view().account, '原账号')
     await engine.dispose()
   }
+})
+
+test('loss of the login cookie pauses a saved session before reading another message', async () => {
+  for (const paused of [false, true]) {
+    const h = await harness()
+    h.state.settings.restore = true
+    await h.engine.control('start')
+    await h.tick()
+    if (paused) await h.engine.control('pause')
+    else {
+      h.state.settings.merge = 2
+      h.rows[a].push(msg('1'))
+      await h.tick()
+    }
+    h.expire()
+    h.rows[a].push(msg('2'))
+    await h.tick(2000)
+    assert.equal(h.engine.view().phase, 'login')
+    assert.equal(h.saved.resume, false)
+    assert.equal(h.calls.length, 0)
+    assert.equal(h.sends.length, 0)
+    await h.engine.dispose()
+  }
+})
+
+test('adding a friend after logout prompts for a browser login without inspecting the friend', async () => {
+  const h = await harness()
+  await h.engine.control('pause')
+  h.expire()
+  await assert.rejects(h.engine.add('https://www.douyin.com/user/another_user'), /专用浏览器/)
+  assert.equal(h.engine.view().phase, 'login')
+  assert.equal(h.engine.view().friends.length, 2)
+  await h.engine.dispose()
+})
+
+test('cookie loss during generation prevents sending and leaves no uncertain delivery', async () => {
+  const result = Promise.withResolvers()
+  const h = await harness(() => result.promise)
+  h.rows[a].push(msg('1'))
+  await h.tick()
+  h.expire()
+  result.resolve({ action: 'reply', text: '发送前登录失效' })
+  await settle()
+  await h.tick()
+  assert.equal(h.engine.view().phase, 'login')
+  assert.equal(h.sends.length, 0)
+  assert.deepEqual(h.saved.pending, {})
+  assert.equal(h.saved.stats.sent, 0)
+  await h.engine.dispose()
 })
 
 test('start at newest message, merge bursts, dedupe, isolate friends and strip all chat from storage', async () => {
@@ -291,30 +515,37 @@ test('start at newest message, merge bursts, dedupe, isolate friends and strip a
   h.rows[a].push(msg('4', '继续'))
   await h.tick()
   await h.tick(4500)
-  assert.equal(h.calls[2].context.length, 2)
-  assert.equal(h.calls[2].context[1].text, h.sends[0].text)
+  assert.equal(h.calls[2].context.length, 4)
+  assert.equal(h.calls[2].context.at(-1).text, h.sends[0].text)
   assert(!JSON.stringify(h.calls[2].context).includes('无关'))
   assert.equal(h.sends[2].text, '回继续')
   assert(!JSON.stringify(h.saved).includes('第一条'))
   assert(!JSON.stringify(h.engine.view().logs).includes('无关'))
   assert.equal(h.saved.stats.sent, 3)
 })
-test('older profiles keep their settings and send the first approved draft exactly as previewed', async () => {
-  const old = await harness('draft')
-  const profile = structuredClone(old.saved)
+test('upgrading a legacy draft or off profile never opts it into automatic sending', async () => {
+  const h = await harness()
+  const profile = structuredClone(h.saved)
+  delete profile.positions
   delete profile.settings.role
   delete profile.settings.markFirstReply
   delete profile.disclosed
-  const restored = schema.parse(profile)
-  assert.deepEqual(restored, old.saved)
-  assert.deepEqual(schema.parse({ ...profile, disclosed: [b] }).disclosed, [b])
-  const h = await harness('draft', undefined, undefined, restored)
-  h.rows[a].push(msg('first', '今天下雪了！'))
-  await h.tick()
-  const draft = h.engine.view().drafts[0]
-  assert.equal(h.sends.length, 0)
-  await h.engine.draft(draft.id, draft.text)
-  assert.equal(h.sends[0].text, draft.text)
+  profile.settings.restore = true
+  profile.resume = true
+  for (const mode of ['draft', 'off', 'auto']) {
+    const restored = schema.parse({ ...profile, settings: { ...profile.settings, mode } })
+    assert.equal(restored.resume, mode === 'auto')
+    assert.equal('mode' in restored.settings, false)
+    assert.equal(restored.settings.role, 'owner')
+    assert.deepEqual(restored.positions, {})
+    assert.deepEqual(restored.disclosed, [])
+    assert.equal(settings.safeParse({ ...restored.settings, mode }).success, false)
+    if (mode !== 'auto') {
+      const engine = new Roam(restored, async () => {}, {}, {})
+      await engine.boot()
+      assert.equal(engine.view().phase, 'stopped')
+    }
+  }
 })
 test('assistant labels only the first confirmed reply per friend, including across restarts', async () => {
   const h = await harness()
@@ -331,7 +562,7 @@ test('assistant labels only the first confirmed reply per friend, including acro
   await h.tick()
   assert.equal(h.sends[2].text, '回在吗')
   assert.equal(h.calls[2].context[1].text, '回早上好')
-  const next = await harness('auto', undefined, undefined, schema.parse(h.saved))
+  const next = await harness(undefined, undefined, schema.parse(h.saved))
   next.rows[b].push(msg('4', '新消息'))
   await next.tick()
   assert.equal(next.sends[0].text, '回新消息')
@@ -340,59 +571,40 @@ test('assistant labels only the first confirmed reply per friend, including acro
   assert.equal(next.saved.settings.role, 'owner')
 })
 
-test('assistant trial, discarded or unsuccessful drafts do not use the first-reply label', async () => {
-  const h = await harness('draft')
+test('trial and canceled sends keep the assistant label available until delivery', async () => {
+  const h = await harness()
   h.state.settings.role = 'assistant'
   const trial = await h.engine.trialReply(h.state.settings, '你好')
   assert.equal(trial.text, assistantLabel + '回你好')
+  const send = h.bridge.send
+  h.bridge.send = async () => false
   h.rows[a].push(msg('1'))
   await h.tick()
-  await h.engine.draft(h.engine.view().drafts[0].id)
+  assert.deepEqual(h.saved.disclosed, [])
+  h.bridge.send = send
   h.rows[a].push(msg('2'))
   await h.tick()
-  const stale = h.engine.view().drafts[0]
-  h.rows[a].push(msg('3'))
-  await h.engine.draft(stale.id, '不能发')
-  assert.deepEqual(h.saved.disclosed, [])
-  await h.tick()
-  const draft = h.engine.view().drafts[0]
-  assert.equal(draft.prefix, assistantLabel)
-  await h.engine.draft(draft.id, '编辑后')
-  assert.equal(h.sends[0].text, formatReply(draft.prefix, '编辑后'))
-  assert.equal(h.sends[0].text, '（AI 助手回复）编辑后')
-  assert.deepEqual(h.saved.disclosed, [a])
-  h.rows[a].push(msg('4'))
-  await h.tick()
-  assert.equal(h.engine.view().drafts[0].prefix, '')
+  assert.equal(h.sends[0].text, assistantLabel + '回hi')
   h.state.settings.markFirstReply = false
-  h.rows[b].push(msg('5'))
+  h.rows[b].push(msg('3'))
   await h.tick()
-  const plain = h.engine.view().drafts.find((d) => d.peer === b)
-  assert.equal(plain.prefix, '')
-  await h.engine.draft(plain.id, '直接发')
-  assert.equal(h.sends[1].text, '直接发')
+  assert.equal(h.sends[1].text, '回hi')
   assert.deepEqual(h.saved.disclosed, [a])
 })
 
-test('saving a new role pauses replies and discards the old role’s history and drafts', async () => {
-  const h = await harness('draft')
+test('saving a new role pauses replies and prevents restoring the former role’s history', async () => {
+  const h = await harness()
   h.rows[a].push(msg('1'))
   await h.tick()
-  await h.engine.draft(h.engine.view().drafts[0].id, '小漫在呢')
-  h.rows[a].push(msg('2'))
-  await h.tick()
-  assert.equal(h.calls[1].context.length, 2)
-  const old = h.engine.view().drafts[0]
   await h.engine.configure({ ...h.state.settings, role: 'assistant' }, h.state.revision)
   assert.equal(h.engine.view().phase, 'ready')
-  await assert.rejects(h.engine.draft(old.id, '旧角色'), /失效/)
+  h.rows[a].push(msg('2', '旧信息'))
   await h.engine.control('start')
   await h.tick()
   h.rows[a].push(msg('3'))
   await h.tick()
   assert.deepEqual(h.calls.at(-1).context, [])
-  assert.equal(h.engine.view().drafts[0].prefix, assistantLabel)
-  assert.equal(h.sends.length, 1)
+  assert.equal(h.sends[1].text, assistantLabel + '回hi')
 })
 
 test('only the selected role can add the fixed label to generated text', () => {
@@ -401,43 +613,36 @@ test('only the selected role can add the fixed label to generated text', () => {
   assert.equal(formatReply(assistantLabel, text), text)
   assert.equal(decode(JSON.stringify({ action: 'reply', text: assistantLabel })).action, 'human')
 })
-test('draft requires explicit approval, changes to conversation and expiry invalidate it', async () => {
-  const h = await harness('draft')
-  h.rows[a].push(msg('1'))
-  await h.tick()
-  const d = h.engine.view().drafts[0]
-  assert.equal(h.sends.length, 0)
-  h.rows[a].push(msg('human', '本人', 'out'))
-  await h.engine.draft(d.id, '人工修改')
-  assert.equal(h.sends.length, 0)
-  await h.tick()
-  assert(h.state.friends[0].until > 0)
-  h.rows[b].push(msg('1'))
-  await h.tick()
-  await h.engine.draft(h.engine.view().drafts[0].id, '编辑后')
-  assert.equal(h.sends[0].text, '编辑后')
-  h.rows[b].push(msg('2'))
-  await h.tick()
-  const next = h.engine.view().drafts[0]
-  await h.tick(305000)
-  await assert.rejects(h.engine.draft(next.id, '过期'), /失效/)
-})
-test('pause cancels generation even if model ignores abort', async () => {
-  let resolve
-  const h = await harness(
-    'auto',
-    () =>
-      new Promise((r) => {
-        resolve = r
-      }),
+test('pause keeps the real input and missed messages but discards interrupted model output', async () => {
+  const result = Promise.withResolvers()
+  const h = await harness((input) =>
+    input === '原问题' ? result.promise : { action: 'reply', text: '新回复' },
   )
-  h.rows[a].push(msg('1'))
+  h.rows[a].push(msg('1', '原问题'))
   await h.tick()
   await h.engine.control('pause')
-  resolve({ action: 'reply', text: '旧' })
+  h.rows[a].push(msg('2', '我来回复', 'out'), msg('3', '好的'))
+  result.resolve({ action: 'reply', text: '未发送的内容' })
   await h.tick()
   assert.equal(h.sends.length, 0)
   assert.equal(h.engine.view().phase, 'ready')
+  await h.engine.control('start')
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  h.rows[a].push(msg('4', '新问题'))
+  await h.tick()
+  assert.deepEqual(h.calls[1], {
+    input: '新问题',
+    context: [
+      { who: '好友', text: '原问题' },
+      { who: '本账号手动发送', text: '我来回复' },
+      { who: '好友', text: '好的' },
+    ],
+  })
+  assert.deepEqual(
+    h.sends.map((v) => v.text),
+    ['新回复'],
+  )
 })
 test('incoming opt-out disables friend, unsupported and sensitive content never reach model', async () => {
   const h = await harness()
@@ -456,7 +661,6 @@ test('sensitive messages stay private and only the assistant suggests manual han
     await h.tick()
     assert.equal(h.calls.length, 0)
     assert.equal(h.sends.length, 0)
-    assert.equal(h.engine.view().drafts.length, 0)
     const log = h.engine.view().logs[0].message
     assert.equal(log.includes('本人处理'), role === 'assistant')
     assert.doesNotMatch(log, /验证码/)
@@ -467,7 +671,7 @@ test('sensitive messages stay private and only the assistant suggests manual han
   }
 })
 test('ambiguous send persists a hold across restart, no blind retry', async () => {
-  const h = await harness('auto', undefined, () => {
+  const h = await harness(undefined, () => {
     throw Error('unknown')
   })
   h.state.settings.role = 'assistant'
@@ -476,7 +680,7 @@ test('ambiguous send persists a hold across restart, no blind retry', async () =
   assert.equal(h.sends.length, 1)
   assert(h.saved.pending[a])
   assert.deepEqual(h.saved.disclosed, [])
-  const r = await harness('auto', undefined, undefined, h.saved)
+  const r = await harness(undefined, undefined, h.saved)
   r.rows[a].push(msg('2'))
   await r.tick()
   assert.equal(r.calls.length, 0)
@@ -512,7 +716,7 @@ test('limits, quiet hours across midnight, validated profile links and model dec
 })
 test('stale generation cannot supersede a newer message', async () => {
   let resolve
-  const h = await harness('auto', async (input) => {
+  const h = await harness(async (input) => {
     if (input === 'old')
       return new Promise((done) => {
         resolve = done
@@ -530,18 +734,146 @@ test('stale generation cannot supersede a newer message', async () => {
     ['fresh'],
   )
   assert.equal(h.calls[1].input, 'old\nnew')
+  assert.deepEqual(h.calls[1].context, [])
 })
-test('expiry of a takeover cannot replay messages from the paused period', async () => {
+const minute = 60000
+test('each due check uses the latest manual send time, only the next message triggers a reply', async () => {
   const h = await harness()
-  h.rows[a].push(msg('human', 'test', 'out'))
+  const start = h.now
+  let reads = 0
+  const read = h.bridge.read
+  h.bridge.read = async (id) => {
+    if (id === a) reads++
+    return read(id)
+  }
+  h.rows[a].push(msg('first', '去哪吃'), { ...msg('human', '面馆', 'out'), time: start })
   await h.tick()
-  h.rows[a].push(msg('paused'))
-  await h.tick(1000)
-  await h.tick(31 * 60000)
+  assert.equal(h.state.friends[0].until, start + 30 * minute)
+  h.rows[a].push(
+    msg('paused', '几点'),
+    { ...msg('h2', '六点', 'out'), time: start + 15 * minute },
+    { ...msg('h3', '六点半吧', 'out'), time: start + 20 * minute },
+  )
+  h.rows[b].push(msg('other', '另一个会话'))
+  await h.tick(20 * minute)
+  assert.equal(reads, 1)
+  assert.deepEqual(h.calls, [{ input: '另一个会话', context: [] }])
+  await h.engine.control('manual')
+  await h.bridge.close()
+  await h.tick()
+  await h.tick(10 * minute)
+  assert.equal(reads, 2)
+  assert.equal(h.saved.friends[0].until, start + 50 * minute)
+  h.rows[a].push({ ...msg('h4', '老地方见', 'out'), time: start + 45 * minute })
+  await h.tick(20 * minute)
+  assert.equal(reads, 3)
+  assert.equal(h.saved.friends[0].until, start + 75 * minute)
+  h.rows[a].push(msg('ok', '好'))
+  await h.tick(25 * minute)
+  assert.equal(h.saved.friends[0].until, 0)
+  assert.equal(h.calls.length, 1)
+  h.rows[a].push(msg('new', '还是那家吗'))
+  await h.tick()
+  assert.equal(h.sends.length, 2)
+  assert.equal(h.calls[1].input, '还是那家吗')
+  assert.deepEqual(
+    h.calls[1].context.map((c) => c.text),
+    ['去哪吃', '面馆', '几点', '六点', '六点半吧', '老地方见', '好'],
+  )
+  assert.doesNotMatch(JSON.stringify([h.saved, h.engine.view()]), /老地方见|面馆|六点半吧/)
+})
+test('a later timestamp supersedes an earlier undated reply during the same hold', async () => {
+  const h = await harness()
+  h.rows[a].push(msg('first', '我来回', 'out'))
+  await h.tick()
+  h.rows[a].push(msg('missing', '稍等', 'out'), { ...msg('dated', '可以了', 'out'), time: h.now + 17 * minute })
+  await h.tick(30 * minute)
+  assert.equal(h.state.friends[0].until, h.now + 17 * minute)
+  await h.tick(17 * minute)
+  assert.equal(h.state.friends[0].until, 0)
   assert.equal(h.calls.length, 0)
-  h.rows[a].push(msg('new'))
+})
+
+test('a missing position restores only dated later context without replay or invented timestamps', async () => {
+  const h = await harness()
+  h.rows[a].push(msg('first', '你好', 'out'))
   await h.tick()
-  assert.equal(h.sends.length, 1)
+  h.rows[a] = [
+    { ...msg('earlier', '启用前的记录'), time: h.now - minute },
+    msg('undated', '时间不明'),
+    { ...msg('later', '稍后出门', 'out'), time: h.now + 20 * minute },
+    { ...msg('reply', '明白了'), time: h.now + 21 * minute },
+  ]
+  await h.tick(30 * minute)
+  assert.equal(h.state.friends[0].until, h.now + 20 * minute)
+  await h.tick(20 * minute)
+  assert.equal(h.calls.length, 0)
+  h.rows[a].push(msg('new', '准备好了吗'))
+  await h.tick()
+  assert.deepEqual(
+    h.calls[0].context.map((line) => line.text),
+    ['你好', '稍后出门', '明白了'],
+  )
+})
+
+test('a newly observed undated human reply extends only once, even after restart', async () => {
+  const h = await harness()
+  h.state.settings.takeover = 5
+  h.rows[a].push(msg('h1', '第一条', 'out'))
+  await h.tick()
+  h.rows[a].push(msg('h2', '第二条', 'out'))
+  const next = await harness(undefined, undefined, schema.parse(h.saved), h.rows)
+  await next.tick(5 * minute)
+  assert.equal(next.saved.friends[0].until, next.now + 5 * minute)
+  await next.tick(5 * minute)
+  assert.equal(next.saved.friends[0].until, 0)
+  next.rows[a].push(msg('new', '聊聊'))
+  await next.tick()
+  assert.deepEqual(next.calls[0].context, [{ who: '本账号手动发送', text: '第二条' }])
+})
+test('a late check excludes old manual replies, but includes safe, bounded history exactly once', async () => {
+  for (const history of [0, 2]) {
+    const h = await harness()
+    h.state.settings.history = history
+    h.rows[a].push(msg('1', '手动回复', 'out'))
+    await h.tick()
+    h.rows[a].push(
+      { ...msg('2', '旧消息', 'out'), time: h.now + minute },
+      msg('3', '约饭吗'),
+      msg('4', '周末吧'),
+      msg('5', '验证码 123456'),
+      msg('6', ''),
+      msg('7', '转账', 'out'),
+    )
+    h.rows[a].at(-1).time = h.now + 2 * minute
+    await h.tick(40 * minute)
+    assert.equal(h.state.friends[0].until, 0)
+    assert.equal(h.calls.length, 0)
+    await h.tick()
+    h.rows[a].push(msg('next', '吃什么'))
+    await h.tick()
+    assert.deepEqual(
+      h.calls[0].context.map((c) => c.text),
+      history ? ['约饭吗', '周末吧'] : [],
+    )
+  }
+})
+test('paused opt-out and clearing memory are honored during catch-up', async () => {
+  for (const action of ['forget', 'forgetAll', 'optout']) {
+    const h = await harness()
+    h.rows[a].push(msg('1', '老消息', 'out'))
+    await h.tick()
+    h.rows[a].push(msg('2', action === 'optout' ? '别自动回了' : '暂停中的消息'))
+    if (action === 'forget') await h.engine.friend(a, 'forget')
+    if (action === 'forgetAll') await h.engine.forgetAll()
+    await h.tick(30 * minute)
+    h.rows[a].push(msg('3', '新消息'))
+    await h.tick()
+    if (action === 'optout') {
+      assert.equal(h.state.friends[0].enabled, false)
+      assert.equal(h.calls.length, 0)
+    } else assert.deepEqual(h.calls[0].context, [])
+  }
 })
 test('resume requires opt-in, identity match and a running task on exit', async () => {
   const h = await harness()

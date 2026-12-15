@@ -14,7 +14,6 @@ export const settings = z
     role: z.enum(['owner', 'assistant']).default(defaults.role),
     markFirstReply: z.boolean().default(defaults.markFirstReply),
     persona: z.string().trim().min(1).max(2000),
-    mode: z.enum(['off', 'draft', 'auto']),
     history: bounded(40),
     merge: bounded(12),
     quietFrom: time,
@@ -39,20 +38,28 @@ const stats = z.object({
   calls: z.number(),
   tokens: z.number(),
 })
-export const schema = z.object({
-  directory: z.uuid(),
-  account: id,
-  accountName: id,
-  revision: z.number(),
-  settings,
-  friends: z.array(friend),
-  seen: z.array(id),
-  pending: z.record(id, id),
-  disclosed: z.array(id).default([]),
-  hourly: z.record(id, z.array(z.number())),
-  stats,
-  resume: z.boolean(),
-})
+export const schema = z
+  .object({
+    directory: z.uuid(),
+    account: id,
+    accountName: id,
+    revision: z.number(),
+    settings: settings.safeExtend({ mode: z.enum(['off', 'draft', 'auto']).optional() }),
+    positions: z.record(id, z.object({ last: id, at: z.number().nonnegative() })).default({}),
+    friends: z.array(friend),
+    seen: z.array(id),
+    pending: z.record(id, id),
+    disclosed: z.array(id).default([]),
+    hourly: z.record(id, z.array(z.number())),
+    stats,
+    resume: z.boolean(),
+  })
+  .transform(({ settings: { mode, ...settings }, ...state }) => ({
+    ...state,
+    settings,
+    // Legacy draft sessions were never authorized to send automatically.
+    resume: state.resume && (mode === undefined || mode === 'auto'),
+  }))
 export type State = z.infer<typeof schema>
 export function day(now: number) {
   const d = new Date(now)
@@ -68,6 +75,7 @@ export function initial(): State {
     accountName: '',
     revision: 0,
     settings: { ...defaults },
+    positions: {},
     friends: [],
     seen: [],
     pending: {},

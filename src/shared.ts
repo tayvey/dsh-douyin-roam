@@ -1,6 +1,5 @@
 export const name = 'dsh-douyin-roam'
 export const route = '/api/' + name
-export type Mode = 'off' | 'draft' | 'auto'
 export type AccountRole = 'owner' | 'assistant'
 export interface Settings {
   workspace: string
@@ -10,7 +9,6 @@ export interface Settings {
   role: AccountRole
   markFirstReply: boolean
   persona: string
-  mode: Mode
   history: number
   merge: number
   quietFrom: string
@@ -29,7 +27,6 @@ export const defaults: Settings = {
   markFirstReply: true,
   persona:
     '你叫小漫，随和、有好奇心，像朋友一样说话。对方分享趣事时一起乐，吐槽时先听听，不急着给建议。通常用一两句短句接话，偶尔开点善意的玩笑，不必每次都追问。表情适量，不主动自我介绍，不用客服式开场白或落款。',
-  mode: 'off',
   history: 12,
   merge: 4,
   quietFrom: '',
@@ -49,7 +46,6 @@ export function firstReplyPrefix(settings: Settings) {
 export function formatReply(prefix: string, body: string) {
   return body.startsWith(prefix) ? body : prefix + body
 }
-export type Draft = { id: string; peer: string; input: string; text: string; prefix: string; expires: number }
 export type Stats = { day: string; received: number; sent: number; calls: number; tokens: number }
 export type Phase =
   | 'stopped'
@@ -57,22 +53,23 @@ export type Phase =
   | 'restoring'
   | 'unconfirmed'
   | 'login'
-  | 'confirm'
   | 'verify'
   | 'ready'
   | 'manualLogin'
   | 'manual'
   | 'running'
   | 'error'
+export function needsLogin(phase: Phase, account: string) {
+  return phase === 'login' || phase === 'verify' || (!account && (phase === 'stopped' || phase === 'error'))
+}
 export type View = {
   phase: Phase
   note: string
+  resumeAfterTakeover: boolean
   account: string
-  qr?: string
   revision: number
   settings: Settings
   friends: Contact[]
-  drafts: Draft[]
   stats: Stats
   logs: { at: number; message: string }[]
   checked: number
@@ -83,8 +80,7 @@ export const states: Record<Phase, string> = {
   starting: '连接中',
   restoring: '核对账号中',
   unconfirmed: '账号待核对',
-  login: '等待登录',
-  confirm: '等待确认',
+  login: '需要登录',
   verify: '需要验证',
   ready: '已暂停',
   manualLogin: '窗口登录中',
