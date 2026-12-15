@@ -1,0 +1,68 @@
+{
+  "name": "dsh-douyin-roam",
+  "version": "0.1.0-alpha.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tayvey/dsh-douyin-roam.git"
+  },
+  "license": "MIT",
+  "description": "独立浏览器登录抖音，在 DSH 中为指定好友生成私信草稿或自动回复",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "locale/*.json",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
+      "external": [
+        "react"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "test": "npm run build && node --test --test-isolation=none test/*.test.mjs",
+    "test:browser": "npm run build && node test/browser.mjs",
+    "preview": "npm run build && node scripts/preview.mjs",
+    "pack": "npm run build && node scripts/pack.mjs",
+    "format": "prettier --write src test scripts"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh-agent-loop-testkit": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-connection": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-persistence-jsonl": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-storage": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-storage-json": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-workspace": "0.3.0-rc.2",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "esbuild": "^0.27.3",
+    "jsdom": "^26.1.0",
+    "prettier": "^3.10.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "~5.9.3"
+  }
+}
