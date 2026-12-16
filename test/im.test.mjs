@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { JSDOM } from 'jsdom'
-import { webProfile, imSnapshot } from '../lib/im.js'
+import { ChatLoading, webProfile, imSnapshot } from '../lib/im.js'
+import { Notice } from '../lib/state.js'
 
 const origin = 'https://www.douyin.com'
 const peer = { id: 'sec_test_friend', uid: '9007199254740993' }
@@ -134,6 +135,36 @@ test('use decoded IM time and text, order by the full 64-bit sequence, preserve 
   for (let n = 4; n <= 75; n++) add(n)
   assert.equal((await read()).rows.length, 60)
   assert.equal((await read(true)).rows.length, 75)
+})
+
+test('a partially loaded chat cannot fall back, read text or establish an empty history', async (t) => {
+  const { props, add, read } = fixture(t)
+  const refused = (e) => e instanceof Notice && !(e instanceof ChatLoading)
+  await assert.rejects(read(), ChatLoading)
+  const { message } = add(1)
+  let accessed = false
+  Object.defineProperty(message, 'content', {
+    get() {
+      accessed = true
+      return '{"text":"已核对"}'
+    },
+  })
+  const profile = props.opponentUserProfile
+  delete props.opponentUserProfile
+  await assert.rejects(read(), ChatLoading)
+  props.curConversation.id = '0:1:1:2'
+  await assert.rejects(read(), refused)
+  props.curConversation.id = thread
+  props.curConversation.type = 2
+  await assert.rejects(read(), refused)
+  props.curConversation.type = 1
+  props.opponentUserProfile = { uid: peer.uid }
+  await assert.rejects(read(), ChatLoading)
+  props.opponentUserProfile = { sec_uid: 'different' }
+  await assert.rejects(read(), refused)
+  assert.equal(accessed, false)
+  props.opponentUserProfile = profile
+  assert.equal((await read()).rows[0].text, '已核对')
 })
 
 test('an unverified recipient, group, ambiguous ID or sender cannot use the fallback reader', async (t) => {

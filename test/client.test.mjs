@@ -17,6 +17,7 @@ async function renderSettings(
     phase = 'stopped',
     settings = defaults,
     friends = [],
+    waiting = [],
     logs = [],
     note = '',
     account = '',
@@ -48,6 +49,7 @@ async function renderSettings(
     revision: 0,
     account,
     friends,
+    waiting,
     logs,
     stats: initial().stats,
     uncertain: [],
@@ -186,6 +188,35 @@ async function renderSettings(
     })
   return { root, open, click, button, select, tab, checks, ops, dispose }
 }
+
+test('a slow chat keeps the reply switch on and identifies the waiting friend without a manual action', async (t) => {
+  const { tab, click, ops } = await renderSettings(t, {
+    phase: 'running',
+    account: '示例账号',
+    friends: ['friend-a', 'friend-b'].map((id) => ({ id, name: id, enabled: true, until: 0 })),
+    waiting: ['friend-b'],
+  })
+  const reply = await tab('自动回复')
+  assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
+  assert.match(reply.textContent, /1 位好友的单聊正在加载/)
+  await click('查看指定好友')
+  const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
+  assert.equal(rows.length, 2)
+  assert.doesNotMatch(rows[0].textContent, /等待单聊/)
+  assert.match(rows[1].textContent, /等待单聊加载/)
+  assert.equal(
+    ops.some((op) => ['pause', 'stop', 'start', 'connect'].includes(op.op)),
+    false,
+  )
+})
+
+test('the reply tab shows the actual interruption reason instead of asking a signed-in user to log in', async (t) => {
+  const note = '无法可靠确认单聊对象或消息列表，已暂停。'
+  const { tab } = await renderSettings(t, { phase: 'error', account: '示例账号', note })
+  const reply = await tab('自动回复')
+  assert.ok(reply.textContent.includes(note))
+  assert.doesNotMatch(reply.textContent, /请先登录抖音账号/)
+})
 
 test('top navigation separates login, configuration, friends, replies and usage without triggering actions', async (t) => {
   const { tab, ops, checks, click } = await renderSettings(t, {

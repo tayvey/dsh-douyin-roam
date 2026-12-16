@@ -72,6 +72,9 @@ type Message = {
   indexInConversation: { toString(): string }
 }
 
+// A partially rendered IM panel must never be mistaken for a legacy or empty conversation.
+export class ChatLoading extends Notice {}
+
 // Douyin renders a virtual list, newest first. The web IM client already decoded both
 // history and push responses. Only read the object bound to this exact server ID.
 export async function imSnapshot(
@@ -102,12 +105,13 @@ export async function imSnapshot(
       )
         return null
       const headers = [...root.querySelectorAll('.StackLayoutStackChatHeadertitle')].filter(visible)
+      if (!headers.length) return 'profile'
       if (headers.length !== 1) return null
       type Fiber = {
         return?: Fiber
         memoizedProps?: {
           message?: Message
-          curConversation?: { id: string }
+          curConversation?: { id: string; type?: number }
           opponentUserProfile?: { uid: string; sec_uid: string }
         }
       }
@@ -118,10 +122,23 @@ export async function imSnapshot(
       let head = fiberOf(headers[0]!)
       for (let i = 0; i < 12 && head && !head.memoizedProps?.curConversation; i++) head = head.return
       const recipient = head?.memoizedProps?.opponentUserProfile
-      const selected = head?.memoizedProps?.curConversation?.id
-      if (!selected || recipient?.uid !== peer.uid || recipient.sec_uid !== peer.id) return null
+      const conversation = head?.memoizedProps?.curConversation
+      const selected = conversation?.id
+      // The conversation and its messages can appear before the recipient profile.
+      // Reject any conflicting data immediately, even when other fields are still loading.
+      if (
+        (conversation?.type != null && conversation.type !== 1) ||
+        (recipient?.uid && recipient.uid !== peer.uid) ||
+        (recipient?.sec_uid && recipient.sec_uid !== peer.id)
+      )
+        return null
+      if (!selected) return 'profile'
+      if (typeof selected !== 'string') return null
+      const members = selected.split(':').slice(2)
+      if (members.length !== 2 || !members.includes(owner) || !members.includes(peer.uid)) return null
+      if (!recipient?.uid || !recipient.sec_uid) return 'profile'
       const nodes = [...panel.querySelectorAll<HTMLElement>('[data-message-server-id]')].filter(visible)
-      if (!nodes.length) return null
+      if (!nodes.length) return 'messages'
       const rows: { raw: string; side: 'out' | 'in'; text: string; stamp: string; index: string }[] = []
       const seen = new Set<string>()
 
@@ -139,15 +156,7 @@ export async function imSnapshot(
           (!msg.isFromMe && msg.secSender !== peer.id)
         )
           return null
-        const parts = msg.conversationId.split(':')
-        if (
-          parts.length !== 4 ||
-          !parts.slice(2).includes(owner) ||
-          !parts.slice(2).includes(peer.uid) ||
-          selected !== msg.conversationId ||
-          seen.has(msg.serverId)
-        )
-          return null
+        if (selected !== msg.conversationId || seen.has(msg.serverId)) return null
         seen.add(msg.serverId)
         const index = msg.indexInConversation?.toString()
         if (!index || !/^\d{1,20}$/.test(index)) return null
@@ -189,6 +198,8 @@ export async function imSnapshot(
     },
     { peer: { id: peer.id, uid: peer.uid }, owner, catchUp, origin },
   )
+  if (result === 'profile') throw new ChatLoading('单聊好友资料尚未加载完整')
+  if (result === 'messages') throw new ChatLoading('单聊消息列表尚未显示')
   if (result === null) throw new Notice('无法可靠确认单聊对象或消息列表，已暂停。请打开浏览器核对页面。')
   if (!result) return
   return {

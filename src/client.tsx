@@ -305,7 +305,9 @@ export function Panel({ updates }: { updates: Updates }) {
           ? '正在连接后台，请稍候。'
           : stopped
             ? '漫游已停止。请先开始抖音漫游。'
-            : '请先登录抖音账号并连接后台。'}
+            : v.phase === 'error' && v.note
+              ? v.note
+              : '请先登录抖音账号并连接后台。'}
       {v.resumeAfterTakeover && resumeHint}
       {!connecting && goTo('account', '前往账号登录')}
     </>
@@ -652,7 +654,9 @@ export function Panel({ updates }: { updates: Updates }) {
                       ? f.until > Date.now()
                         ? '本人接管，' + time(f.until) + ' 复查'
                         : '本人接管，等待复查'
-                      : ''
+                      : v.waiting?.includes(f.id)
+                        ? '正在等待单聊加载，核对完成前不会回复。'
+                        : ''
                 return (
                   <div className="bar row" key={f.id}>
                     <div className="grow">
@@ -705,6 +709,12 @@ export function Panel({ updates }: { updates: Updates }) {
                     自动回复
                   </button>
                 </div>
+                {running && !!v.waiting?.length && (
+                  <p className="guide" role="status">
+                    有 {v.waiting.length} 位好友的单聊正在加载，核对完成后自动恢复。
+                    {goTo('friends', '查看指定好友')}
+                  </p>
+                )}
                 {!running &&
                   (stopped && v.autoReply ? (
                     <p className="guide">

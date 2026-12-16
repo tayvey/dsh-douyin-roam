@@ -2,6 +2,7 @@ import type { Bubble, Channel } from './browser.js'
 import { cleanBrowserChoice, resolveBrowser } from './browser-choice.js'
 import { replyWithMemory } from './context.js'
 import { SummaryFailure } from './compaction.js'
+import { ChatLoading } from './im.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
 import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
@@ -37,6 +38,7 @@ export class Roam {
   private checked = 0
   private logs: View['logs'] = []
   private listening = new Set<string>()
+  private waiting = new Set<string>()
   private batches = new Map<string, Batch>()
   private writes = Promise.resolve()
   private jobs = Promise.resolve()
@@ -82,6 +84,7 @@ export class Roam {
       checked: this.checked,
       logs: this.logs,
       uncertain: Object.keys(s.pending),
+      waiting: [...this.waiting],
     })
   }
   private log(message: string) {
@@ -124,6 +127,7 @@ export class Roam {
     this.active = false
     for (const id of this.batches.keys()) this.cancel(id)
     this.listening.clear()
+    this.waiting.clear()
     this.preview?.abort()
     this.preview = undefined
   }
@@ -431,6 +435,7 @@ export class Roam {
     if (action === 'resolve' && !this.state.pending[id]) throw new Notice('没有待核对的发送。')
     this.cancel(id)
     this.listening.delete(id)
+    this.waiting.delete(id)
     if (action === 'forget') this.memory.clear(this.state.account, id)
     // Re-adding resumes saved context but never imports messages from outside the list.
     if (action === 'forget' || action === 'remove') delete this.state.positions[id]
@@ -708,8 +713,25 @@ export class Roam {
               this.listening.delete(f.id)
               continue
             }
-            const rows = await this.browser.read(f.id, f.until > 0 || !this.listening.has(f.id))
+            let rows: Bubble[]
+            try {
+              rows = await this.browser.read(f.id, f.until > 0 || !this.listening.has(f.id))
+            } catch (e) {
+              if (epoch !== this.epoch) return
+              if (!(e instanceof ChatLoading)) throw e
+              if (!this.allowed(f.id)) continue
+              // Retry this same page on the next poll. Do not move the cursor,
+              // deliver an old batch or let this chat block other friends.
+              this.cancel(f.id)
+              this.listening.delete(f.id)
+              if (!this.waiting.has(f.id)) {
+                this.waiting.add(f.id)
+                this.log(e.message + '，正在自动重试。可在「指定好友」查看。')
+              }
+              continue
+            }
             if (epoch !== this.epoch) return
+            if (this.waiting.delete(f.id)) this.log('单聊已核对，已恢复监听，不补发旧消息。')
             await this.observe(f, rows)
             const b = this.batches.get(f.id)
             if (b && !b.controller && b.due <= this.clock() && this.allowed(f.id)) this.generate(f.id, b)

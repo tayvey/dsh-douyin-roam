@@ -495,7 +495,17 @@ try {
       <script>
         const panel=document.querySelector('section')
         const box=panel.querySelector('[contenteditable]')
-        const props={curConversation:{id:'${conversation}'},opponentUserProfile:{uid:'${friendUid}',sec_uid:'${uid}'}}
+        // A real background page can render messages before the header's friend profile.
+        // Start that delay on the first check so the popup timeout cannot mask the race.
+        const props={curConversation:{id:'${conversation}',type:1}}
+        let requested=false,recipient
+        Object.defineProperty(props,'opponentUserProfile',{get(){
+          if(!requested){
+            requested=true
+            setTimeout(()=>{recipient={uid:'${friendUid}',sec_uid:'${uid}'}},350)
+          }
+          return recipient
+        }})
         document.querySelector('h2').__reactFiber$mock={return:{memoizedProps:props}}
         function add(n,text,isFromMe){
           const serverId=String(9200000000000000000n+BigInt(n))

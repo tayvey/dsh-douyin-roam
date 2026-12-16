@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
 import { readMutuals } from './friends.js'
-import { imSnapshot, messageTime, webProfile, type WebProfile } from './im.js'
+import { ChatLoading, imSnapshot, messageTime, webProfile, type WebProfile } from './im.js'
 import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
 import { dataRoot, digest, Notice, profileId } from './state.js'
 
@@ -522,14 +522,7 @@ export class DouyinBrowser implements Channel {
       if (page !== p) await p.close()
       await page.locator(editor).filter({ visible: true }).first().waitFor({ timeout: 9000 })
       if (await blocked(page)) throw new Notice('需要验证后才能查看私信。')
-      if (peer.uid)
-        await page
-          .locator('[data-message-server-id]')
-          .filter({ visible: true })
-          .first()
-          .waitFor({ timeout: 5000 })
-          .catch(() => {})
-      else await wait(700)
+      if (!peer.uid) await wait(700)
       const chat = { page, peer, opened: Date.now() }
       this.chats.set(id, chat)
       return chat
@@ -539,10 +532,21 @@ export class DouyinBrowser implements Channel {
     }
   }
   async read(id: string, catchUp = false) {
+    const opening = !this.chats.has(id)
     const { page, peer } = await this.chat(id)
-    const v = await snapshot(page, peer, this.owner, catchUp)
-    if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
-    return v.messages
+    // On first open, wait briefly for the entire verified snapshot. A visible
+    // message alone says nothing about whether the header has finished loading.
+    const deadline = Date.now() + (opening ? 1500 : 0)
+    for (;;) {
+      try {
+        const v = await snapshot(page, peer, this.owner, catchUp)
+        if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
+        return v.messages
+      } catch (e) {
+        if (!(e instanceof ChatLoading) || Date.now() >= deadline) throw e
+        await wait(150)
+      }
+    }
   }
   async send(id: string, account: string, expected: string, text: string, valid: () => boolean) {
     const who = await this.identity(true)

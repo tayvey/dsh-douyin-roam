@@ -2,8 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as settle } from 'node:timers/promises'
 import { Roam } from '../lib/engine.js'
+import { ChatLoading } from '../lib/im.js'
 import { ChatMemory } from '../lib/memory.js'
-import { initial, schema, settings } from '../lib/state.js'
+import { freshStats, initial, schema, settings } from '../lib/state.js'
 import { assistantLabel, formatReply } from '../lib/shared.js'
 import { decode } from '../lib/model.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -55,7 +56,7 @@ async function harness(reply, send, restore, history, memory = new ChatMemory(':
       return { action: 'reply', text: '回' + input }
     },
   }
-  const state = restore ?? { ...initial(), account: 'owner', accountName: '昵称' }
+  const state = restore ?? { ...initial(), stats: freshStats(now), account: 'owner', accountName: '昵称' }
   if (!restore) {
     state.settings = { ...state.settings, workspace: 'work', provider: 'test', model: 'test', merge: 0 }
     state.friends = [a, b].map((id) => ({ id, name: id, enabled: true, until: 0 }))
@@ -1096,6 +1097,75 @@ test('ambiguous send persists a hold across restart, no blind retry', async () =
   await r.engine.friend(a, 'resolve')
   assert(!r.state.friends[0].enabled)
 })
+test('a loading IM header after connect does not disable other friends or reply to history', async () => {
+  const h = await harness()
+  await h.engine.control('stop')
+  await h.engine.control('connect')
+  const read = h.bridge.read
+  let loading = true
+  h.bridge.read = async (id, catchUp) => {
+    if (id === a && loading) throw new ChatLoading('单聊好友资料尚未加载完整')
+    return read(id, catchUp)
+  }
+  const previous = h.saved.positions[a]
+  await h.tick()
+  await h.tick(2000)
+  assert.equal(h.engine.view().phase, 'running')
+  assert.equal(h.engine.view().autoReply, true)
+  assert.deepEqual(h.engine.view().waiting, [a])
+  assert.equal(h.engine.view().logs.length, 1)
+  assert.doesNotMatch(h.engine.view().logs[0].message, /friend-a/)
+  h.rows[a].push(msg('while-loading', '加载期间'))
+  h.rows[b].push(msg('other', '另一位'))
+  await h.tick(2000)
+  assert.deepEqual(h.saved.positions[a], previous)
+  assert.deepEqual(
+    h.sends.map((x) => x.id),
+    [b],
+  )
+  loading = false
+  await h.tick(2000)
+  assert.deepEqual(h.engine.view().waiting, [])
+  assert.equal(h.calls.length, 1)
+  h.rows[a].push(msg('new', '恢复后的新消息'))
+  await h.tick(2000)
+  assert.deepEqual(
+    h.calls.map((x) => x.input),
+    ['另一位', '恢复后的新消息'],
+  )
+  assert.deepEqual(
+    h.sends.map((x) => x.id),
+    [b, a],
+  )
+  await h.engine.dispose()
+})
+
+test('an unready chat cancels pending replies and drops its temporary status on removal or stop', async () => {
+  const h = await harness()
+  h.state.settings.merge = 2
+  h.rows[a].push(msg('burst'))
+  await h.tick()
+  const read = h.bridge.read
+  h.bridge.read = async () => {
+    throw new ChatLoading('单聊消息列表尚未显示')
+  }
+  await h.tick(2500)
+  assert.deepEqual(h.engine.view().waiting, [a, b])
+  await h.engine.friend(b, 'remove')
+  assert.deepEqual(h.engine.view().waiting, [a])
+  h.bridge.read = read
+  await h.tick(2500)
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.sends.length, 0)
+  h.bridge.read = async () => {
+    throw new ChatLoading('单聊消息列表尚未显示')
+  }
+  await h.tick()
+  await h.engine.control('stop')
+  assert.deepEqual(h.engine.view().waiting, [])
+  await h.engine.dispose()
+})
+
 test('identity change stops a running task, logout resets local state', async () => {
   const h = await harness()
   h.switch()

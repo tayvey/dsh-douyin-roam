@@ -86,6 +86,7 @@ export type View = {
   logs: { at: number; message: string }[]
   checked: number
   uncertain: string[]
+  waiting: string[]
 }
 export const states: Record<Phase, string> = {
   stopped: '已停止',
