@@ -177,7 +177,8 @@ test('an unverified recipient, group, ambiguous ID or sender cannot use the fall
     { sender: owner },
     { isFromMe: true },
     { secSender: 'other' },
-    { isStrangerMessage: true },
+    { isStrangerMessage: undefined },
+    { isStrangerMessage: 'false' },
     { serverId: '11' },
     { indexInConversation: null },
   ]) {
@@ -199,6 +200,42 @@ test('an unverified recipient, group, ambiguous ID or sender cannot use the fall
   await assert.rejects(read(), /单聊/)
   row.remove()
   assert.equal((await read()).rows.length, 1)
+})
+
+test('a verified mutual chat can contain stranger-marked rows without exposing their text', async (t) => {
+  const { add, read } = fixture(t)
+  const { message } = add(1, { isStrangerMessage: true })
+  Object.defineProperty(message, 'content', {
+    get() {
+      assert.fail('must never access stranger message content')
+    },
+  })
+  const [cursor] = (await read()).rows
+  assert.equal(cursor.raw, message.serverId)
+  assert.equal(cursor.text, '')
+  add(2, { type: 8 })
+  add(3, { type: 25 })
+  add(4)
+  for (const catchUp of [true, false]) {
+    const { rows } = await read(catchUp)
+    assert.deepEqual(
+      Array.from(rows, (row) => row.text),
+      ['', '', '', '消息4'],
+    )
+    assert.equal(rows[0].raw, cursor.raw)
+  }
+  for (const change of [
+    { sender: owner },
+    { secSender: 'another' },
+    { conversationId: '0:1:1:2' },
+    { conversationType: 2 },
+  ]) {
+    const key = Object.keys(change)[0]
+    const original = message[key]
+    Object.assign(message, change)
+    await assert.rejects(read(), /单聊/)
+    message[key] = original
+  }
 })
 
 test('recalled, unsupported, unconfirmed and malformed messages cannot turn into chat text', async (t) => {

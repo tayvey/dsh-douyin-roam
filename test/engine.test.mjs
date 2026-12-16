@@ -1053,6 +1053,38 @@ test('pause keeps the real input and missed messages but discards interrupted mo
     ['新回复'],
   )
 })
+test('a filtered message advances only its chat cursor and cancels a queued reply without entering memory', async () => {
+  const h = await harness()
+  try {
+    h.state.settings.merge = 2
+    h.rows[a].push(msg('ordinary', '上一句'))
+    await h.tick()
+    const before = h.saved.positions[a].last
+    // imSnapshot keeps a verified stranger-marked row with an empty body.
+    h.rows[a].push(msg('filtered', ''))
+    h.rows[b].push(msg('other', '另一位好友'))
+    await h.tick(2500)
+    assert.notEqual(h.saved.positions[a].last, before)
+    await h.tick(2500)
+    assert.equal(h.engine.view().phase, 'running')
+    assert.deepEqual(h.calls, [{ input: '另一位好友', context: [] }])
+    assert.deepEqual(
+      h.sends.map((x) => x.id),
+      [b],
+    )
+    h.rows[a].push(msg('next', '新消息'))
+    await h.tick()
+    await h.tick(2500)
+    assert.deepEqual(h.calls[1], { input: '新消息', context: [{ who: '好友', text: '上一句' }] })
+    assert.deepEqual(
+      h.sends.map((x) => x.id),
+      [b, a],
+    )
+  } finally {
+    await h.engine.dispose()
+  }
+})
+
 test('incoming opt-out disables friend, unsupported and sensitive content never reach model', async () => {
   const h = await harness()
   h.rows[a].push(msg('1', ''), msg('2', '转账'), msg('3', '别自动回了'))

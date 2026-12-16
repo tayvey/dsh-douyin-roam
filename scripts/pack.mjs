@@ -11,12 +11,12 @@ try {
   await mkdir(destination, { recursive: true })
   await writeFile(
     join(stage, 'package.json'),
-    JSON.stringify({ ...manifest, bundleDependencies: true }, null, 2),
+    JSON.stringify({ ...manifest, bundleDependencies: Object.keys(manifest.dependencies) }, null, 2),
   )
   for (const entry of ['lib', 'locale', 'cordis.patch.yml', 'README.md', 'LICENSE']) {
     await cp(entry, join(stage, entry), { recursive: true })
   }
-  // Include transitive runtime dependencies of the detached DSH Session.
+  // Only stage the plugin's runtime dependencies. DSH supplies its own shared packages.
   const { packages } = JSON.parse(await readFile('package-lock.json', 'utf8'))
   for (const [path, meta] of Object.entries(packages)) {
     if (!path || meta.dev || meta.optional || path.includes('/node_modules/')) continue

@@ -507,11 +507,11 @@ try {
           return recipient
         }})
         document.querySelector('h2').__reactFiber$mock={return:{memoizedProps:props}}
-        function add(n,text,isFromMe){
+        function add(n,text,isFromMe,isStrangerMessage=false){
           const serverId=String(9200000000000000000n+BigInt(n))
           const message={
             serverId, indexInConversation:serverId,conversationId:'${conversation}',conversationType:1,
-            type:7,isNormalMsg:true,isStrangerMessage:false,isRecalled:false,serverStatus:0,
+            type:7,isNormalMsg:true,isStrangerMessage,isRecalled:false,serverStatus:0,
             sender:isFromMe?'${ownerUid}':'${friendUid}',secSender:isFromMe?'self_test':'${uid}',isFromMe,
             createdAt:new Date(1700000000000+n),content:JSON.stringify({text})
           }
@@ -521,6 +521,7 @@ try {
           row.innerText='仅按接口读取'
           panel.prepend(row)
         }
+        add(0,'互关前的来信',false,true)
         add(1,'第一条',true)
         add(2,'新来信',false)
         panel.querySelector('button').onclick=()=>{add(3,box.innerText,true);box.innerText=''}
@@ -573,6 +574,7 @@ try {
   assert.deepEqual(
     current.map((r) => [r.side, r.text, r.time]),
     [
+      ['in', '', 1700000000000],
       ['out', '第一条', 1700000000001],
       ['in', '新来信', 1700000000002],
     ],
@@ -580,6 +582,14 @@ try {
   const confirmed = await channel.send(uid, me.id, latest(current), '测试回执', () => true)
   assert.ok(confirmed)
   assert.equal(latest(await channel.read(uid)), confirmed)
+  // Even a filtered message must invalidate a reply prepared against an earlier position.
+  const modern = context.pages().find((p) => p.url().endsWith(uid))
+  await modern.evaluate(() => window.add(4, '不能触发回复', false, true))
+  const skipped = await channel.read(uid)
+  assert.equal(skipped.at(-1).text, '')
+  assert.notEqual(latest(skipped), confirmed)
+  assert.equal(await channel.send(uid, me.id, confirmed, '已过期', () => true), false)
+  assert.equal(latest(await channel.read(uid)), latest(skipped))
   mutual = false
   await assert.rejects(
     channel.send(uid, me.id, confirmed, '取消互关后禁止发送', () => true),

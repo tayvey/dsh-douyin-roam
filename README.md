@@ -8,7 +8,9 @@ dsh-douyin-roam 是一款 DeepSeek Harness（dsh）插件。你可以用抖音�
 
 只处理指定好友的单聊文字，跳过群聊、陌生人、图片、语音和视频分享。回复会沿用你设定的说话习惯，直接接着好友的话聊。
 
-**已发布 [v0.1.0-alpha.5 预发布版](https://github.com/tayvey/dsh-douyin-roam/releases/tag/v0.1.0-alpha.5)。** 此版修复了好友资料加载较慢时，自动回复刚连接后台就中断的问题。已用测试账号在 Windows Edge 中验证后台启动、重连和自动打开指定单聊，在 Chrome 中验证专用窗口登录、互关识别和单聊文字收发。抖音页面和接口可能变化，尚未用真实模型验证后台自动收发的完整流程。建议先用「试聊」确认语气，再用小号和一位知情好友测试自动回复。使用前请确认符合[抖音用户服务协议](https://www.douyin.com/draft/douyin_agreement/douyin_agreement_user.html?id=6773906068725565448)和账号授权范围。
+**已发布 [v0.1.0-alpha.6 预发布版](https://github.com/tayvey/dsh-douyin-roam/releases/tag/v0.1.0-alpha.6)。** 此版修复了互关好友的历史记录中含有「陌生人消息」时，自动回复连接后台后中断的问题。插件改用 DSH 自带的 Cordis、模型和会话模块，避免重复安装旧版本。
+
+已用测试账号在 Windows Edge 中验证后台启动、重连和自动打开指定单聊，在 Chrome 中验证专用窗口登录、互关识别和单聊文字收发。抖音页面和接口可能变化，尚未用真实模型验证后台自动收发的完整流程。建议先用「试聊」确认语气，再用小号和一位知情好友测试自动回复。使用前请确认符合[抖音用户服务协议](https://www.douyin.com/draft/douyin_agreement/douyin_agreement_user.html?id=6773906068725565448)和账号授权范围。
 
 **从旧版升级时请注意**
 
@@ -17,7 +19,7 @@ dsh-douyin-roam 是一款 DeepSeek Harness（dsh）插件。你可以用抖音�
 
 ## 安装
 
-插件按 DeepSeek Harness `0.3.0-rc.2` 的接口开发，建议在 Windows 版 DSH NEXT 中使用。插件管理页显示为 **抖音漫游**（英文为 **Douyin Roam**），命令行使用包名 `dsh-douyin-roam`。
+插件在 DeepSeek Harness `0.3.0-rc.2` 和 `0.3.0-rc.3` 的运行模块上通过了兼容性测试，建议在 Windows 版 DSH NEXT 中使用。插件管理页显示为 **抖音漫游**（英文为 **Douyin Roam**），命令行使用包名 `dsh-douyin-roam`。
 
 - 仓库已包含编译好的 `lib/`，无需自行编译。桌面版自带 Node.js 和 pnpm，安装插件时会自动下载运行依赖。请确保 dsh 能访问 GitHub 和 npm 依赖源。如果提示找不到 `git`，请在运行 dsh 的系统中安装 Git 并重启 dsh。
 - 电脑上已有 Edge 或 Chrome 即可，无需更改默认浏览器。插件会查找本机浏览器，不会另行下载。
@@ -134,7 +136,7 @@ dsh plugin --profile desktop remove dsh-douyin-roam
 
 每次进入 **设置 → 抖音漫游**，插件会自动检查一次，也可以点击 **检查更新**。插件只提示新版，不会自动安装。
 
-- **预发布版**会检查后续测试版和正式版，包括跨版本更新。例如 `0.1.0-alpha.4` 可以更新到 `0.1.0-alpha.5`、`0.1.0` 或 `0.2.0-beta.1`。
+- **预发布版**会检查后续测试版和正式版，包括跨版本更新。例如 `0.1.0-alpha.5` 可以更新到 `0.1.0-alpha.6`、`0.1.0` 或 `0.2.0-beta.1`。
 - **正式版**只提示更高的正式版本。升级到正式版并重启后，如需再次参与测试，请从发布页手动安装预发布版。
 
 检查时按版本号选择符合条件的最高标签。同一版本按 `alpha`、`beta`、`rc`、正式版排序，测试序号按数字比较。仅当没有符合条件的版本标签时才检查 `main`，仍会排除当前安装版本不接受的测试版。
@@ -228,6 +230,8 @@ dsh plugin --profile desktop remove dsh-douyin-roam
 
 插件会自动打开指定好友的单聊，你无需逐个打开。抖音有时会先显示消息，稍后才显示好友资料。插件会在原页面自动重试，核对完成前暂不回复这位好友，其他好友继续运行。你可以在「指定好友」查看哪些会话还在等待。恢复时不会补发旧消息。
 
+已互关的好友也可能有被抖音标成「陌生人消息」的历史记录。确认消息属于当前单聊后，插件只用这类记录定位消息，不读取正文、不写入聊天记忆，也不触发回复。若好友身份、会话编号或发送人不匹配，插件仍会停止自动回复。
+
 如果旧版已经显示「运行中断」，升级后请在「账号登录」确认后台已连接，再检查「自动回复」开关。旧版中断时关闭的开关需要重新打开。
 
 ### 好友发来消息后为什么没有回复？
@@ -266,9 +270,11 @@ npm test
 
 `npm test` 会先检查类型并重新构建，再测试 dsh 宿主、设置页交互和消息处理。更新测试使用模拟的 GitHub 和插件管理器接口。修改源码后请将更新的 `lib/` 一起提交，以便直接从 Git 安装。
 
+运行时由 DSH 提供 Cordis、模型和会话模块。插件在 `peerDependencies` 中声明兼容范围，用 `peerDependenciesMeta` 禁止包管理器自动补装。开发和测试使用 `devDependencies` 中的固定版本。插件入口需要 DSH 的模块解析环境。
+
 - `npm run test:browser` 使用本机浏览器和独立临时目录测试模拟页面，不登录真实账号。
 - `npm run preview` 生成可离线打开的 `artifacts/preview.html`、`artifacts/friends.html` 和 `artifacts/reply.html`，使用模拟数据演示设置、自动回复开关和更新流程。
-- 如需离线安装，可运行 `npm run pack` 生成含运行依赖的安装包，再用 dsh 自带的 Windows Node.js 运行 `test/install-windows.mjs` 验证安装。通过 GitHub 发布无需打包。
+- 如需离线安装，可运行 `npm run pack` 生成只附带 `playwright-core` 和 `zod` 的安装包。用 DSH 自带的 Windows Node.js 或装有 pnpm 的 Linux 环境运行 `node test/install-windows.mjs`，在临时目录验证离线安装并用开发依赖模拟 DSH 提供的公共包。通过 GitHub 发布无需打包。
 
 `src/browser.ts` 负责登录和页面交互，`src/im.ts` 核对网页版资料和单聊消息，`src/engine.ts` 处理会话和待发回复，`src/memory.ts` 保存原文和摘要，`src/context.ts` 组织每位好友的上下文，`src/compaction.ts` 调用 DSH 的压缩服务，`src/model.ts` 调用模型并应用内置规则。`src/client.tsx` 注册设置页，`src/client/updates.ts` 检查版本并调用 dsh 插件管理器。设计和验收清单见[首版方案](docs/first-release.md)。
 

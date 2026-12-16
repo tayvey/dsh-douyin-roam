@@ -17,13 +17,29 @@ import { Roam } from '../lib/engine.js'
 import { DshModels } from '../lib/model.js'
 import { defaults } from '../lib/shared.js'
 import manifest from '../package.json' with { type: 'json' }
+import lock from '../package-lock.json' with { type: 'json' }
 
-test('Git installs resolve the host dependencies without a bundled node_modules', () => {
+test('Git installs resolve plugin dependencies without a bundled node_modules', () => {
   for (const name of ['playwright-core', 'zod']) {
     assert.ok(manifest.dependencies[name])
     for (const bundled of [manifest.bundleDependencies, manifest.bundledDependencies]) {
       assert.ok(bundled !== true && !(Array.isArray(bundled) && bundled.includes(name)))
     }
+  }
+})
+
+test('DSH supplies the shared runtime for Git and offline installs, including indirect dependencies', () => {
+  for (const field of ['dependencies', 'optionalDependencies']) {
+    for (const name of Object.keys(manifest[field] ?? {})) assert.doesNotMatch(name, /^@deepseek-ai\//)
+  }
+  for (const [path, meta] of Object.entries(lock.packages)) {
+    if (path.includes('node_modules/@deepseek-ai/')) assert.equal(meta.dev, true, path)
+  }
+  for (const module of ['cordis', 'dsh-llm', 'dsh-session', 'dsh-session-data', 'dsh-session-store']) {
+    const name = '@deepseek-ai/' + module
+    assert.ok(manifest.devDependencies[name], name)
+    assert.ok(manifest.peerDependencies[name], name)
+    assert.equal(manifest.peerDependenciesMeta[name]?.optional, true, name)
   }
 })
 

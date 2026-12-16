@@ -150,7 +150,7 @@ export async function imSnapshot(
           msg.serverId !== node.dataset.messageServerId ||
           msg.conversationType !== 1 ||
           typeof msg.conversationId !== 'string' ||
-          msg.isStrangerMessage !== false ||
+          typeof msg.isStrangerMessage !== 'boolean' ||
           typeof msg.isFromMe !== 'boolean' ||
           msg.sender !== (msg.isFromMe ? owner : peer.uid) ||
           (!msg.isFromMe && msg.secSender !== peer.id)
@@ -162,7 +162,10 @@ export async function imSnapshot(
         if (!index || !/^\d{1,20}$/.test(index)) return null
         const stamp = msg.createdAt instanceof Date ? msg.createdAt.getTime() : NaN
         let text = ''
+        // A mutual friend's history can still contain stranger-marked messages.
+        // Keep their verified position for deduplication and send checks, never their content.
         if (
+          msg.isStrangerMessage === false &&
           msg.type === 7 &&
           msg.serverStatus === 0 &&
           msg.isNormalMsg &&
