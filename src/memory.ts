@@ -1,0 +1,138 @@
+import { closeSync, mkdirSync, openSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { estimateTokens, sensitive, type Line } from './model.js'
+import { dataRoot, digest, Notice } from './state.js'
+
+export type MemoryLine = Line & { key: string }
+
+// Keep message bodies out of the DSH settings snapshot and its change events.
+// Each profile has a database outside the disposable browser directories.
+export class ChatMemory {
+  private db?: DatabaseSync
+  constructor(private file: string) {}
+  static local(profile: string) {
+    return new ChatMemory(join(dataRoot(), 'memory', profile + '.sqlite'))
+  }
+  private access<T>(work: (db: DatabaseSync) => T): T {
+    try {
+      if (!this.db) {
+        if (this.file !== ':memory:') {
+          mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
+          closeSync(openSync(this.file, 'a', 0o600))
+        }
+        const db = new DatabaseSync(this.file)
+        try {
+          db.exec(`
+            PRAGMA secure_delete = ON;
+            CREATE TABLE IF NOT EXISTS messages (
+              seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, peer TEXT NOT NULL,
+              message TEXT UNIQUE NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS conversation ON messages(owner, peer, seq);
+            CREATE TABLE IF NOT EXISTS summaries (
+              owner TEXT NOT NULL, peer TEXT NOT NULL, through_seq INTEGER NOT NULL, body TEXT NOT NULL,
+              PRIMARY KEY (owner, peer)
+            ) STRICT;
+          `)
+          this.db = db
+        } catch (e) {
+          db.close()
+          throw e
+        }
+      }
+      return work(this.db)
+    } catch {
+      throw new Notice('无法读写本机聊天记忆，请检查磁盘空间和数据目录权限。')
+    }
+  }
+  start(account: string, id: string, firstKey: string) {
+    return this.access((db) => {
+      const row = db
+        .prepare(
+          `
+        SELECT m.seq, s.through_seq, s.body FROM messages m
+        LEFT JOIN summaries s ON s.owner = m.owner AND s.peer = m.peer AND s.through_seq < m.seq
+        WHERE m.owner = ? AND m.peer = ? AND m.message = ?
+      `,
+        )
+        .get(account, digest(id), firstKey)
+      if (!row) throw new Error('Missing incoming message')
+      const summary = typeof row.body === 'string' && !sensitive(row.body) ? row.body : undefined
+      return { before: Number(row.seq), through: summary ? Number(row.through_seq) : 0, summary }
+    })
+  }
+  // Read at most one model input at a time, even after a long absence or a switch to a smaller model.
+  range(account: string, id: string, after: number, before: number, budget: number) {
+    return this.access((db) => {
+      const lines: { seq: number; line: Line; cost: number }[] = []
+      let tokens = 0
+      const rows = db
+        .prepare(
+          `
+        SELECT seq, who, body FROM messages
+        WHERE owner = ? AND peer = ? AND seq > ? AND seq < ? ORDER BY seq
+      `,
+        )
+        .iterate(account, digest(id), after, before)
+      for (const { seq, who, body } of rows) {
+        if (who !== '好友' && who !== '我' && who !== '本账号手动发送') continue
+        if (typeof body !== 'string' || sensitive(body)) continue
+        const line: Line = { who, text: body }
+        const cost = estimateTokens(JSON.stringify(line)) + 1
+        if (tokens + cost > budget) return { lines, tokens, more: true }
+        lines.push({ seq: Number(seq), line, cost })
+        tokens += cost
+      }
+      return { lines, tokens, more: false }
+    })
+  }
+  saveSummary(account: string, id: string, through: number, summary: string) {
+    this.access((db) => {
+      db.prepare(
+        `
+        INSERT INTO summaries(owner, peer, through_seq, body) VALUES (?, ?, ?, ?)
+        ON CONFLICT(owner, peer) DO UPDATE SET through_seq = excluded.through_seq, body = excluded.body
+        WHERE excluded.through_seq > summaries.through_seq
+      `,
+      ).run(account, digest(id), through, summary)
+    })
+  }
+  append(account: string, id: string, lines: MemoryLine[]) {
+    if (!lines.length) return
+    this.access((db) => {
+      const peer = digest(id)
+      // The message key already includes both IDs. Re-reading after a crash is idempotent.
+      const insert = db.prepare(
+        'INSERT INTO messages(owner, peer, message, who, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(message) DO NOTHING',
+      )
+      db.exec('BEGIN')
+      try {
+        for (const line of lines) insert.run(account, peer, line.key, line.who, line.text)
+        db.exec('COMMIT')
+      } catch (e) {
+        db.exec('ROLLBACK')
+        throw e
+      }
+    })
+  }
+  clear(account: string, id?: string) {
+    this.access((db) => {
+      const where = id ? 'owner = ? AND peer = ?' : 'owner = ?'
+      const params = id ? [account, digest(id)] : [account]
+      db.exec('BEGIN')
+      try {
+        db.prepare('DELETE FROM summaries WHERE ' + where).run(...params)
+        db.prepare('DELETE FROM messages WHERE ' + where).run(...params)
+        db.exec('COMMIT')
+      } catch (e) {
+        db.exec('ROLLBACK')
+        throw e
+      }
+    })
+  }
+  close() {
+    this.db?.close()
+    this.db = undefined
+  }
+}

@@ -16,8 +16,10 @@ try {
   for (const entry of ['lib', 'locale', 'cordis.patch.yml', 'README.md', 'LICENSE']) {
     await cp(entry, join(stage, entry), { recursive: true })
   }
-  for (const name of Object.keys(manifest.dependencies)) {
-    const path = join('node_modules', name)
+  // Include transitive runtime dependencies of the detached DSH Session.
+  const { packages } = JSON.parse(await readFile('package-lock.json', 'utf8'))
+  for (const [path, meta] of Object.entries(packages)) {
+    if (!path || meta.dev || meta.optional || path.includes('/node_modules/')) continue
     await cp(path, join(stage, path), { recursive: true, dereference: true })
   }
   execFileSync(

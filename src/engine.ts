@@ -1,18 +1,26 @@
-import { type Bubble, type Channel, peerId } from './browser.js'
-import { type Line, type Models, restrictedAction, sensitive } from './model.js'
-import { day, digest, freshStats, initial, Notice, quiet, reason, type State } from './state.js'
+import type { Bubble, Channel } from './browser.js'
+import { cleanBrowserChoice, resolveBrowser } from './browser-choice.js'
+import { replyWithMemory } from './context.js'
+import { SummaryFailure } from './compaction.js'
+import { ChatMemory, type MemoryLine } from './memory.js'
+import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
+import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
   firstReplyPrefix,
   formatReply,
   needsLogin,
+  sameBrowser,
+  type BrowserChoice,
+  type BrowserKind,
   type Contact,
+  type PersonaRequest,
   type Phase,
   type Settings,
   type View,
 } from './shared.js'
 
 type Batch = {
-  context: Line[]
+  firstKey: string
   input: string
   started: number
   due: number
@@ -28,7 +36,6 @@ export class Roam {
   private note = '后台浏览器未运行'
   private checked = 0
   private logs: View['logs'] = []
-  private memory = new Map<string, Line[]>()
   private listening = new Set<string>()
   private batches = new Map<string, Batch>()
   private writes = Promise.resolve()
@@ -36,19 +43,20 @@ export class Roam {
   private epoch = 0
   private alive = true
   private active = false
-  // Only for the current browser takeover. Restarting DSH uses state.resume separately.
-  private resumeAfterTakeover = false
   private retries = 0
   private reconnectAt = 0
   private checkSince = 0
   private loginSeen = false
-  private trial?: AbortController
+  private sessionBrowser?: BrowserChoice
+  private activeBrowser?: BrowserKind
+  private preview?: AbortController
   constructor(
     private state: State,
     private persist: (s: State) => Promise<void>,
     private browser: Channel,
     private models: Models,
     private clock = Date.now,
+    private memory = ChatMemory.local(state.memoryId),
   ) {}
   private today() {
     if (this.state.stats.day !== day(this.clock())) this.state.stats = freshStats(this.clock())
@@ -58,8 +66,14 @@ export class Roam {
     const s = this.state
     return structuredClone({
       phase: this.phase,
+      browser: s.browser,
+      activeBrowser: this.activeBrowser,
+      browserPending: !!this.sessionBrowser && !sameBrowser(this.sessionBrowser, s.browser),
       note: this.note,
-      resumeAfterTakeover: this.resumeAfterTakeover,
+      roaming: s.roaming,
+      autoReply: s.autoReply,
+      resumeAfterTakeover:
+        s.autoReply && (this.phase === 'manual' || this.phase === 'restoring' || this.phase === 'unconfirmed'),
       account: s.accountName,
       revision: s.revision,
       settings: s.settings,
@@ -78,6 +92,7 @@ export class Roam {
     this.log(action === 'human' ? '此消息建议由本人处理。' : '本轮未回复。')
   }
   private status(phase: Phase, note: string) {
+    if (phase === 'error') this.resetBrowser()
     this.phase = phase
     this.note = note
   }
@@ -85,7 +100,7 @@ export class Roam {
     const copy = structuredClone(this.state)
     const write = this.writes.then(() => this.persist(copy))
     this.writes = write.catch(() => {
-      this.stopNow()
+      this.cancelWork()
       this.status('error', '保存本地状态失败，已暂停。')
     })
     return write
@@ -102,16 +117,15 @@ export class Roam {
     this.batches.get(id)?.controller?.abort()
     this.batches.delete(id)
   }
-  private stopNow() {
+  // Releasing runtime resources (including DSH shutdown) must not change either saved switch.
+  private cancelWork() {
     this.epoch++
     this.reconnectAt = 0
     this.active = false
-    this.resumeAfterTakeover = false
-    this.state.resume = false
     for (const id of this.batches.keys()) this.cancel(id)
     this.listening.clear()
-    this.trial?.abort()
-    this.trial = undefined
+    this.preview?.abort()
+    this.preview = undefined
   }
   private allowed(id: string) {
     const f = this.state.friends.find((f) => f.id === id)
@@ -123,81 +137,90 @@ export class Roam {
       !this.state.pending[id]
     )
   }
-  private limit(id: string) {
-    const s = this.state.settings
-    return (
-      quiet(s, this.clock()) ||
-      this.today().sent >= s.daily ||
-      (this.state.hourly[id] ?? []).filter((t) => this.clock() - t < 60 * minute).length >= s.hourly
-    )
-  }
   async boot() {
-    if (this.state.resume && this.state.settings.restore && this.state.account) {
-      this.active = true
-      try {
-        await this.queue(async () => {
-          this.assertConfigured()
-          await this.models.check(this.state.settings)
-          if (this.alive && this.active) await this.connect('background')
-        })
-      } catch (e) {
-        this.fail(e)
-      }
+    if (!this.state.roaming || !this.state.account) return
+    const epoch = this.epoch
+    try {
+      await this.queue(async () => {
+        if (this.alive && epoch === this.epoch) await this.connect('background')
+      })
+    } catch (e) {
+      if (epoch === this.epoch) this.fail(e)
     }
   }
   async dispose() {
     this.alive = false
-    const resume = this.state.resume
-    this.stopNow()
-    this.state.resume = resume
-    await this.queue(() => this.browser.close())
-    await this.writes
-    this.memory.clear()
+    this.cancelWork()
+    try {
+      await this.queue(() => this.browser.close())
+      await this.writes
+    } finally {
+      this.memory.close()
+    }
   }
-  async control(op: 'connect' | 'manual' | 'start' | 'pause' | 'stop' | 'logout') {
+  async control(op: 'connect' | 'manual' | 'start' | 'pause' | 'stop' | 'logout' | 'prepareUpdate') {
     const login = needsLogin(this.phase, this.state.account)
     const takingOver = this.phase === 'manualLogin' || this.phase === 'manual'
+    if (op === 'pause') {
+      this.state.autoReply = false
+      if (!this.active && this.phase !== 'running') return this.save()
+    }
     if (takingOver) {
-      if (op === 'pause') this.resumeAfterTakeover = false
-      if (op === 'manual' || op === 'pause') return
+      if (op === 'manual') return
       if (op === 'start') throw new Notice('你正在接管浏览器，请先关闭专用窗口。')
     }
     // A click on Restore can arrive just after the poll noticed the window closing.
     if (op === 'connect' && (this.phase === 'restoring' || this.phase === 'running')) return
-    const resume =
-      (op === 'manual' && this.phase === 'running' && this.active) ||
-      ((op === 'connect' || op === 'manual') && this.resumeAfterTakeover)
+    const closing = op === 'stop' || op === 'logout' || op === 'prepareUpdate'
+    if (closing) this.resetBrowser()
+    if (op === 'stop' || op === 'logout') this.state.roaming = false
+    if (op === 'connect' && this.state.account && !login) this.state.roaming = true
+    if (op === 'logout') this.state.autoReply = false
     // Invalidate in-flight work before waiting for slow browser I/O.
-    this.stopNow()
-    this.resumeAfterTakeover = resume
+    this.cancelWork()
     const epoch = this.epoch
-    this.status(op === 'stop' || op === 'logout' ? 'stopped' : 'starting', '正在切换运行状态…')
+    this.status(closing ? 'stopped' : 'starting', '正在切换运行状态…')
+    // Queue the user's choice now, even if shutdown cancels the pending browser operation.
+    const saved = this.save()
     return this.queue(async () => {
+      await saved
       if (epoch !== this.epoch) return
-      await this.save()
       try {
-        if (op === 'stop' || op === 'logout') {
+        if (closing) {
           await this.browser.close()
           if (op === 'logout') {
             await this.browser.erase(this.state.directory)
-            this.memory.clear()
             this.logs = []
             this.checked = 0
             const previous = this.state
-            this.state = { ...initial(), revision: previous.revision + 1 }
+            this.state = {
+              ...initial(),
+              browser: previous.browser,
+              memoryId: previous.memoryId,
+              revision: previous.revision + 1,
+            }
             await this.save()
           }
-          this.status('stopped', op === 'logout' ? '已清除本机登录和账号设置。' : '已停止，保留本机登录。')
+          this.status(
+            'stopped',
+            op === 'logout'
+              ? '已清除本机登录和账号设置。'
+              : op === 'prepareUpdate'
+                ? '更新前已关闭专用浏览器，重新加载时按原状态恢复。'
+                : '专用浏览器已关闭，保留本机登录。',
+          )
         } else if (op === 'pause') {
           await this.browser.release()
           if (!this.browser.alive()) this.status('stopped', '已暂停')
           else this.status('ready', '已暂停，待发内容已取消。')
         } else if (op === 'start') {
+          if (!this.state.roaming) throw new Notice('请先开始抖音漫游。')
           this.assertConfigured()
           await this.models.check(this.state.settings)
           if (epoch !== this.epoch) return
           this.active = true
           await this.browser.release()
+          if (epoch !== this.epoch) return
           if (this.browser.alive() && this.connected) await this.identify(true)
           else await this.connect('background')
         } else {
@@ -208,7 +231,7 @@ export class Roam {
         }
       } catch (e) {
         if (epoch === this.epoch) {
-          this.stopNow()
+          this.cancelWork()
           this.status('error', reason(e))
         }
         throw e
@@ -216,15 +239,32 @@ export class Roam {
     })
   }
   private connected = false
+  private resetBrowser() {
+    this.sessionBrowser = undefined
+    this.activeBrowser = undefined
+  }
+  async configureBrowser(choice: BrowserChoice, previous: BrowserChoice) {
+    const browser = cleanBrowserChoice(choice)
+    if (browser.mode !== 'auto') resolveBrowser(browser)
+    return this.queue(async () => {
+      if (!sameBrowser(previous, this.state.browser))
+        throw new Notice('浏览器设置已在其他窗口修改，请放弃更改后重新选择。')
+      this.state.browser = browser
+      await this.save()
+    })
+  }
   private hasEnabledFriend() {
     return this.state.friends.some((f) => f.enabled && !this.state.pending[f.id])
   }
   private assertConfigured() {
     if (!this.state.account) throw new Notice('请先在专用浏览器中登录并确认账号。')
-    if (!this.hasEnabledFriend()) throw new Notice('请先启用至少一位已确认的互关好友。')
+    if (!this.hasEnabledFriend()) throw new Notice('没有可回复的好友，请检查「指定好友」名单。')
   }
-  private waitForWindowLogin() {
-    this.resumeAfterTakeover = false
+  private async waitForWindowLogin() {
+    if (this.state.autoReply) {
+      this.state.autoReply = false
+      await this.save()
+    }
     this.loginSeen = false
     this.status('manualLogin', '请在专用窗口完成登录和验证。')
   }
@@ -233,10 +273,17 @@ export class Roam {
     this.connected = false
     if (mode === 'restoring') this.status(mode, '正在恢复后台连接并核对账号，AI 回复仍处于暂停状态。')
     else this.status('starting', '正在启动专用浏览器…')
-    await this.browser.open(this.state.directory, mode === 'manual' || mode === 'manualLogin')
+    // Keep takeover and recovery on the same profile, even if the user saved a new preference.
+    const choice = (this.sessionBrowser ??= this.state.browser)
+    const kind = await this.browser.open(
+      this.state.directory,
+      mode === 'manual' || mode === 'manualLogin',
+      choice,
+    )
     if (epoch !== this.epoch) return
+    this.activeBrowser = kind
     this.checkSince = this.clock()
-    if (mode === 'manualLogin') this.waitForWindowLogin()
+    if (mode === 'manualLogin') await this.waitForWindowLogin()
     else if (mode === 'manual') this.status(mode, '你可以继续使用专用窗口。')
     else {
       this.connected = true
@@ -244,8 +291,9 @@ export class Roam {
     }
   }
   private async awaitLogin(kind: 'login' | 'verify' | 'unconfirmed') {
-    if (this.active) {
-      this.stopNow()
+    if (this.active || (kind !== 'unconfirmed' && this.state.autoReply)) {
+      this.cancelWork()
+      this.state.autoReply = false
       if (kind === 'unconfirmed') await this.browser.release()
       await this.save()
     }
@@ -255,8 +303,8 @@ export class Roam {
       return
     }
     // Never pop up a window or keep a login flow running in the background.
-    this.resumeAfterTakeover = false
     this.connected = false
+    this.resetBrowser()
     await this.browser.close()
     this.status(
       kind,
@@ -278,33 +326,47 @@ export class Roam {
       return
     if (who.kind !== 'ready') return this.awaitLogin(who.kind)
     if (this.state.account && this.state.account !== who.id) {
-      this.stopNow()
-      this.memory.clear()
+      this.cancelWork()
+      this.state.roaming = false
+      this.state.autoReply = false
       await this.browser.close()
-      this.status('error', '检测到账号变更。请先清除旧账号数据，再重新登录。')
+      this.status('error', '检测到账号变更。请先退出旧账号，再重新登录。各账号的记忆分开保留。')
       await this.save()
       return
     }
-    if (this.state.account !== who.id || this.state.accountName !== who.label) {
+    const changed = this.state.account !== who.id || this.state.accountName !== who.label
+    if (changed) {
       this.state.account = who.id
       this.state.accountName = who.label
       this.state.revision++
+    }
+    if (changed || !this.state.roaming) {
+      this.state.roaming = true
       await this.save()
       if (epoch !== this.epoch) return
     }
     this.checked = this.clock()
-    if (this.resumeAfterTakeover) {
-      await this.models.check(this.state.settings)
+    if (this.state.autoReply && !this.active) {
+      try {
+        this.assertConfigured()
+        await this.models.check(this.state.settings)
+      } catch (e) {
+        if (epoch !== this.epoch) return
+        this.state.autoReply = false
+        this.log('未能恢复自动回复。' + reason(e))
+        await this.save()
+      }
       if (epoch !== this.epoch) return
-      // The user can save different settings or disable friends while the check is pending.
-      this.active = this.resumeAfterTakeover
-      this.resumeAfterTakeover = false
+      // The switch, settings or friend list may have changed during the check.
+      this.active = this.state.autoReply
     }
     if (this.active) {
       this.assertConfigured()
       this.status('running', '自动回复已启用，仅处理指定好友。')
-      this.state.resume = this.state.settings.restore
-      await this.save()
+      if (!this.state.autoReply) {
+        this.state.autoReply = true
+        await this.save()
+      }
     } else this.status('ready', '后台已连接，AI 回复已暂停。开启后只处理新消息。')
   }
   async configure(settings: Settings, revision: number) {
@@ -313,93 +375,116 @@ export class Roam {
     if (revision !== this.state.revision) throw new Notice('配置已变更，请刷新。')
     if (this.phase === 'running' || this.active) await this.control('pause')
     if (revision !== this.state.revision) throw new Notice('配置已变更，请刷新。')
-    if (
-      settings.role !== this.state.settings.role ||
-      settings.workspace !== this.state.settings.workspace ||
-      settings.provider !== this.state.settings.provider ||
-      settings.model !== this.state.settings.model ||
-      settings.history !== this.state.settings.history
-    ) {
-      this.memory.clear()
-      this.state.positions = {}
-    }
-    this.resumeAfterTakeover = false
+    this.state.autoReply = false
     this.state.settings = settings
     this.state.revision++
     await this.save()
   }
-  async add(link: string) {
-    const id = peerId(link)
+  private async withFriendAccess<T>(revision: number, work: (valid: () => boolean) => Promise<T>) {
     const epoch = this.epoch
-    await this.queue(async () => {
+    const valid = () =>
+      this.alive && this.epoch === epoch && this.state.revision === revision && this.phase === 'ready'
+    return this.queue(async () => {
       if (this.phase !== 'ready' || !this.connected || !this.state.account)
-        throw new Notice('请在专用浏览器中登录，待后台显示「已暂停」后再添加好友。')
-      if (this.state.friends.some((f) => f.id === id)) throw new Notice('此好友已添加。')
+        throw new Notice('请在专用浏览器中登录，待后台显示「回复已暂停」后再选择好友。')
+      if (!valid()) throw new Notice('运行状态已变化，请重新选择好友。')
+      return work(valid)
+    })
+  }
+  async mutuals(revision: number) {
+    return this.withFriendAccess(revision, async (valid) => {
+      const list = await this.browser.mutuals(this.state.account, valid)
+      if (!valid()) throw new Notice('运行状态已变化，请重新读取好友。')
+      return list
+    })
+  }
+  async addFriends(ids: string[], revision: number) {
+    return this.withFriendAccess(revision, async (valid) => {
+      if (this.state.friends.some((f) => ids.includes(f.id))) throw new Notice('此好友已添加。')
       await this.identify(true)
-      if (epoch !== this.epoch || this.phase !== 'ready') throw new Notice(this.note)
-      const name = await this.browser.inspect(id)
-      if (epoch !== this.epoch) return
-      this.state.friends.push({ name, id, enabled: false, until: 0 })
+      if (!valid()) throw new Notice(this.phase === 'ready' ? '账号信息已变化，请重新选择好友。' : this.note)
+      // Commit the selection together, only after checking each actual profile.
+      const additions: Contact[] = []
+      for (const id of new Set(ids)) {
+        try {
+          const name = await this.browser.inspect(id)
+          additions.push({ name, id, enabled: true, until: 0 })
+        } catch (e) {
+          if (ids.length === 1) throw e
+          throw new Notice('本次未添加好友。主页尾号 ' + id.slice(-6) + ' 核验失败。' + reason(e))
+        }
+        if (!valid()) throw new Notice('运行状态已变化，已取消添加。')
+      }
+      if (additions.length > 1) await this.identify(true)
+      else if (!(await this.browser.hasSession())) throw new Notice('登录已失效，已取消添加。')
+      if (!valid()) throw new Notice('账号或运行状态已变化，已取消添加。')
+      this.state.friends.push(...additions)
       await this.save()
     })
   }
-  async friend(id: string, action: 'enable' | 'disable' | 'forget' | 'remove' | 'resolve') {
+  async friend(id: string, action: 'resume' | 'forget' | 'remove' | 'resolve') {
     const f = this.state.friends.find((f) => f.id === id)
     if (!f) throw new Notice('好友不存在。')
+    if (action === 'remove' && this.state.pending[id]) throw new Notice('请先核对未确认的发送。')
+    if (action === 'resume' && (!f.enabled || !f.until || this.state.pending[id]))
+      throw new Notice('仅可提前结束本人接管。')
+    if (action === 'resolve' && !this.state.pending[id]) throw new Notice('没有待核对的发送。')
     this.cancel(id)
     this.listening.delete(id)
-    if (action === 'forget' || action === 'remove') {
-      this.memory.delete(id)
-      delete this.state.positions[id]
-    }
+    if (action === 'forget') this.memory.clear(this.state.account, id)
+    // Re-adding resumes saved context but never imports messages from outside the list.
+    if (action === 'forget' || action === 'remove') delete this.state.positions[id]
     if (action === 'resolve') {
       delete this.state.pending[id]
       f.enabled = false
-    }
-    if (action === 'remove') {
-      if (this.state.pending[id]) throw new Notice('请先核对未确认的发送。')
-      this.state.friends = this.state.friends.filter((v) => v.id !== id)
-    }
-    if (action === 'enable' || action === 'disable') {
-      f.enabled = action === 'enable'
       f.until = 0
     }
-    if (!this.hasEnabledFriend()) this.resumeAfterTakeover = false
+    if (action === 'remove') {
+      this.state.friends = this.state.friends.filter((v) => v.id !== id)
+    }
+    if (action === 'resume') f.until = 0
+    if (!this.hasEnabledFriend()) {
+      this.state.autoReply = false
+      if (this.active) await this.control('pause')
+    }
     await this.save()
     await this.queue(() => this.browser.release(id))
   }
   async forgetAll() {
+    if (!this.state.account) throw new Notice('请先确认要清空记忆的抖音账号。')
     for (const id of this.batches.keys()) this.cancel(id)
-    this.memory.clear()
+    this.memory.clear(this.state.account)
     this.state.positions = {}
     this.listening.clear()
-    this.log('已清空全部聊天记忆和待发回复。')
+    this.log('已清空当前账号的全部聊天记忆和待发回复。')
     await this.save()
   }
   async trialReply(s: Settings, input: string) {
-    if (this.trial) throw new Notice('试聊正在生成中。')
-    const ctrl = (this.trial = new AbortController())
+    const result = await this.runPreview((signal, usage) => this.models.reply(s, [], input, signal, usage))
+    return result.action === 'reply'
+      ? { ...result, text: formatReply(firstReplyPrefix(s), result.text) }
+      : result
+  }
+  writePersona(request: PersonaRequest) {
+    return this.runPreview((signal, usage) => this.models.writePersona(request, signal, usage))
+  }
+  private async runPreview<T>(generate: (signal: AbortSignal, usage: Usage) => Promise<T>) {
+    if (this.preview) throw new Notice('正在生成性格或试聊回复，请稍候。')
+    const ctrl = (this.preview = new AbortController())
     const state = this.state
     try {
-      this.today().calls++
-      const result = await this.models.reply(s, [], input, ctrl.signal, (n) => {
-        if (this.state === state) this.today().tokens += n
+      const result = await generate(ctrl.signal, (metric, n) => {
+        if (this.state === state) this.today()[metric] += n
       })
       ctrl.signal.throwIfAborted()
-      return result.action === 'reply'
-        ? { ...result, text: formatReply(firstReplyPrefix(s), result.text) }
-        : result
+      return result
     } finally {
-      if (this.trial === ctrl) this.trial = undefined
+      if (this.preview === ctrl) this.preview = undefined
       if (this.state === state) await this.save()
     }
   }
-  private remember(id: string, ...lines: Line[]) {
-    const n = this.state.settings.history
-    if (n) this.memory.set(id, [...(this.memory.get(id) ?? []), ...lines].slice(-n))
-  }
-  private markSeen(key: string) {
-    this.state.seen = [...this.state.seen.slice(-999), key]
+  private markSeen(keys: string[]) {
+    this.state.seen = this.state.seen.concat(keys).slice(-1000)
   }
   private async observe(f: Contact, rows: Bubble[]) {
     const { id } = f
@@ -412,14 +497,16 @@ export class Roam {
     const resuming = recheck || !this.listening.has(id)
     if (!resuming && previous?.last === last) return
     this.listening.add(id)
-    // Only the hashed position crosses a restart. Never import history before first enable.
-    this.state.positions[id] = { last, at: now }
-    if (!previous && !recheck) return this.save()
+    // The cursor controls catch-up independently of the saved conversation.
+    if (!previous && !recheck) {
+      this.state.positions[id] = { last, at: now }
+      return this.save()
+    }
     const index = previous?.last === 'empty' ? -1 : rows.findLastIndex((r) => key(r) === previous?.last)
     const gap = index < 0 && previous?.last !== 'empty'
     const duration = this.state.settings.takeover * minute
     const seen = new Set(this.state.seen)
-    const fresh: Bubble[] = []
+    const fresh: (Bubble & { key: string })[] = []
     let manualAt: number | undefined
     let latestDated = 0
     for (const [i, r] of rows.entries()) {
@@ -431,7 +518,7 @@ export class Roam {
       const hash = key(r)
       if (seen.has(hash)) continue
       seen.add(hash)
-      if (after) fresh.push(r)
+      if (after) fresh.push({ ...r, key: hash })
       if (r.side === 'in') continue
       // An undated bubble needs detection time only if no later bubble gives us a timestamp.
       if (r.time && r.time <= now) {
@@ -450,8 +537,8 @@ export class Roam {
         )
       else if (recheck) this.log('本人接管已结束，该会话已恢复自动回复。')
     }
+    const additions: MemoryLine[] = []
     for (const r of fresh) {
-      this.markSeen(key(r))
       if (r.side === 'unknown') continue
       if (r.side === 'in' && optOut.test(r.text)) {
         this.cancel(id)
@@ -462,13 +549,13 @@ export class Roam {
       }
       if (historyOnly) {
         if (r.text && r.text.length <= 1500 && !sensitive(r.text))
-          this.remember(id, { who: r.side === 'in' ? '好友' : '本账号手动发送', text: r.text })
+          additions.push({ key: r.key, who: r.side === 'in' ? '好友' : '本账号手动发送', text: r.text })
         continue
       }
       this.today().received++
-      if (!r.text || r.text.length > 1500 || this.limit(id) || (r.time && now - r.time > 5 * minute)) {
+      if (!r.text || r.text.length > 1500 || (r.time && now - r.time > 5 * minute)) {
         this.cancel(id)
-        this.log('已跳过非文字、过期或超出限制的消息。')
+        this.log('已跳过非文字、过期或过长的消息。')
         continue
       }
       if (sensitive(r.text)) {
@@ -481,17 +568,20 @@ export class Roam {
       const started = prev?.started ?? now
       const input = prev ? prev.input + '\n' + r.text : r.text
       if (input.length > 3000) continue
-      // Snapshot before this burst. A canceled generation must not erase a real incoming message.
-      const context = prev?.context ?? this.memory.get(id) ?? []
-      this.remember(id, { who: '好友', text: r.text })
+      additions.push({ key: r.key, who: '好友', text: r.text })
       this.batches.set(id, {
-        context,
+        // Save the whole burst immediately but exclude it from the historical context.
+        firstKey: prev?.firstKey ?? r.key,
         input,
         started,
         due: Math.min(started + 12000, now + this.state.settings.merge * 1000),
         anchor: r.id,
       })
     }
+    // Advance the durable cursor only after the messages are on disk. A failed write can be retried as context.
+    this.memory.append(this.state.account, id, additions)
+    this.state.positions[id] = { last, at: now }
+    this.markSeen(fresh.map((r) => r.key))
     await this.save()
   }
   private generate(id: string, b: Batch) {
@@ -499,18 +589,16 @@ export class Roam {
     const ctrl = (b.controller = new AbortController())
     const valid = () => !ctrl.signal.aborted && epoch === this.epoch && this.alive && this.batches.get(id) === b
     const s = this.state.settings
-    this.today().calls++
-    void this.models
-      .reply(s, b.context, b.input, ctrl.signal, (n) => {
-        if (valid()) this.today().tokens += n
-      })
+    void replyWithMemory(this.models, this.memory, this.state.account, id, b, s, ctrl.signal, (metric, n) => {
+      if (valid()) this.today()[metric] += n
+    })
       .then((result) =>
         this.queue(async () => {
           if (!valid() || !this.allowed(id)) return
           try {
             await this.save()
             if (!valid() || !this.allowed(id)) return
-            if (result.action !== 'reply' || this.limit(id) || sensitive(result.text)) {
+            if (result.action !== 'reply' || sensitive(result.text)) {
               this.logNoReply(result.action === 'reply' ? 'skip' : result.action)
               return
             }
@@ -521,16 +609,19 @@ export class Roam {
         }),
       )
       .catch((e) => {
+        if (valid() && (e instanceof ContextOverflow || e instanceof SummaryFailure)) {
+          this.batches.delete(id)
+          this.log(e.message)
+          void this.save().catch(() => {})
+          return
+        }
         if (epoch === this.epoch && !ctrl.signal.aborted && this.alive) this.fail(e)
       })
   }
   private async deliver(id: string, anchor: string, body: string, current: () => boolean) {
     const s = this.state
     const valid = () =>
-      current() &&
-      this.active &&
-      !this.limit(id) &&
-      s.friends.some((f) => f.id === id && f.enabled && f.until <= this.clock())
+      current() && this.active && s.friends.some((f) => f.id === id && f.enabled && f.until <= this.clock())
     await this.models.check(s.settings)
     const session = await this.browser.hasSession()
     if (!valid()) return
@@ -540,25 +631,28 @@ export class Roam {
     try {
       const prefix = s.disclosed.includes(id) ? '' : firstReplyPrefix(s.settings)
       const text = formatReply(prefix, body)
-      const ok = valid() && (await this.browser.send(id, s.account, anchor, text, valid))
+      const ok =
+        valid() &&
+        (await this.browser.send(id, s.account, anchor, text, valid).catch(() => {
+          this.log('发送结果不明，暂停该好友，请人工核对。')
+          throw new Notice('未确认发送结果，已停止该会话，不会重发。')
+        }))
+      delete s.pending[id]
       if (ok) {
-        this.markSeen(digest(s.account, id, ok))
+        const key = digest(s.account, id, ok)
+        this.markSeen([key])
         if (prefix) s.disclosed.push(id)
         this.today().sent++
-        s.hourly[id] = [...(s.hourly[id] ?? []).filter((t) => this.clock() - t < 60 * minute), this.clock()]
-        if (current()) this.remember(id, { who: '我', text: body })
         this.log('已在原会话确认回复。')
+        if (current()) this.memory.append(s.account, id, [{ key, who: '我', text: body }])
       } else this.log('会话或状态发生变化，已取消旧回复。')
-      delete s.pending[id]
-    } catch {
-      this.log('发送结果不明，暂停该好友，请人工核对。')
-      throw new Notice('未确认发送结果，已停止该会话，不会重发。')
     } finally {
       await this.save()
     }
   }
   private fail(e: unknown) {
-    this.stopNow()
+    this.cancelWork()
+    this.state.autoReply = false
     this.status('error', reason(e))
     this.log(this.note)
     void this.save().catch(() => {})
@@ -579,7 +673,7 @@ export class Roam {
           if (!this.browser.alive()) return await this.connect('restoring')
           if (this.phase === 'manual') {
             const session = await this.browser.hasSession().catch(() => undefined)
-            if (epoch === this.epoch && session === false) this.waitForWindowLogin()
+            if (epoch === this.epoch && session === false) await this.waitForWindowLogin()
             return
           }
           const complete = await this.browser.loginComplete()
@@ -589,7 +683,8 @@ export class Roam {
         } else if (this.phase === 'unconfirmed' || this.phase === 'restoring') {
           const elapsed = this.clock() - this.checkSince
           if (elapsed > 180000) {
-            this.resumeAfterTakeover = false
+            this.state.autoReply = false
+            await this.save()
             await this.browser.close()
             this.status('error', '未能从个人主页核对抖音号，已停止重试。请检查网络或打开浏览器查看「我」页面。')
             return
@@ -604,6 +699,7 @@ export class Roam {
           if (this.phase === 'ready') return
           if (this.clock() - this.checked >= 60000) {
             await this.models.check(this.state.settings)
+            if (epoch !== this.epoch) return
             await this.identify(true)
           }
           for (const f of this.state.friends) {
@@ -623,7 +719,7 @@ export class Roam {
       } catch (e) {
         if (epoch !== this.epoch) return
         if (this.active && !(e instanceof Notice) && this.retries < 3) {
-          this.stopNow()
+          this.cancelWork()
           this.active = true
           this.reconnectAt = this.clock() + [5000, 15000, 60000][this.retries++]!
           this.status('starting', '连接中断，稍后重新连接…')

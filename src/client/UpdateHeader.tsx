@@ -148,7 +148,7 @@ export function UpdateHeader({ updates, state, phase, busy, changed, stop }: Hea
       </div>
       {state.phase === 'available' && changed && <p>请先保存设置或放弃更改，再安装更新。</p>}
       {state.phase === 'available' && phase !== 'stopped' && (
-        <p>更新会停止后台并清除未发回复，保留本机登录。更新后请手动恢复运行。</p>
+        <p>更新会关闭专用浏览器并清除未发回复，保留本机登录。重新加载后按原来的开关状态恢复。</p>
       )}
       {state.phase === 'manual' && <code>{state.release.spec}</code>}
     </header>

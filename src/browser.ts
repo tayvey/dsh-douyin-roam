@@ -1,21 +1,23 @@
-import { existsSync } from 'node:fs'
-import { mkdir, rm } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
+import { profilePath, resolveBrowser } from './browser-choice.js'
+import { readMutuals } from './friends.js'
 import { imSnapshot, messageTime, webProfile, type WebProfile } from './im.js'
-import { digest, Notice, profileId } from './state.js'
+import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
+import { dataRoot, digest, Notice, profileId } from './state.js'
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
 export type Bubble = { id: string; side: 'in' | 'out' | 'unknown'; text: string; time?: number }
 export interface Channel {
-  open(directory: string, manual: boolean): Promise<void>
+  open(directory: string, manual: boolean, choice: BrowserChoice): Promise<BrowserKind>
   close(): Promise<void>
   erase(directory: string): Promise<void>
   hasSession(): Promise<boolean>
   identity(refresh?: boolean): Promise<Identity>
   loginComplete(): Promise<boolean>
+  mutuals(account: string, valid: () => boolean): Promise<MutualList>
   inspect(id: string): Promise<string>
   read(id: string, catchUp?: boolean): Promise<Bubble[]>
   send(
@@ -28,37 +30,8 @@ export interface Channel {
   release(id?: string): Promise<void>
   alive(): boolean
 }
-export function peerId(link: string) {
-  let uid = ''
-  try {
-    const url = new URL(link.trim())
-    if (url.origin === 'https://www.douyin.com') uid = url.pathname.match(/^\/user\/([^/]+)\/?$/)?.[1] ?? ''
-  } catch {}
-  if (!profileId.safeParse(uid).success)
-    throw new Notice('请粘贴好友的网页版主页地址，例如 https://www.douyin.com/user/…')
-  return uid
-}
-export function browserPath() {
-  const candidates = [
-    process.env.DSH_ROAM_BROWSER,
-    ...[process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA]
-      .filter((p): p is string => Boolean(p))
-      .flatMap((p) => [
-        join(p, 'Microsoft/Edge/Application/msedge.exe'),
-        join(p, 'Google/Chrome/Application/chrome.exe'),
-      ]),
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/microsoft-edge',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    chromium.executablePath(),
-  ]
-  const path = candidates.find((p): p is string => !!p && existsSync(p))
-  if (!path)
-    throw new Notice('没有找到 Edge 或 Chrome。请安装浏览器，或设置 DSH_ROAM_BROWSER 为其可执行文件路径。')
-  return path
+export function browserPath(choice?: BrowserChoice) {
+  return resolveBrowser(choice).path
 }
 const base = 'https://www.douyin.com'
 const editor =
@@ -300,18 +273,15 @@ export class DouyinBrowser implements Channel {
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
   private authAt = 0
   private probeAt = 0
-  constructor(
-    private root = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'data', 'douyin-roam'),
-  ) {}
+  constructor(private root = dataRoot()) {}
   alive() {
     return !!this.context && !!this.context.pages().length
   }
-  async open(directory: string, manual: boolean) {
+  async open(directory: string, manual: boolean, choice: BrowserChoice = { mode: 'auto' }) {
     await this.close()
-    const executablePath = browserPath()
-    const path = join(this.root, directory)
-    await mkdir(path, { recursive: true, mode: 0o700 })
+    const { path: executablePath, kind } = resolveBrowser(choice)
     try {
+      const path = await profilePath(join(this.root, directory), kind)
       const ctx = await chromium.launchPersistentContext(path, {
         executablePath,
         headless: !manual,
@@ -334,6 +304,7 @@ export class DouyinBrowser implements Channel {
       this.authAt = 0
       if (!manual) this.selfData.set(page, webProfile(page))
       await page.goto(base + '/user/self', { waitUntil: 'domcontentloaded' })
+      return kind
     } catch {
       await this.close()
       throw new Notice('浏览器启动或加载失败，请检查网络和浏览器，确认专用目录未被占用。')
@@ -473,7 +444,7 @@ export class DouyinBrowser implements Channel {
             .then(() => wait(400))
             .then(() => undefined),
         ])
-    if (await blocked(p)) throw new Notice('抖音要求安全验证，请打开浏览器接管。')
+    if (await blocked(p)) throw new Notice('抖音要求安全验证，请在专用浏览器中完成验证。')
     if (new URL(p.url()).pathname.split('/')[2] !== id) throw new Notice('好友主页发生跳转，请核对账号。')
     if (api) {
       if (!api.mutual || api.uid === this.owner)
@@ -496,6 +467,25 @@ export class DouyinBrowser implements Channel {
   }
   async inspect(id: string) {
     return this.temporary(async (p) => (await this.verified(p, id)).name)
+  }
+  async mutuals(account: string, valid: () => boolean) {
+    return this.temporary(async (p) => {
+      await this.visitSelf(p)
+      const who = await this.checkPage(p)
+      if (who?.kind === 'verify') throw new Notice('请先人工接管，在抖音完成验证。')
+      if (!valid() || who?.kind !== 'ready' || who.id !== account || !(await this.hasSession()))
+        throw new Notice('无法核对当前登录账号，请重新连接。')
+      const self = await this.selfData.get(p)
+      try {
+        return await readMutuals(p, self?.sec, valid)
+      } finally {
+        // A login prompt or challenge may replace the list instead of returning an error.
+        if (valid() && !p.isClosed()) {
+          if (await blocked(p)) throw new Notice('请先人工接管，在抖音完成验证。')
+          if (!(await this.hasSession())) throw new Notice('登录已失效，请重新登录。')
+        }
+      }
+    })
   }
   async release(id?: string) {
     for (const [uid, chat] of this.chats)

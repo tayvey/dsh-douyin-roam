@@ -175,7 +175,7 @@ async function readNotes(tag: ReleaseTag, signal: AbortSignal): Promise<string> 
 }
 
 const reinstall =
-  '当前安装方式不支持直接更新。请复制新版地址，保存设置并停止后台，在「插件」中卸载旧版后重新安装。'
+  '当前安装方式不支持直接更新。请复制新版地址，保存设置并点击「停止抖音漫游」，在「插件」中卸载旧版后重新安装。'
 
 export function createUpdates(manager: () => PluginManager | undefined) {
   let state: UpdateState = { phase: 'idle', message: '' }
@@ -300,7 +300,7 @@ export function createUpdates(manager: () => PluginManager | undefined) {
           return publish({
             phase: 'available',
             release,
-            message: '未能停止后台，已取消更新。请先点击「停止」再试。',
+            message: '专用浏览器未关闭，已取消更新。请在「账号登录」中点击「停止抖音漫游」后重试。',
           })
       }
       // DSH checks origin and version again and owns removal and rollback.

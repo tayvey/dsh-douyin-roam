@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { JSDOM } from 'jsdom'
 import React, { act } from 'react'
-import { createRoot } from 'react-dom/client'
 import { defaults } from '../lib/shared.js'
 import { initial } from '../lib/state.js'
 
@@ -18,9 +17,13 @@ async function renderSettings(
     phase = 'stopped',
     settings = defaults,
     friends = [],
+    logs = [],
     note = '',
     account = '',
+    mutuals,
+    writePersona,
     stop,
+    logout,
     installed = pkg.version,
   } = {},
 ) {
@@ -29,16 +32,23 @@ async function renderSettings(
   globalThis.window = w
   globalThis.document = w.document
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  // React detects native input event support when the client module loads.
+  const { createRoot } = await import('react-dom/client')
   const root = createRoot(w.document.querySelector('main'))
   const state = {
+    browser: { mode: 'auto' },
+    activeBrowser: ['running', 'ready', 'manual', 'manualLogin'].includes(phase) ? 'edge' : undefined,
+    browserPending: false,
     phase,
     settings,
+    roaming: phase !== 'stopped',
+    autoReply: phase === 'running',
     resumeAfterTakeover: false,
     note,
     revision: 0,
     account,
     friends,
-    logs: [],
+    logs,
     stats: initial().stats,
     uncertain: [],
   }
@@ -76,17 +86,41 @@ async function renderSettings(
         models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider' }],
       })
     if (data.op === 'efforts') return Response.json([{ id: 'lite', name: 'Lite' }])
-    if (data.op === 'start') state.phase = 'running'
-    if (data.op === 'pause') state.phase = 'ready'
+    if (data.op === 'writePersona') return writePersona(data)
+    if (data.op === 'trial') return Response.json({ action: 'reply', text: '试聊结果' })
+    if (data.op === 'setBrowser') {
+      state.browser = data.browser
+      state.browserPending = !!state.activeBrowser
+    }
+    if (data.op === 'mutuals') return mutuals()
+    if (data.op === 'addFriends') {
+      state.friends.push(...data.ids.map((id) => ({ id, name: '核验后昵称', enabled: true, until: 0 })))
+    }
+    if (data.op === 'friend' && data.action === 'remove')
+      state.friends = state.friends.filter((f) => f.id !== data.id)
+    if (data.op === 'start') {
+      state.phase = 'running'
+      state.autoReply = true
+    }
+    if (data.op === 'pause') {
+      state.autoReply = false
+      state.resumeAfterTakeover = false
+      if (state.phase === 'running') state.phase = 'ready'
+    }
+    if (data.op === 'logout' && logout) return logout(state)
     if (data.op === 'manual') {
       state.resumeAfterTakeover = state.phase === 'running'
       state.phase = !state.account || ['login', 'verify'].includes(state.phase) ? 'manualLogin' : 'manual'
     }
-    if (data.op === 'stop') {
+    if (data.op === 'stop' || data.op === 'prepareUpdate') {
       if (stop) return stop(state)
+      if (data.op === 'stop') state.roaming = false
+      state.activeBrowser = undefined
+      state.browserPending = false
       state.phase = 'stopped'
     }
     if (data.op === 'configure') {
+      state.autoReply = false
       state.resumeAfterTakeover = false
       state.revision++
       state.settings = data.settings
@@ -123,7 +157,18 @@ async function renderSettings(
   w.eval(client.replace(JSON.stringify(pkg.version), JSON.stringify(installed)))
   const open = () => act(async () => root.render(React.createElement(panel)))
   const button = (text) =>
-    [...w.document.querySelectorAll('button')].find((btn) => btn.textContent.includes(text))
+    [...w.document.querySelectorAll('button:not([role=tab])')].find((btn) => btn.textContent.includes(text))
+  const tab = async (label) => {
+    const node = [...w.document.querySelectorAll('[role=tab]')].find((el) => el.textContent === label)
+    assert(node, label)
+    await act(async () => node.click())
+    assert.equal(node.getAttribute('aria-selected'), 'true')
+    const panel = w.document.getElementById(node.getAttribute('aria-controls'))
+    assert.equal(panel.hidden, false)
+    assert.equal(panel.getAttribute('aria-labelledby'), node.id)
+    assert.equal(w.document.querySelectorAll('[role=tabpanel]:not([hidden])').length, 1)
+    return panel
+  }
   const click = (text) =>
     act(async () => {
       const node = button(text)
@@ -139,8 +184,416 @@ async function renderSettings(
       el.value = value
       el.dispatchEvent(new w.Event('change', { bubbles: true }))
     })
-  return { root, open, click, button, select, checks, ops, dispose }
+  return { root, open, click, button, select, tab, checks, ops, dispose }
 }
+
+test('top navigation separates login, configuration, friends, replies and usage without triggering actions', async (t) => {
+  const { tab, ops, checks, click } = await renderSettings(t, {
+    phase: 'ready',
+    account: '示例账号',
+    note: '后台已连接，AI 回复已暂停。开启后只处理新消息。',
+    friends: [{ id: 'friend-a', enabled: true, name: '示例好友', until: 0 }],
+    logs: [{ at: 1000, message: '已在原会话确认回复。' }],
+  })
+  const tabs = [...document.querySelectorAll('[role=tablist] [role=tab]')]
+  assert.deepEqual(
+    tabs.map((el) => el.textContent),
+    ['账号登录', '运行配置', '指定好友', '自动回复', '运行记录'],
+  )
+  assert.equal(tabs[0].getAttribute('aria-selected'), 'true')
+  const account = await tab('账号登录')
+  assert.match(account.textContent, /示例账号.*账号已登录.*人工接管/)
+  assert.doesNotMatch(
+    account.textContent,
+    /自动回复|开启后只处理新消息|我同意|示例好友|今日收到|模型调用|Token/,
+  )
+  assert.equal(account.querySelector('input,select,textarea,[role=switch]'), null)
+  await click('退出 / 换号')
+  assert.match(account.textContent, /确认清除并退出/)
+
+  const config = await tab('运行配置')
+  assert.ok(config.querySelector('[aria-label="性格"]'))
+  assert.doesNotMatch(config.textContent, /我同意|今日收到|本人接管/)
+  const friends = await tab('指定好友')
+  assert.match(friends.textContent, /示例好友/)
+  assert.match(friends.textContent, /选择互关好友/)
+  assert.doesNotMatch(friends.textContent, /主页链接|验证并添加/)
+  assert.equal(friends.querySelector('[aria-label="好友主页链接"]'), null)
+  assert.match(friends.textContent, /清空全部记忆/)
+  const reply = await tab('自动回复')
+  assert.ok(reply.querySelector('[role=switch]'))
+  assert.match(reply.textContent, /所选模型提供方.*回复规则.*本人接管/)
+  assert.deepEqual(
+    [...reply.querySelectorAll('.rules label')].map((label) => label.textContent),
+    ['合并连发（秒）', '本人接管（分钟）'],
+  )
+  assert.equal(reply.querySelector('input[type=time]'), null)
+  assert.doesNotMatch(reply.textContent, /静默|回复上限/)
+  assert.doesNotMatch(reply.textContent, /今日收到|已在原会话确认回复/)
+  const logs = await tab('运行记录')
+  assert.match(logs.textContent, /今日收到.*已回复.*模型调用.*Token 用量.*已在原会话确认回复/)
+  assert.doesNotMatch(logs.textContent, /退出|我同意|清空全部记忆/)
+  assert.doesNotMatch((await tab('账号登录')).textContent, /确认清除并退出/)
+  assert.deepEqual(
+    ops.filter((o) => o.op).map((o) => o.op),
+    ['catalog'],
+  )
+  assert.deepEqual(checks, [firstTags])
+})
+
+test('advanced browser settings work before login and keep unrelated edits separate', async (t) => {
+  const { click, tab, ops, select, button } = await renderSettings(t)
+  assert.equal(button('高级设置').getAttribute('aria-expanded'), 'false')
+  await click('高级设置')
+  assert.deepEqual(
+    [...document.querySelectorAll('select option')].map((el) => el.textContent),
+    ['自动检测', 'Microsoft Edge', 'Google Chrome', '自定义浏览器路径'],
+  )
+  await select('专用浏览器', 'custom')
+  assert.ok(button('保存浏览器设置').disabled)
+  assert.ok(button('打开浏览器登录').disabled)
+  const path = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+  await act(async () => {
+    const input = document.querySelector('.browser-fields input')
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, path)
+    input.dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+  await tab('运行配置')
+  await select('工作区', 'w')
+  await tab('账号登录')
+  assert.equal(document.querySelector('.browser-fields input').value, path)
+  await click('保存浏览器设置')
+  assert.deepEqual(ops.at(-1), {
+    op: 'setBrowser',
+    previous: { mode: 'auto' },
+    browser: { mode: 'custom', path },
+  })
+  assert.equal(button('打开浏览器登录').disabled, false)
+  assert.equal(button('保存浏览器设置'), undefined)
+  await select('专用浏览器', 'edge')
+  assert.equal(document.querySelector('.browser-fields input'), null)
+  await click('放弃更改')
+  assert.equal(document.querySelector('.browser-fields input').value, path)
+  await tab('运行配置')
+  assert.equal(document.querySelector('select').value, 'w')
+  await click('保存设置')
+  assert.equal(ops.at(-1).op, 'configure')
+  assert.doesNotMatch(JSON.stringify(ops.at(-1)), /chrome.exe|browser/)
+})
+
+test('saving the next browser leaves the current running session untouched', async (t) => {
+  const { click, select, ops, button } = await renderSettings(t, { phase: 'running', account: '示例账号' })
+  assert.match(button('高级设置').textContent, /当前使用 Microsoft Edge/)
+  await click('高级设置')
+  await select('专用浏览器', 'chrome')
+  await click('保存浏览器设置')
+  assert.match(document.body.textContent, /本次漫游和人工接管继续使用 Microsoft Edge/)
+  assert.match(button('高级设置').textContent, /下次启动生效/)
+  assert.deepEqual(
+    ops.filter((o) => o.op && o.op !== 'catalog'),
+    [{ op: 'setBrowser', previous: { mode: 'auto' }, browser: { mode: 'chrome' } }],
+  )
+  await click('停止抖音漫游')
+  assert.match(button('高级设置').textContent, /专用浏览器 · Google Chrome/)
+  assert.doesNotMatch(document.body.textContent, /下次启动生效/)
+})
+
+test('friend picker searches locally, distinguishes namesakes, and only submits new IDs', async (t) => {
+  const items = [
+    { id: 'friend-first1', name: '小满' },
+    { id: 'friend-more22', name: '小满' },
+    { id: 'friend-other3', name: '阿澈' },
+  ]
+  const { tab, ops, click, button } = await renderSettings(t, {
+    account: '当前账号',
+    phase: 'ready',
+    friends: [{ ...items[0], enabled: true, until: 0 }],
+    mutuals: () => Response.json({ items, partial: true }),
+  })
+  const panel = await tab('指定好友')
+  assert.equal(
+    ops.some((x) => x.op === 'mutuals'),
+    false,
+  )
+  await click('选择互关好友')
+  const choices = () => [...panel.querySelectorAll('.choices input')]
+  assert.match(panel.textContent, /只读到了部分.*刷新/)
+  assert.doesNotMatch(panel.textContent, /主页链接|验证并添加/)
+  assert.equal(choices().length, 3)
+  assert.equal(choices()[0].disabled, true)
+  assert.equal(button('添加所选好友').disabled, true)
+  const search = async (value) =>
+    act(async () => {
+      const input = panel.querySelector('[aria-label="搜索互关好友"]')
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value)
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+  await search('MORE22')
+  assert.equal(choices().length, 1)
+  await act(async () => choices()[0].click())
+  await search('没有这个名字')
+  assert.match(panel.textContent, /没有匹配的好友/)
+  await search('阿澈')
+  await act(async () => choices()[0].click())
+  assert.match(panel.textContent, /已选 2 人/)
+  await click('添加所选好友')
+  assert.deepEqual(
+    ops.filter((x) => x.op && x.op !== 'catalog'),
+    [
+      { op: 'mutuals', revision: 0 },
+      { op: 'addFriends', ids: ['friend-more22', 'friend-other3'], revision: 0 },
+    ],
+  )
+  assert.match(panel.textContent, /指定好友 3 人/)
+  assert.doesNotMatch(document.body.textContent, /启用|启动|暂停此好友/)
+  for (const row of panel.querySelectorAll('.row')) {
+    assert.deepEqual(
+      [...row.querySelectorAll('button')].map((btn) => btn.textContent),
+      ['清空记忆', '移除'],
+    )
+  }
+  assert.equal(choices().length, 0)
+  assert.doesNotMatch(panel.textContent, /阿澈/)
+  await click('选择互关好友')
+  await tab('运行记录')
+  await tab('指定好友')
+  assert.equal(choices().length, 0)
+  assert.doesNotMatch(panel.textContent, /阿澈/)
+})
+
+test('adding the first friend needs only the global switch to start replies', async (t) => {
+  const { tab, click, ops } = await renderSettings(t, {
+    account: '当前账号',
+    phase: 'ready',
+    settings: { ...defaults, workspace: 'w', provider: 'p', model: 'm' },
+    mutuals: () => Response.json({ items: [{ id: 'friend-a', name: '好友甲' }], partial: false }),
+  })
+  const panel = await tab('指定好友')
+  await click('选择互关好友')
+  await act(async () => panel.querySelector('.choices input').click())
+  await click('添加所选好友')
+  assert.doesNotMatch(panel.textContent, /启用|启动|暂停/)
+  const reply = await tab('自动回复')
+  const toggle = reply.querySelector('[role=switch]')
+  assert.equal(toggle.getAttribute('aria-checked'), 'false')
+  assert.equal(reply.querySelector('input[type=checkbox]'), null)
+  assert.equal(toggle.disabled, false)
+  await click('自动回复')
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.deepEqual(
+    ops.filter((op) => ['friend', 'start'].includes(op.op)),
+    [{ op: 'start' }],
+  )
+})
+
+test('previously stopped friends remain stopped without a per-friend start button', async (t) => {
+  const { tab, button } = await renderSettings(t, {
+    account: '当前账号',
+    phase: 'ready',
+    friends: [{ id: 'friend-a', name: '好友甲', enabled: false, until: 0 }],
+  })
+  const panel = await tab('指定好友')
+  assert.match(panel.textContent, /已停止回复/)
+  assert.doesNotMatch(panel.textContent, /启用|启动|暂停/)
+  assert.equal(button('提前恢复'), undefined)
+  assert.ok(button('移除'))
+})
+
+test('removal keeps memory, and both clear actions require confirmation even with an empty list', async (t) => {
+  const { click, button, ops, tab } = await renderSettings(t, {
+    account: '已登录',
+    phase: 'ready',
+    friends: [{ id: 'friend-a', name: '好友甲', enabled: true, until: 0 }],
+  })
+  const panel = await tab('指定好友')
+  assert.match(panel.textContent, /移除好友会保留本机记忆/)
+  assert.equal(button('暂停'), undefined)
+  const changes = () => ops.filter((op) => ['friend', 'forgetAll'].includes(op.op))
+  await click('清空记忆')
+  assert.match(panel.querySelector('[role=alert]').textContent, /好友甲.*无法撤销.*不影响抖音聊天记录/)
+  assert.equal(document.activeElement, button('取消'))
+  await click('取消')
+  assert.deepEqual(changes(), [])
+  await click('清空记忆')
+  await click('确认清空')
+  assert.deepEqual(changes(), [{ op: 'friend', id: 'friend-a', action: 'forget', revision: 0 }])
+  await click('移除')
+  assert.deepEqual(changes().at(-1), { op: 'friend', id: 'friend-a', action: 'remove' })
+  assert.equal(button('移除'), undefined)
+  await click('清空全部记忆')
+  assert.match(panel.querySelector('[role=alert]').textContent, /当前账号.*包括已移除的好友/)
+  assert.equal(changes().length, 2)
+  await click('确认清空')
+  assert.deepEqual(changes().at(-1), { op: 'forgetAll', revision: 0 })
+})
+
+test('closed picker ignores late results and supports retry and refresh without a link input', async (t) => {
+  const slow = Promise.withResolvers()
+  const responses = [
+    slow.promise,
+    Response.json({ error: '读取失败' }, { status: 400 }),
+    Response.json({ items: [], partial: false }),
+    Response.json({ items: [{ id: 'peer-new', name: '新好友' }], partial: false }),
+  ]
+  const { tab, click } = await renderSettings(t, {
+    phase: 'ready',
+    account: '账号',
+    mutuals: () => responses.shift(),
+  })
+  const panel = await tab('指定好友')
+  await click('选择互关好友')
+  assert.match(panel.textContent, /正在从抖音读取/)
+  await click('收起')
+  await click('选择互关好友')
+  assert.match(panel.textContent, /读取失败/)
+  assert.doesNotMatch(panel.textContent, /主页链接|验证并添加/)
+  await click('重试')
+  await act(async () =>
+    slow.resolve(Response.json({ items: [{ id: 'old-123', name: '过期好友' }], partial: false })),
+  )
+  assert.match(panel.textContent, /没有可确认的互关好友/)
+  assert.doesNotMatch(panel.textContent, /过期好友|主页链接|验证并添加/)
+  assert.equal(panel.querySelector('input'), null)
+  await click('刷新')
+  assert.match(panel.textContent, /新好友/)
+  assert.doesNotMatch(panel.textContent, /主页链接|验证并添加/)
+})
+
+test('friend discovery cannot start while disconnected, running or in takeover', async (t) => {
+  const { tab, click, button } = await renderSettings(t, { phase: 'running', account: '账号' })
+  await tab('指定好友')
+  assert(!button('选择互关好友'))
+  await tab('账号登录')
+  await click('人工接管')
+  await tab('指定好友')
+  assert(!button('选择互关好友'))
+  await tab('账号登录')
+  await click('停止抖音漫游')
+  await tab('指定好友')
+  assert(!button('选择互关好友'))
+})
+
+test('left, right, Home and End activate the focused tab and wrap within the navigation', async (t) => {
+  await renderSettings(t)
+  const tabs = [...document.querySelectorAll('[role=tab]')]
+  tabs[0].focus()
+  for (const [key, index] of [
+    ['ArrowLeft', 4],
+    ['ArrowRight', 0],
+    ['ArrowRight', 1],
+    ['End', 4],
+    ['Home', 0],
+  ]) {
+    await act(async () => {
+      document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }))
+    })
+    assert.equal(document.activeElement, tabs[index])
+    assert.equal(document.querySelector('[role=tab][aria-selected=true]'), tabs[index])
+    assert.deepEqual(
+      tabs.filter((el) => el.tabIndex === 0),
+      [tabs[index]],
+    )
+    assert.equal(
+      document.querySelector('[role=tabpanel]:not([hidden])').getAttribute('aria-labelledby'),
+      tabs[index].id,
+    )
+  }
+})
+
+test('switching tabs preserves both sets of edits until one explicit save or discard', async (t) => {
+  const { tab, click, select, ops } = await renderSettings(t, { account: '账号', phase: 'ready' })
+  await tab('运行配置')
+  await select('工作区', 'w')
+  await select('提供方 / 模型', '0')
+  await tab('自动回复')
+  const merge = () =>
+    [...document.querySelectorAll('label')]
+      .find((el) => el.textContent.includes('合并连发'))
+      .querySelector('input')
+  const editMerge = (value) =>
+    act(async () => {
+      const field = merge()
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(field, value)
+      field.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+  await editMerge('8')
+  const markers = () => [...document.querySelectorAll('[role=tab][title]')].map((el) => el.textContent)
+  assert.deepEqual(markers(), ['运行配置', '自动回复'])
+  await tab('账号登录')
+  assert.doesNotMatch(document.querySelector('[role=tabpanel]:not([hidden])').textContent, /保存设置/)
+  assert.equal((await tab('运行配置')).querySelector('select').value, 'w')
+  await tab('自动回复')
+  assert.equal(merge().value, '8')
+  await click('保存设置')
+  assert.deepEqual(
+    ops.filter((op) => op.op === 'configure'),
+    [
+      {
+        op: 'configure',
+        revision: 0,
+        settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p', merge: 8 },
+      },
+    ],
+  )
+  assert.deepEqual(markers(), [])
+  await editMerge('6')
+  await tab('运行配置')
+  await select('账号角色', 'assistant')
+  await click('放弃更改')
+  assert.deepEqual(markers(), [])
+  await tab('自动回复')
+  assert.equal(merge().value, '8')
+  assert.equal(ops.filter((op) => op.op === 'configure').length, 1)
+})
+
+test('guidance goes to missing prerequisites without logging in, sending or changing settings', async (t) => {
+  const { tab, click, ops } = await renderSettings(t)
+  const reply = await tab('自动回复')
+  assert(reply.querySelector('[role=switch]').disabled)
+  assert.doesNotMatch(reply.textContent, /我同意/)
+  await click('前往账号登录')
+  assert.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, '账号登录')
+  assert.equal(
+    ops.some((op) => ['start', 'manual', 'connect', 'configure'].includes(op.op)),
+    false,
+  )
+})
+
+test('logout replaces an existing error in the top notice and runs only on explicit confirmation', async (t) => {
+  const { click, button, ops } = await renderSettings(t, {
+    phase: 'ready',
+    account: '原账号',
+    stop: () => Response.json({ error: '操作暂不可用' }, { status: 400 }),
+    logout: () => Response.json({ error: '退出失败，请重试' }, { status: 400 }),
+  })
+  const notices = () => document.querySelectorAll('.notice')
+  await click('停止抖音漫游')
+  assert.match(notices()[0].textContent, /操作暂不可用/)
+  await click('退出 / 换号')
+  assert.equal(notices().length, 1)
+  const notice = notices()[0]
+  assert.equal(notice.nextElementSibling, button('退出 / 换号').closest('.box'))
+  assert.doesNotMatch(notice.textContent, /操作暂不可用/)
+  assert.match(notice.textContent, /清除本机登录.*无法撤销/)
+  assert.match(notice.textContent, /保留本机聊天记忆/)
+  assert.ok(notice.contains(button('确认清除并退出')))
+  assert.equal(document.activeElement, button('取消'))
+  await click('取消')
+  assert.equal(notices().length, 0)
+  assert.equal(
+    ops.some((op) => op.op === 'logout'),
+    false,
+  )
+  await click('退出 / 换号')
+  await click('确认清除并退出')
+  assert.deepEqual(
+    ops.filter((op) => op.op === 'logout'),
+    [{ op: 'logout' }],
+  )
+  assert.equal(notices().length, 1)
+  assert.match(notices()[0].textContent, /退出失败，请重试/)
+  assert.equal(button('确认清除并退出'), undefined)
+})
 
 for (const phase of ['stopped', 'error', 'login', 'verify']) {
   test(`settings offer just one browser entry for login or verification from ${phase}`, async (t) => {
@@ -151,7 +604,7 @@ for (const phase of ['stopped', 'error', 'login', 'verify']) {
     const label = phase === 'verify' ? '打开浏览器验证' : '打开浏览器登录'
     assert.ok(button(label).classList.contains('main'))
     assert.equal(document.querySelector('img'), null)
-    for (const name of ['刷新登录', '扫码登录', '打开浏览器接管', '连接后台'])
+    for (const name of ['刷新登录', '扫码登录', '人工接管', '开始抖音漫游'])
       assert.equal(button(name), undefined)
     await click(label)
     assert.deepEqual(ops.at(-1), { op: 'manual' })
@@ -160,48 +613,103 @@ for (const phase of ['stopped', 'error', 'login', 'verify']) {
     assert.match(document.body.textContent, /关闭专用窗口后自动恢复后台连接/)
     assert.match(document.body.textContent, /AI 回复保持暂停/)
     assert.equal(button(label), undefined)
-    assert.equal(button('打开浏览器接管'), undefined)
+    assert.equal(button('人工接管'), undefined)
     assert.equal(button('恢复后台'), undefined)
-    assert.ok(button('停止'))
+    assert.ok(button('停止抖音漫游'))
+  })
+}
+
+for (const phase of ['stopped', 'ready', 'running', 'unconfirmed', 'error']) {
+  test(`account controls put takeover last and mark stop and logout as dangerous when ${phase}`, async (t) => {
+    const { button } = await renderSettings(t, { account: '原账号', phase })
+    const controls = document.querySelector('[role=group][aria-label="抖音漫游总控"]')
+    assert.equal(controls.lastElementChild, button('人工接管'))
+    assert.ok(button('退出 / 换号').classList.contains('danger'))
+    assert.equal(button('人工接管').classList.contains('danger'), false)
+    if (phase === 'stopped') {
+      assert.equal(controls.firstElementChild, button('开始抖音漫游'))
+      assert.equal(button('开始抖音漫游').classList.contains('danger'), false)
+    } else {
+      assert.ok(button('停止抖音漫游').classList.contains('danger'))
+      if (phase === 'ready' || phase === 'running')
+        assert.equal(controls.firstElementChild, button('停止抖音漫游'))
+    }
   })
 }
 
 test('takeover explains restoring automatic replies until new settings are saved', async (t) => {
-  const { button, click, select } = await renderSettings(t, { account: '原账号', phase: 'running' })
-  const hint = document.getElementById(button('打开浏览器接管').getAttribute('aria-describedby'))
+  const { button, click, select, tab } = await renderSettings(t, { account: '原账号', phase: 'running' })
+  const hint = document.getElementById(button('人工接管').getAttribute('aria-describedby'))
+  assert.equal(button('人工接管').hasAttribute('title'), false)
   assert.match(hint.textContent, /接管会暂停 AI 回复并取消待发内容/)
   assert.match(hint.textContent, /关窗后自动恢复。接管期间的对话只用作上下文/)
-  await click('打开浏览器接管')
+  await click('人工接管')
   const notice = document.querySelector('.takeover[role=status]')
   assert.match(notice.textContent, /接管期间，AI 回复已暂停/)
   assert.match(notice.textContent, /关闭专用窗口后自动恢复后台连接/)
+  assert.match(notice.textContent, /「停止抖音漫游」会保留登录，不再自动恢复后台/)
   assert.match(notice.textContent, /恢复自动回复/)
   assert.match(notice.textContent, /只用作上下文，不补发/)
   assert.equal(document.querySelector('[role=switch]'), null)
   assert.ok(button('恢复后台'))
+  await tab('运行配置')
   await select('账号角色', 'assistant')
   assert.match(document.body.textContent, /保存后将取消本次自动恢复/)
   await click('保存设置')
-  assert.match(notice.textContent, /AI 回复保持暂停/)
+  assert.match((await tab('账号登录')).textContent, /AI 回复保持暂停/)
 })
 
 test('a saved account can reconnect silently or open a persistent manual window', async (t) => {
   const { button, click, ops } = await renderSettings(t, { account: '原账号' })
-  assert.ok(button('连接后台'))
+  assert.equal(button('连接后台'), undefined)
+  for (const name of ['开始抖音漫游', '人工接管']) {
+    assert.equal(button(name).textContent, name)
+    assert.ok(button(name).closest('[role=group][aria-label="抖音漫游总控"]'))
+    assert.equal(button(name).hasAttribute('title'), false)
+  }
   assert.equal(button('打开浏览器登录'), undefined)
-  await click('打开浏览器接管')
+  await click('人工接管')
   assert.deepEqual(ops.at(-1), { op: 'manual' })
   await click('恢复后台')
   assert.deepEqual(ops.at(-1), { op: 'connect' })
+})
+
+test('closing the dedicated browser stops the connection without logging out', async (t) => {
+  const { button, click, ops } = await renderSettings(t, { account: '原账号', phase: 'running' })
+  assert.equal(button('停止抖音漫游').textContent, '停止抖音漫游')
+  assert.equal(button('停止抖音漫游').hasAttribute('title'), false)
+  await click('停止抖音漫游')
+  assert.deepEqual(ops.at(-1), { op: 'stop' })
+  assert.equal(button('停止抖音漫游'), undefined)
+  assert.ok(button('开始抖音漫游'))
+  assert.match(document.body.textContent, /原账号/)
+  await click('开始抖音漫游')
+  assert.deepEqual(ops.at(-1), { op: 'connect' })
+})
+
+test('a saved reply switch can be turned off while roaming stays stopped', async (t) => {
+  const { click, tab, ops } = await renderSettings(t, { account: '原账号', phase: 'running' })
+  assert.match(document.body.textContent, /重启 DSH 后自动开始漫游/)
+  await click('停止抖音漫游')
+  assert.match(document.body.textContent, /再次开始漫游时.*恢复自动回复.*重启 DSH 后保持停止/)
+  const reply = await tab('自动回复')
+  const toggle = reply.querySelector('[role=switch]')
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.match(reply.textContent, /当前不会回复/)
+  assert.doesNotMatch(reply.textContent, /下次启动 DSH 时恢复/)
+  await click('自动回复')
+  assert.equal(toggle.getAttribute('aria-checked'), 'false')
+  assert.equal(ops.at(-1).op, 'pause')
+  assert.match((await tab('账号登录')).textContent, /开始抖音漫游.*重启 DSH 后保持停止/)
 })
 
 test('rechecking a saved session hides stale login controls and allows stopping', async (t) => {
   const { button } = await renderSettings(t, { phase: 'restoring' })
   assert.match(document.body.textContent, /核对账号中/)
   assert.equal(document.querySelector('img.qr'), null)
-  for (const label of ['打开浏览器登录', '恢复后台', '打开浏览器接管', '立即暂停'])
+  for (const label of ['打开浏览器登录', '恢复后台', '人工接管', '立即暂停'])
     assert.equal(button(label), undefined)
-  assert.ok(button('停止'))
+  assert.ok(button('停止抖音漫游'))
 })
 
 test('an unresolved profile offers another check without suggesting a new login', async (t) => {
@@ -213,16 +721,17 @@ test('an unresolved profile offers another check without suggesting a new login'
   assert.equal(button('打开浏览器登录'), undefined)
   assert.equal(button('刷新登录'), undefined)
   assert.equal(button('开始运行'), undefined)
-  assert.ok(button('打开浏览器接管'))
+  assert.ok(button('人工接管'))
   await click('重新核对账号')
   assert.deepEqual(ops.at(-1), { op: 'connect' })
 })
 
 test('settings remain usable with an unavailable update repository', async (t) => {
-  const { select, ops, click, checks } = await renderSettings(t)
+  const { select, ops, click, checks, tab } = await renderSettings(t)
   assert.deepEqual(checks, [firstTags])
   assert.match(document.body.textContent, /GitHub 404/)
   assert(document.body.textContent.includes('打开浏览器登录'))
+  await tab('运行配置')
   await select('工作区', 'w')
   await select('提供方 / 模型', '0')
   await select('思考强度', 'lite')
@@ -239,15 +748,177 @@ test('settings remain usable with an unavailable update repository', async (t) =
   assert(document.body.textContent.includes('设置已保存'))
 })
 
+const typeField = (label, text) =>
+  act(async () => {
+    const field = document.querySelector(`[aria-label="${label}"]`)
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, text)
+    field.dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+const personaField = () => document.querySelector('[aria-label="性格"]')
+
+test('AI writer uses unsaved model options before login, previews and allows editing before explicit save', async (t) => {
+  const { select, click, button, ops, tab } = await renderSettings(t, {
+    writePersona: () => Response.json({ persona: '你喜欢接梗。' }),
+  })
+  await tab('运行配置')
+  await click('AI 帮我写')
+  await typeField('性格要求', '  慢热，爱接梗  ')
+  assert.ok(button('生成性格').disabled)
+  assert.match(document.querySelector('.writer').textContent, /请先选择工作区和模型/)
+  await select('工作区', 'w')
+  assert.ok(button('生成性格').disabled)
+  await select('提供方 / 模型', '0')
+  await select('思考强度', 'lite')
+  await typeField('性格', '')
+  assert.ok(document.querySelector('.writer input').disabled)
+  await typeField('模拟消息', '周末去哪玩？')
+  assert.ok(button('试聊').disabled)
+  await click('生成性格')
+  assert.deepEqual(ops.at(-1), {
+    op: 'writePersona',
+    workspace: 'w',
+    provider: 'p',
+    model: 'm',
+    effort: 'lite',
+    requirements: '慢热，爱接梗',
+  })
+  assert.equal(personaField().value, '')
+  assert.ok(button('保存设置').disabled)
+  await tab('自动回复')
+  await tab('运行配置')
+  assert.equal(document.querySelector('.writer textarea').value.trim(), '慢热，爱接梗')
+  assert.equal(document.querySelector('[aria-label="性格预览"]').textContent, '你喜欢接梗。')
+  await click('采用这版')
+  assert.equal(personaField().value, '你喜欢接梗。')
+  assert.equal(button('保存设置').disabled, false)
+  assert.equal(document.querySelector('.writer'), null)
+  await click('试聊')
+  assert.equal(ops.at(-1).settings.persona, '你喜欢接梗。')
+  assert.equal(document.querySelector('.bubble').textContent, '试聊结果')
+  await typeField('性格', '你喜欢接梗，偶尔讲冷笑话。')
+  assert.equal(document.querySelector('.bubble'), null)
+  assert.ok(!ops.some((op) => op.op === 'configure'))
+  await click('保存设置')
+  assert.deepEqual(ops.at(-1), {
+    op: 'configure',
+    revision: 0,
+    settings: {
+      ...defaults,
+      workspace: 'w',
+      provider: 'p',
+      model: 'm',
+      effort: 'lite',
+      persona: '你喜欢接梗，偶尔讲冷笑话。',
+    },
+  })
+})
+
+test('reference text is opt-in and retrying or discarding a preview keeps the original intact', async (t) => {
+  let attempt = 0
+  const { click, button, ops, tab } = await renderSettings(t, {
+    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
+    writePersona: () =>
+      ++attempt === 2
+        ? Response.json({ error: '模型未正常完成' }, { status: 400 })
+        : Response.json({ persona: '示例性格' + attempt }),
+  })
+  await tab('运行配置')
+  await click('AI 帮我写')
+  await typeField('性格要求', '   ')
+  assert.ok(button('生成性格').disabled)
+  await typeField('性格要求', '再简短一点')
+  await act(async () => document.querySelector('.writer input').click())
+  await click('生成性格')
+  assert.equal(ops.at(-1).current, defaults.persona)
+  assert.ok(button('保存设置').disabled)
+  await click('重新生成')
+  assert.match(document.querySelector('.writer [role=alert]').textContent, /模型未正常完成/)
+  assert.equal(document.querySelector('.writer .bubble').textContent, '示例性格1')
+  await click('重新生成')
+  assert.equal(document.querySelector('.writer .bubble').textContent, '示例性格3')
+  assert.equal(document.querySelector('.writer [role=alert]'), null)
+  await click('放弃编写')
+  assert.equal(personaField().value, defaults.persona)
+  assert.ok(button('保存设置').disabled)
+  assert.ok(!ops.some((op) => op.op === 'configure'))
+})
+
+test('editing a brief or switching models invalidates a stale preview without overwriting manual edits', async (t) => {
+  const pending = Promise.withResolvers()
+  const { click, button, select, tab } = await renderSettings(t, {
+    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
+    writePersona: () => pending.promise.then(() => Response.json({ persona: '旧要求的结果' })),
+  })
+  await tab('运行配置')
+  await typeField('性格', '自己修改的内容')
+  await click('AI 帮我写')
+  await typeField('性格要求', '外向些')
+  await click('生成性格')
+  assert.ok(button('生成中').disabled)
+  await typeField('性格要求', '安静些')
+  await act(async () => pending.resolve())
+  assert.equal(button('采用这版'), undefined)
+  assert.equal(personaField().value, '自己修改的内容')
+  await click('生成性格')
+  assert.ok(button('采用这版'))
+  await select('提供方 / 模型', '-1')
+  assert.equal(button('采用这版'), undefined)
+  assert.equal(document.querySelector('.writer textarea').value, '安静些')
+  await click('放弃更改')
+  assert.equal(document.querySelector('.writer'), null)
+  assert.equal(personaField().value, defaults.persona)
+})
+
+test('only the dedicated account shows its chat name, independent of writing or resetting personality', async (t) => {
+  const { tab, click, ops, select, button } = await renderSettings(t, {
+    settings: { ...defaults, workspace: 'w', provider: 'p', model: 'm' },
+    writePersona: () => Response.json({ persona: '你喜欢冷幽默。' }),
+  })
+  const field = () => document.querySelector('[aria-label="AI 的名字"]')
+  await tab('运行配置')
+  assert.equal(field().value, '小漫')
+  assert.doesNotMatch(personaField().value, /小漫|你叫/)
+  await typeField('AI 的名字', '小北')
+  await typeField('模拟消息', '你是谁？')
+  await click('试聊')
+  assert.equal(ops.at(-1).settings.aiName, '小北')
+  assert.ok(document.querySelector('.bubble'))
+  await typeField('AI 的名字', '阿梨')
+  assert.equal(document.querySelector('.bubble'), null)
+  await click('AI 帮我写')
+  await typeField('性格要求', '说话有点冷幽默')
+  await act(async () => document.querySelector('.writer input').click())
+  await click('生成性格')
+  assert.doesNotMatch(JSON.stringify(ops.at(-1)), /阿梨|小漫|aiName/)
+  await click('采用这版')
+  assert.equal(field().value, '阿梨')
+  assert.equal(personaField().value, '你喜欢冷幽默。')
+  await click('恢复默认')
+  assert.equal(field().value, '阿梨')
+  assert.equal(personaField().value, defaults.persona)
+  await select('账号角色', 'assistant')
+  assert.equal(field(), null)
+  assert.doesNotMatch(document.body.textContent, /AI 的名字|阿梨|小漫/)
+  await click('保存设置')
+  await select('账号角色', 'owner')
+  assert.equal(field().value, '阿梨')
+  await typeField('AI 的名字', '')
+  assert.equal(button('试聊').disabled, false)
+  await click('保存设置')
+  assert.equal(ops.at(-1).settings.aiName, '')
+  assert.equal(field().value, '')
+})
+
 test('role selection controls the assistant label, persists the choice, and can be discarded', async (t) => {
-  const { select, click, ops } = await renderSettings(t)
+  const { select, click, ops, tab } = await renderSettings(t)
+  await tab('运行配置')
   const marker = () =>
     [...document.querySelectorAll('label')].find((l) => l.textContent.includes('首次回复每位好友'))
   assert.equal(marker(), undefined)
   assert.match(document.body.textContent, /回复不加助手前缀/)
   await select('账号角色', 'assistant')
   assert.match(document.body.textContent, /会说明自己是你的 AI 助手/)
-  assert.match(document.body.textContent, /清空原角色的对话记忆/)
+  assert.match(document.body.textContent, /保留原有的对话记忆/)
   assert(marker().querySelector('input').checked)
   await act(async () => marker().querySelector('input').click())
   await click('保存设置')
@@ -259,24 +930,26 @@ test('role selection controls the assistant label, persists the choice, and can 
   assert.equal(marker().querySelector('input').checked, false)
 })
 
-test('one automatic reply switch starts with consent and pauses directly, even with unsaved changes', async (t) => {
-  const { click, select, ops } = await renderSettings(t, {
+test('one automatic reply switch starts directly and can pause even with unsaved changes', async (t) => {
+  const { click, select, ops, tab } = await renderSettings(t, {
     phase: 'ready',
     account: '已登录',
     settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
     friends: [{ id: 'friend-a', enabled: true, name: '好友', until: 0 }],
   })
+  await tab('自动回复')
   const toggle = () => document.querySelector('button[role=switch]')
   assert.equal(document.querySelectorAll('[role=switch]').length, 1)
   assert.equal(toggle().getAttribute('aria-checked'), 'false')
-  assert.equal(toggle().disabled, true)
+  assert.equal(toggle().disabled, false)
   assert.doesNotMatch(document.body.textContent, /草稿|回复方式|待确认回复/)
-  assert.match(document.body.textContent, /暂停期间的上下文/)
-  await act(async () => document.querySelector('label.bar input[type=checkbox]').click())
+  assert.match(document.body.textContent, /暂停期间的对话/)
   await click('自动回复')
   assert.equal(ops.at(-1).op, 'start')
   assert.equal(toggle().getAttribute('aria-checked'), 'true')
+  await tab('运行配置')
   await select('账号角色', 'assistant')
+  await tab('自动回复')
   await click('自动回复')
   assert.equal(ops.at(-1).op, 'pause')
   assert.equal(toggle().getAttribute('aria-checked'), 'false')
@@ -546,22 +1219,23 @@ test('a failed installation reports the actual plugin manager recovery outcome',
 
 test('only an explicit update stops replies, and unsaved settings prevent installation', async (t) => {
   const manager = pluginManager()
-  const { select, ops, click, button } = await renderSettings(t, {
+  const { select, ops, click, button, tab } = await renderSettings(t, {
     manager,
     phase: 'running',
     github: githubFixture(),
   })
   await click('检查更新')
-  assert(!ops.some((item) => item.op === 'stop'))
+  assert(!ops.some((item) => item.op === 'stop' || item.op === 'prepareUpdate'))
   assert.match(document.body.textContent, /保留本机登录/)
+  await tab('运行配置')
   await select('工作区', 'w')
   assert(button('更新至').disabled)
   assert.match(document.body.textContent, /先保存设置/)
   await click('放弃更改')
   await click('更新至')
   assert.deepEqual(
-    ops.filter((item) => item.op === 'stop'),
-    [{ op: 'stop' }],
+    ops.filter((item) => item.op === 'stop' || item.op === 'prepareUpdate'),
+    [{ op: 'prepareUpdate' }],
   )
   assert(!ops.some((item) => item.op === 'logout'))
   assert.deepEqual(manager.calls, [[pkg.name, nextVersion, { spec: pinned }]])
@@ -580,7 +1254,7 @@ test('a failed or superseded stop cannot install an update', async (t) => {
     },
   })
   await click('更新至')
-  assert.match(document.body.textContent, /已取消更新/)
+  assert.match(document.body.textContent, /已取消更新.*「停止抖音漫游」/)
   await click('更新至')
   assert.equal(tries, 2)
   assert.deepEqual(manager.calls, [])
@@ -596,7 +1270,7 @@ test('unloading while waiting for stop cancels installation', async (t) => {
     stop: () => pending.promise,
   })
   await click('更新至')
-  assert.equal(ops.at(-1).op, 'stop')
+  assert.equal(ops.at(-1).op, 'prepareUpdate')
   assert(button('检查更新').disabled)
   dispose()
   await act(async () =>
@@ -607,15 +1281,41 @@ test('unloading while waiting for stop cancels installation', async (t) => {
 
 test('a pending update check does not block settings and is aborted on plugin disposal', async (t) => {
   let signal
-  const { click, dispose, checks, button } = await renderSettings(t, {
+  const { click, dispose, checks, button, tab } = await renderSettings(t, {
     github: (_, options) => {
       signal = options.signal
       return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
     },
   })
   assert(button('检查更新').disabled)
+  await tab('运行配置')
   await click('刷新列表')
   assert.deepEqual(checks, [firstTags])
   await act(async () => dispose())
   assert.equal(signal.aborted, true)
+})
+
+test('reply and memory disclosures stay visible as small print before and after starting', async (t) => {
+  const { tab, click } = await renderSettings(t, {
+    phase: 'ready',
+    account: '已登录',
+    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
+    friends: [{ id: 'friend-a', enabled: true, name: '好友', until: 0 }],
+  })
+  const panel = await tab('自动回复')
+  for (const running of [false, true]) {
+    if (running) await click('自动回复')
+    const toggle = panel.querySelector('[role=switch]')
+    assert.equal(toggle.getAttribute('aria-checked'), String(running))
+    assert.equal(panel.querySelector('input[type=checkbox]'), null)
+    assert.doesNotMatch(panel.textContent, /我同意|使用聊天记忆|每次引用|最近 12 条/)
+    const details = toggle
+      .getAttribute('aria-describedby')
+      .split(' ')
+      .map((id) => document.getElementById(id))
+    assert.ok(details.every((el) => el.tagName === 'SMALL'))
+    const text = details.map((el) => el.textContent).join('')
+    assert.match(text, /直接发送回复.*聊天记忆相互独立.*暂停期间的对话.*所选模型提供方/)
+    assert.match(text, /DSH.*摘要模型提供方.*压缩.*明文保存在本机.*手动清空/)
+  }
 })

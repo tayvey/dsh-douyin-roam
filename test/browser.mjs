@@ -6,11 +6,13 @@ import { randomUUID } from 'node:crypto'
 import { chromium } from 'playwright-core'
 import { DouyinBrowser, latest, browserPath } from '../lib/browser.js'
 import { Roam } from '../lib/engine.js'
+import { ChatMemory } from '../lib/memory.js'
 import { initial } from '../lib/state.js'
 
 const root = await mkdtemp(join(tmpdir(), 'roam-browser-test-'))
 const dir = randomUUID()
 const channel = new DouyinBrowser(root)
+const testBinary = browserPath()
 const launch = chromium.launchPersistentContext.bind(chromium)
 let account = 'myaccount',
   mutual = true,
@@ -49,6 +51,7 @@ const html = (path) => {
 chromium.launchPersistentContext = async (profile, settings) => {
   assert.equal(profile, join(root, dir))
   assert.equal(settings.headless, !manual)
+  assert.equal(settings.executablePath, testBinary)
   assert.ok(settings.args.includes('--mute-audio'))
   // Check the requested mode, but never open a real desktop window during offline tests.
   context = await launch(profile, { ...settings, headless: true, serviceWorkers: 'block' })
@@ -191,16 +194,23 @@ try {
     channel,
     {
       check: async () => {},
+      contextWindow: async () => 8192,
       async reply(_, history, input) {
         requests.push({ history, input })
         return { action: 'skip' }
       },
     },
     () => now,
+    new ChatMemory(join(root, 'memory.sqlite')),
   )
   account = 'qr'
   manual = true
+  // The saved custom option must drive login, handoff and background startup by itself.
+  await engine.configureBrowser({ mode: 'custom', path: testBinary }, { mode: 'auto' })
+  delete process.env.DSH_ROAM_BROWSER
   await engine.control('manual')
+  assert.deepEqual(engine.view().browser, { mode: 'custom', path: testBinary })
+  assert.ok(engine.view().activeBrowser)
   const visible = context.pages()[0]
   await visible.evaluate(() =>
     document.body.insertAdjacentHTML('afterbegin', '<button onclick="this.remove()">登录</button>'),
@@ -298,8 +308,8 @@ try {
     { ...settings, workspace: 'test', model: 'offline', provider: 'test', merge: 0 },
     revision,
   )
-  await engine.add('https://www.douyin.com/user/' + uid)
-  await engine.friend(uid, 'enable')
+  await engine.addFriends([uid], engine.view().revision)
+  assert.equal(engine.view().autoReply, false)
   await engine.control('start')
   await engine.tick()
   assert.equal(engine.view().phase, 'running')
@@ -387,6 +397,7 @@ try {
   assert.equal(engine.view().phase, 'login')
   assert.equal(channel.alive(), false)
   await engine.dispose()
+  process.env.DSH_ROAM_BROWSER = testBinary
   // Use the same navigation, IM object binding, newest-first list and editor as the web client.
   // This fixture has no "edit profile" button, chat profile link or readable message text in the DOM.
   await channel.open(dir, false)
@@ -394,11 +405,43 @@ try {
   const ownerUid = '9007199254740992',
     friendUid = '9007199254740993'
   const profileBase = '/aweme/v1/web/user/profile/'
+  const following = '/aweme/v1/web/user/following/list/'
+  const followed = (id, follow = 2, follower = 1) => ({
+    sec_uid: id,
+    nickname: '同名好友',
+    follow_status: follow,
+    follower_status: follower,
+    unrelated: '不应返回',
+  })
+  const followingPages = [
+    {
+      status_code: 0,
+      has_more: true,
+      followings: [
+        followed(uid),
+        followed('self_test'),
+        followed('one-way', 1, 0),
+        followed('inconsistent', 2, 0),
+      ],
+    },
+    { status_code: 0, has_more: false, followings: [followed(uid), followed('second-peer')] },
+  ]
+  const pagesRead = []
+  let challengeList = false
   const conversation = '0:1:' + ownerUid + ':' + friendUid
   const calls = []
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     if (url.origin !== 'https://www.douyin.com') return route.abort()
+    if (url.pathname === following) {
+      if (url.searchParams.has('frame'))
+        return route.fulfill({
+          json: { status_code: 0, has_more: false, followings: [followed('wrong-frame')] },
+        })
+      const page = Number(url.searchParams.get('page'))
+      pagesRead.push(page)
+      return route.fulfill({ json: followingPages[page] })
+    }
     if (url.pathname.startsWith(profileBase)) {
       const own = url.pathname.endsWith('/self/')
       calls.push(own ? 'self' : 'other')
@@ -420,7 +463,25 @@ try {
     const self = url.pathname === '/user/self'
     const response = profileBase + (self ? 'self/' : 'other/?sec_user_id=' + uid)
     const page = self
-      ? '<h1>当前用户</h1>'
+      ? `<div data-e2e="user-info"><h1>当前用户</h1>
+          <button data-e2e="user-info-follow">关注 5</button>
+         </div>
+         <iframe srcdoc="<script>fetch('${following}?frame=1')<\/script>" hidden></iframe>
+         <script>
+           document.querySelector('button').onclick=async()=>{
+             history.replaceState(null, '', '?show=following')
+             const frame = document.querySelector('iframe')
+             await frame.contentWindow.fetch('${following}?frame=1')
+             if (${challengeList}) document.body.insertAdjacentHTML('beforeend','<p>请完成安全验证</p>')
+             await fetch('${following}?page=0')
+             const el = document.createElement('div')
+             el.dataset.e2e = 'user-fans-container'
+             el.style = 'height:80px;overflow-y:scroll'
+             el.innerHTML = '<div style="height:360px">关注</div>'
+             el.addEventListener('scroll',()=>fetch('${following}?page=1'),{once:true})
+             document.body.append(el)
+           }
+         </script>`
       : `
       <button>互相关注</button>
       <button onclick="document.querySelector('main').hidden=false">私信</button>
@@ -460,6 +521,43 @@ try {
     })
   })
   assert.deepEqual(await channel.identity(true), me)
+  await assert.rejects(
+    channel.mutuals('not-me', () => true),
+    /登录账号/,
+  )
+  assert.deepEqual(pagesRead, [])
+  assert.deepEqual(await channel.mutuals(me.id, () => true), {
+    items: [uid, 'second-peer'].map((id) => ({ id, name: '同名好友' })),
+    partial: false,
+  })
+  assert.deepEqual(pagesRead, [0, 1])
+  assert.equal(context.pages().length, 1)
+  followingPages[1] = { status_code: 1, followings: [], has_more: false }
+  assert.deepEqual(await channel.mutuals(me.id, () => true), {
+    items: [{ id: uid, name: '同名好友' }],
+    partial: true,
+  })
+  followingPages[0] = {
+    status_code: 0,
+    has_more: false,
+    followings: [followed('../bad'), followed('bad-status', '2'), {}],
+  }
+  assert.deepEqual(await channel.mutuals(me.id, () => true), { items: [], partial: true })
+  followingPages[0] = { status_code: 0, has_more: false, followings: [] }
+  assert.deepEqual(await channel.mutuals(me.id, () => true), { items: [], partial: false })
+  followingPages[0] = { status_code: 1, has_more: false, followings: [] }
+  await assert.rejects(
+    channel.mutuals(me.id, () => true),
+    /未能读取关注列表/,
+  )
+  challengeList = true
+  await assert.rejects(
+    channel.mutuals(me.id, () => true),
+    /人工接管.*验证/,
+  )
+  challengeList = false
+  assert.equal(context.pages().length, 1)
+  assert.equal(calls.includes('other'), false)
   assert.equal(await channel.inspect(uid), '接口好友')
   const current = await channel.read(uid, true)
   assert.deepEqual(

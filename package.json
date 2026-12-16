@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-roam",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tayvey/dsh-douyin-roam.git"
@@ -43,18 +43,26 @@
     "format": "prettier --write src test scripts"
   },
   "dependencies": {
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh-error": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-data": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-store": "0.3.0-rc.2",
     "playwright-core": "1.66.0",
     "zod": "4.6.6"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-agent-loop-testkit": "0.3.0-rc.2",
     "@deepseek-ai/dsh-client-connection": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-compaction": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-compaction-basic": "0.3.0-rc.2",
     "@deepseek-ai/dsh-session-persistence-jsonl": "0.3.0-rc.2",
     "@deepseek-ai/dsh-storage": "0.3.0-rc.2",
     "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.2",
     "@deepseek-ai/dsh-storage-json": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-token-meter": "0.3.0-rc.2",
     "@deepseek-ai/dsh-workspace": "0.3.0-rc.2",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",

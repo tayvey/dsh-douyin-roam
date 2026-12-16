@@ -1,22 +1,32 @@
 export const name = 'dsh-douyin-roam'
 export const route = '/api/' + name
+export const browserNames = { edge: 'Microsoft Edge', chrome: 'Google Chrome', chromium: 'Chromium' }
+export type BrowserKind = keyof typeof browserNames
+export type BrowserChoice = { mode: 'auto' | 'edge' | 'chrome' } | { mode: 'custom'; path: string }
+export function sameBrowser(a: BrowserChoice, b: BrowserChoice) {
+  return a.mode === b.mode && (a.mode !== 'custom' || (b.mode === 'custom' && a.path === b.path))
+}
 export type AccountRole = 'owner' | 'assistant'
-export interface Settings {
+export interface ModelSelection {
   workspace: string
   provider: string
   model: string
   effort: string
+}
+export interface PersonaRequest extends ModelSelection {
+  requirements: string
+  current?: string
+}
+export const maxPersonaLength = 2000
+export const maxRequirementsLength = 1000
+export const maxAiNameLength = 32
+export interface Settings extends ModelSelection {
   role: AccountRole
+  aiName: string
   markFirstReply: boolean
   persona: string
-  history: number
   merge: number
-  quietFrom: string
-  quietTo: string
-  hourly: number
-  daily: number
   takeover: number
-  restore: boolean
 }
 export const defaults: Settings = {
   workspace: '',
@@ -24,20 +34,17 @@ export const defaults: Settings = {
   model: '',
   effort: '',
   role: 'owner',
+  aiName: '小漫',
   markFirstReply: true,
   persona:
-    '你叫小漫，随和、有好奇心，像朋友一样说话。对方分享趣事时一起乐，吐槽时先听听，不急着给建议。通常用一两句短句接话，偶尔开点善意的玩笑，不必每次都追问。表情适量，不主动自我介绍，不用客服式开场白或落款。',
-  history: 12,
+    '随和、有好奇心，像朋友一样说话。对方分享趣事时一起乐，吐槽时先听听，不急着给建议。通常用一两句短句接话，偶尔开点善意的玩笑，不必每次都追问。表情适量，不主动自我介绍，不用客服式开场白或落款。',
   merge: 4,
-  quietFrom: '',
-  quietTo: '',
-  hourly: 12,
-  daily: 60,
   takeover: 30,
-  restore: false,
 }
 export type Contact = { id: string; name: string; enabled: boolean; until: number }
 export type Choice = { id: string; name: string }
+export type MutualList = { items: Choice[]; partial: boolean }
+export const maxFriendSelection = 50
 export type Catalog = { workspaces: Choice[]; models: (Choice & { provider: string; providerName: string })[] }
 export const assistantLabel = '（AI 助手回复）'
 export function firstReplyPrefix(settings: Settings) {
@@ -64,7 +71,12 @@ export function needsLogin(phase: Phase, account: string) {
 }
 export type View = {
   phase: Phase
+  browser: BrowserChoice
+  activeBrowser?: BrowserKind
+  browserPending: boolean
   note: string
+  roaming: boolean
+  autoReply: boolean
   resumeAfterTakeover: boolean
   account: string
   revision: number
@@ -82,7 +94,7 @@ export const states: Record<Phase, string> = {
   unconfirmed: '账号待核对',
   login: '需要登录',
   verify: '需要验证',
-  ready: '已暂停',
+  ready: '回复已暂停',
   manualLogin: '窗口登录中',
   manual: '手动接管',
   running: '后台运行中',

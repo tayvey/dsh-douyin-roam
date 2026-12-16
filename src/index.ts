@@ -4,24 +4,53 @@ import type {} from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import { DouyinBrowser } from './browser.js'
 import { DshModels, type Models } from './model.js'
-import { name, route } from './shared.js'
-import { initial, Notice, profileId, reason, schema, settings } from './state.js'
+import { maxAiNameLength, maxFriendSelection, maxRequirementsLength, name, route } from './shared.js'
+import {
+  aiName,
+  browserChoice,
+  initial,
+  modelSelection,
+  Notice,
+  personaText,
+  profileId,
+  reason,
+  schema,
+  settings,
+} from './state.js'
 import { Roam } from './engine.js'
 
 export { name }
 export const inject = ['connection', 'storageDomain', 'llm', 'workspaceRegistry']
 const action = z.union([
   z.strictObject({
-    op: z.enum(['catalog', 'connect', 'manual', 'start', 'pause', 'stop', 'logout', 'forgetAll']),
+    op: z.enum(['catalog', 'connect', 'manual', 'start', 'pause', 'stop', 'prepareUpdate', 'logout']),
   }),
+  z.strictObject({ op: z.literal('forgetAll'), revision: z.number().int().nonnegative() }),
   z.strictObject({ op: z.literal('efforts'), provider: z.string().max(512), model: z.string().max(512) }),
   z.strictObject({ op: z.literal('configure'), settings, revision: z.number().int().nonnegative() }),
+  z.strictObject({ op: z.literal('setBrowser'), browser: browserChoice, previous: browserChoice }),
   z.strictObject({ op: z.literal('trial'), settings, input: z.string().trim().min(1).max(1500) }),
-  z.strictObject({ op: z.literal('add'), link: z.string().max(2048) }),
+  modelSelection.extend({
+    op: z.literal('writePersona'),
+    requirements: z.string().trim().min(1).max(maxRequirementsLength),
+    current: personaText.optional(),
+  }),
+  z.strictObject({ op: z.literal('mutuals'), revision: z.number().int().nonnegative() }),
+  z.strictObject({
+    op: z.literal('addFriends'),
+    ids: z.array(profileId).min(1).max(maxFriendSelection),
+    revision: z.number().int().nonnegative(),
+  }),
   z.strictObject({
     op: z.literal('friend'),
     id: profileId,
-    action: z.enum(['disable', 'enable', 'forget', 'remove', 'resolve']),
+    action: z.enum(['resume', 'remove', 'resolve']),
+  }),
+  z.strictObject({
+    op: z.literal('friend'),
+    id: profileId,
+    action: z.literal('forget'),
+    revision: z.number().int().nonnegative(),
   }),
 ])
 
@@ -38,9 +67,25 @@ export function controller(engine: Roam, models: Models) {
     try {
       const body = await request.text()
       if (body.length > 12000) throw new Notice('请求过长。')
-      const parsed = action.safeParse(JSON.parse(body))
-      if (!parsed.success) throw new Notice('请检查填写内容，静默时段的起止时间需同时填写且不能相同。')
+      const input = JSON.parse(body)
+      const parsed = action.safeParse(input)
+      if (!parsed.success && input?.op === 'setBrowser')
+        throw new Notice('请选择浏览器，使用自定义路径时请填写完整的可执行文件路径。')
+      if (!parsed.success && input?.op === 'writePersona')
+        throw new Notice(`请检查模型设置，并填写 1 到 ${maxRequirementsLength} 字的性格要求。`)
+      if (
+        !parsed.success &&
+        input?.settings?.aiName !== undefined &&
+        !aiName.safeParse(input.settings.aiName).success
+      )
+        throw new Notice(`AI 的名字请使用单行文本，最多 ${maxAiNameLength} 个字符。`)
+      if (!parsed.success) throw new Notice('请检查填写内容后重试。')
       const a = parsed.data
+      if (
+        (a.op === 'forgetAll' || (a.op === 'friend' && a.action === 'forget')) &&
+        a.revision !== engine.view().revision
+      )
+        throw new Notice('账号或设置已变化，请重新确认要清空的记忆。')
       switch (a.op) {
         case 'catalog':
           return json(await models.catalog())
@@ -48,11 +93,18 @@ export function controller(engine: Roam, models: Models) {
           return json(await models.efforts(a.provider, a.model))
         case 'trial':
           return json(await engine.trialReply(a.settings, a.input))
+        case 'writePersona':
+          return json({ persona: await engine.writePersona(a) })
         case 'configure':
           await engine.configure(a.settings, a.revision)
           break
-        case 'add':
-          await engine.add(a.link)
+        case 'setBrowser':
+          await engine.configureBrowser(a.browser, a.previous)
+          break
+        case 'mutuals':
+          return json(await engine.mutuals(a.revision))
+        case 'addFriends':
+          await engine.addFriends(a.ids, a.revision)
           break
         case 'friend':
           await engine.friend(a.id, a.action)

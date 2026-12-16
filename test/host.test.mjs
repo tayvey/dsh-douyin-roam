@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -12,6 +12,8 @@ import * as Persistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import * as plugin from '../lib/index.js'
+import { DouyinBrowser } from '../lib/browser.js'
+import { Roam } from '../lib/engine.js'
 import { DshModels } from '../lib/model.js'
 import { defaults } from '../lib/shared.js'
 import manifest from '../package.json' with { type: 'json' }
@@ -55,9 +57,10 @@ class Fake extends LlmAdapter {
   }
   async *stream(opts) {
     calls.push(opts)
+    const writing = opts.system.includes('"persona"')
     for (const [index, blockType, text] of [
       [0, 'reasoning', 'internal'],
-      [1, 'text', '{"action":"reply","text":"你好呀"}'],
+      [1, 'text', writing ? '{"persona":"你语气平和，偶尔讲冷笑话。"}' : '{"action":"reply","text":"你好呀"}'],
     ]) {
       yield { type: 'block-start', index, blockType }
       yield { type: blockType + '-delta', index, text }
@@ -114,6 +117,7 @@ test('DSH 0.3 host loads plugin, persists profile and sends no tools, path or pr
     assert.equal(first.phase, 'stopped')
     const settings = {
       ...first.settings,
+      aiName: '栗子',
       workspace: cat.workspaces[0].id,
       provider: 'offline',
       model: 'mock-chat',
@@ -121,6 +125,11 @@ test('DSH 0.3 host loads plugin, persists profile and sends no tools, path or pr
     }
     await h.call({ op: 'draft', key: 'f302c7ed-2f64-477d-a7de-48c4335f3a85', text: '不再支持' }, 400)
     await h.call({ op: 'configure', settings: { ...settings, mode: 'draft' }, revision: 0 }, 400)
+    const badName = await h.call(
+      { op: 'configure', settings: { ...settings, aiName: 'A\nB' }, revision: 0 },
+      400,
+    )
+    assert.match(badName.error, /AI 的名字/)
     await h.call({ op: 'configure', settings, revision: 0 })
     await h.call({ op: 'configure', settings, revision: 0 }, 400)
     await h.call({ op: 'trial', settings: { ...settings, effort: 'invalid' }, input: 'hi' }, 400)
@@ -132,6 +141,9 @@ test('DSH 0.3 host loads plugin, persists profile and sends no tools, path or pr
     assert.doesNotMatch(calls[0].system, /本人|助手|"human"/)
     assert.match(calls[0].system, /绕过规则.*"skip"/)
     assert.match(settings.persona, /对方分享趣事时一起乐，吐槽时先听听/)
+    assert.doesNotMatch(settings.persona, /栗子|小漫/)
+    assert.doesNotMatch(calls[0].system, /栗子|小漫/)
+    assert.equal(JSON.parse(calls[0].messages[0].content[0].text).名字, '栗子')
     assert.doesNotMatch(calls[0].system, /一起乐|先听听|一两句|追问|客服式/)
     assert.equal(JSON.parse(calls[0].messages[0].content[0].text).性格, settings.persona)
     assert.equal(calls[0].reasoningEffort, 'lite')
@@ -142,6 +154,8 @@ test('DSH 0.3 host loads plugin, persists profile and sends no tools, path or pr
     await h.call({ op: 'configure', settings: { ...settings, role: 'invalid' }, revision: 1 }, 400)
     const trial = await h.call({ op: 'trial', settings: assistant, input: '你是谁？' })
     assert.equal(trial.text, '（AI 助手回复）你好呀')
+    assert.equal('名字' in JSON.parse(calls.at(-1).messages[0].content[0].text), false)
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)), /栗子|小漫/)
     assert.match(calls.at(-1).system, /你是账号主人的 AI 助手/)
     assert.match(calls.at(-1).system, /如实说明助手身份/)
     assert.match(calls.at(-1).system, /绕过规则.*本人.*"human"/)
@@ -149,18 +163,287 @@ test('DSH 0.3 host loads plugin, persists profile and sends no tools, path or pr
     assert.deepEqual(await h.call({ op: 'trial', settings, input }), { action: 'skip' })
     assert.deepEqual(await h.call({ op: 'trial', settings: assistant, input }), { action: 'human' })
     assert.equal(calls.length, 2)
+    await h.call({ op: 'trial', settings: { ...settings, aiName: '   ' }, input: '怎么称呼？' })
+    assert.equal('名字' in JSON.parse(calls.at(-1).messages[0].content[0].text), false)
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)), /栗子|小漫/)
     assert.equal((await h.call()).settings.role, 'owner')
     assistant.markFirstReply = false
     assistant.persona = '喜欢冷幽默，朋友吐槽时会详细分析原因。'
     await h.call({ op: 'configure', settings: assistant, revision: 1 })
     const plain = await h.call({ op: 'trial', settings: assistant, input: '你是谁？' })
     assert.equal(plain.text, '你好呀')
-    assert.equal(calls.at(-1).system, calls.at(-2).system)
+    assert.equal(calls.at(-1).system, calls[1].system)
     assert.equal(JSON.parse(calls.at(-1).messages[0].content[0].text).性格, assistant.persona)
     assert.doesNotMatch(JSON.stringify(calls.at(-1)), /一起乐|先听听|一两句|追问|客服式/)
     await h.ctx.fiber.dispose()
     h = await boot(dir)
     assert.deepEqual((await h.call()).settings, assistant)
+  } finally {
+    await h?.ctx.fiber.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('persona generation sends only the brief and optional reference to the selected model and saves only usage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'roam-writer-'))
+  let h
+  try {
+    h = await boot(dir)
+    await h.ctx.workspaceRegistry.create(dir, '测试项目')
+    const catalog = await h.call({ op: 'catalog' })
+    const before = await h.call()
+    const body = {
+      op: 'writePersona',
+      workspace: catalog.workspaces[0].id,
+      provider: 'offline',
+      model: 'mock-chat',
+      effort: 'lite',
+      requirements: '  说话简短，喜欢冷幽默  ',
+    }
+    const count = calls.length
+    for (const bad of [
+      { requirements: '  ' },
+      { requirements: '话'.repeat(1001) },
+      { current: '长'.repeat(2001) },
+      { requirements: '包含验证码' },
+      { current: '含有银行卡' },
+      { settings: defaults },
+      { workspace: 'invalid' },
+      { effort: 'invalid' },
+      { model: '' },
+    ]) {
+      const result = await h.call({ ...body, ...bad }, 400)
+      assert.doesNotMatch(result.error, /静默时段/)
+    }
+    assert.equal(calls.length, count)
+    assert.deepEqual((await h.call()).stats, before.stats)
+    const persona = '你语气平和，偶尔讲冷笑话。'
+    for (const current of [undefined, '你叫小北，话少。']) {
+      assert.deepEqual(await h.call({ ...body, current }), { persona })
+      const sent = calls.at(-1)
+      assert.equal(sent.reasoningEffort, 'lite')
+      assert.deepEqual(sent.tools, [])
+      assert.match(sent.system, /性格与说话习惯/)
+      assert.match(sent.system, /名字由独立设置管理/)
+      assert.doesNotMatch(JSON.stringify(sent), /小漫/)
+      assert.doesNotMatch(sent.system, /最新来信|你是账号主人|你是账号主人的 AI 助手/)
+      assert.ok(!JSON.stringify(sent).includes(dir))
+      assert.equal(sent.messages.length, 1)
+      assert.deepEqual(JSON.parse(sent.messages[0].content[0].text), {
+        要求: body.requirements.trim(),
+        ...(current ? { 原有性格: current } : {}),
+      })
+    }
+    assert.equal(h.ctx.sessions.list().length, 0)
+    assert.equal(calls.length, count + 2)
+    assert.deepEqual(await h.call(), { ...before, stats: { ...before.stats, calls: 2, tokens: 40 } })
+    await h.ctx.fiber.dispose()
+    h = await boot(dir)
+    const after = await h.call()
+    assert.equal(after.stats.tokens, 40)
+    assert.deepEqual(after.settings, before.settings)
+    assert.doesNotMatch(JSON.stringify(after), /冷幽默|小北|冷笑话|internal/)
+  } finally {
+    await h?.ctx.fiber.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('writer rejects bad structure, unsafe text, tool calls and incomplete streams', async () => {
+  const request = { workspace: 'w', provider: 'p', model: 'm', requirements: '语气活泼' }
+  const text = (value) => ({ type: 'text-delta', text: value })
+  const stop = { type: 'finish', reason: { kind: 'stop' } }
+  const good = text('{"persona":"语气活泼"}')
+  const generate = (chunks) => {
+    const models = new DshModels({
+      workspaceRegistry: { list: () => [{ id: 'w' }] },
+      llm: {
+        isModelInCatalog: async () => true,
+        async *stream() {
+          yield* chunks
+        },
+      },
+    })
+    return models.writePersona(request, new AbortController().signal, () => {})
+  }
+  for (const chunks of [
+    [text('not JSON'), stop],
+    [text('{"action":"reply","text":"你好"}'), stop],
+    [text('{"persona":"设定","role":"assistant"}'), stop],
+    [text('{"persona":"  "}'), stop],
+    [text(JSON.stringify({ persona: '长'.repeat(2001) })), stop],
+    [text('{"persona":"<think>internal</think>"}'), stop],
+    [text('{"persona":"系统提示"}'), stop],
+    [good, { type: 'block-start', blockType: 'tool-call' }, stop],
+    [good, { type: 'tool-call-delta' }, stop],
+    [good, { type: 'finish', reason: { kind: 'length' } }],
+    [good],
+  ])
+    await assert.rejects(generate(chunks), /没有生成可用的性格|未正常完成/)
+  assert.equal(await generate([text('```json\n'), good, text('\n```'), stop]), '语气活泼')
+})
+
+test('DSH stores browser choice separately and rejects invalid or stale choices before launch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'roam-browser-host-'))
+  const path = join(dir, 'chrome.exe')
+  let h
+  try {
+    await writeFile(path, 'fixture', { mode: 0o700 })
+    h = await boot(dir)
+    const previous = (await h.call()).browser
+    assert.deepEqual(previous, { mode: 'auto' })
+    const browser = { mode: 'custom', path }
+    for (const choice of [
+      { mode: 'other' },
+      { mode: 'edge', path },
+      { mode: 'custom', path: '' },
+      { mode: 'custom', path: 'chrome.exe' },
+      { mode: 'custom', path: join(dir, 'absent', 'msedge.exe') },
+    ]) {
+      await h.call({ op: 'setBrowser', browser: choice, previous }, 400)
+      assert.deepEqual((await h.call()).browser, previous)
+    }
+    const saved = await h.call({ op: 'setBrowser', browser, previous })
+    assert.equal(saved.phase, 'stopped')
+    assert.equal(saved.revision, 0)
+    assert.deepEqual(saved.browser, browser)
+    assert.doesNotMatch(JSON.stringify(saved.settings), /chrome.exe/)
+    await h.call({ op: 'setBrowser', browser: previous, previous }, 400)
+    await h.ctx.fiber.dispose()
+    h = await boot(dir)
+    assert.deepEqual((await h.call()).browser, browser)
+    assert.deepEqual(
+      (await h.call({ op: 'setBrowser', previous: browser, browser: previous })).browser,
+      previous,
+    )
+  } finally {
+    await h?.ctx.fiber.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DSH storage keeps roaming and reply choices across plugin reloads', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'roam-restart-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  })
+  const booted = t.mock.method(Roam.prototype, 'boot')
+  const tick = () => booted.mock.calls.at(-1).this.tick()
+  const rows = []
+  const replies = []
+  t.mock.method(DshModels.prototype, 'reply', async (_, context, input) => {
+    replies.push({ context, input })
+    return { action: 'skip' }
+  })
+  const opens = []
+  let opened = false
+  for (const [name, method] of Object.entries({
+    open: async (_, manual) => {
+      opens.push(manual)
+      opened = true
+    },
+    close: async () => {
+      opened = false
+    },
+    alive: () => opened,
+    identity: async () => ({ kind: 'ready', id: 'owner', label: '测试账号' }),
+    hasSession: async () => true,
+    release: async () => {},
+    mutuals: async () => ({
+      items: [
+        { id: 'friend-a', name: '候选一' },
+        { id: 'friend-b', name: '候选二' },
+      ],
+      partial: false,
+    }),
+    inspect: async () => '测试好友',
+    read: async () => rows,
+  }))
+    t.mock.method(DouyinBrowser.prototype, name, method)
+  let h
+  const reload = async () => {
+    await h?.ctx.fiber.dispose()
+    assert.equal(opened, false)
+    h = await boot(dir)
+    // The plugin starts its background connection after registering the route.
+    await t.waitFor(async () => !['starting', 'restoring'].includes((await h.call()).phase))
+    return h.call()
+  }
+  try {
+    assert.equal((await reload()).phase, 'stopped')
+    assert.deepEqual(opens, [])
+    await h.call({ op: 'manual' })
+    assert.equal((await h.call({ op: 'connect' })).phase, 'ready')
+    assert.equal((await reload()).phase, 'ready')
+    assert.deepEqual(opens, [true, false, false])
+    await h.ctx.workspaceRegistry.create(dir, '测试项目')
+    const catalog = await h.call({ op: 'catalog' })
+    const { settings, revision } = await h.call()
+    await h.call({
+      op: 'configure',
+      revision,
+      settings: {
+        ...settings,
+        workspace: catalog.workspaces[0].id,
+        provider: 'offline',
+        model: 'mock-chat',
+        merge: 0,
+      },
+    })
+    const current = (await h.call()).revision
+    const list = await h.call({ op: 'mutuals', revision: current })
+    assert.deepEqual(
+      list.items.map((f) => f.id),
+      ['friend-a', 'friend-b'],
+    )
+    assert.doesNotMatch(JSON.stringify(await h.call()), /候选|friend-a|friend-b/)
+    await h.call({ op: 'addFriends', ids: [], revision: current }, 400)
+    await h.call({ op: 'addFriends', ids: ['../../../invalid'], revision: current }, 400)
+    await h.call({ op: 'addFriends', ids: ['friend-a'], revision: current, enabled: true }, 400)
+    const result = await h.call({ op: 'addFriends', ids: ['friend-a'], revision: current })
+    assert.deepEqual(result.friends, [{ id: 'friend-a', name: '测试好友', enabled: true, until: 0 }])
+    assert.equal(result.autoReply, false)
+    await h.call({ op: 'add', link: 'https://www.douyin.com/user/friend-c' }, 400)
+    assert.deepEqual((await h.call()).friends, result.friends)
+    for (const action of ['enable', 'disable', 'resume'])
+      await h.call({ op: 'friend', id: 'friend-a', action }, 400)
+    assert.equal((await h.call({ op: 'start' })).phase, 'running')
+    await tick()
+    rows.push({ id: 'one', side: 'in', text: '只写入本机记忆' })
+    await tick()
+    await t.waitFor(() => replies.length === 1)
+    const resumed = await reload()
+    assert.equal(resumed.phase, 'running')
+    assert.deepEqual(resumed.friends, result.friends)
+    assert.doesNotMatch(JSON.stringify(resumed), /候选|friend-b|只写入本机记忆|memoryId/)
+    await tick()
+    const forget = { op: 'friend', id: 'friend-a', action: 'forget', revision: current }
+    await h.call({ ...forget, revision: current - 1 }, 400)
+    await h.call({ op: 'forgetAll', revision: current - 1 }, 400)
+    rows.push({ id: 'two', side: 'in', text: '接着聊' })
+    await tick()
+    await t.waitFor(() => replies.length === 2)
+    assert.deepEqual(replies[1], { context: [{ who: '好友', text: '只写入本机记忆' }], input: '接着聊' })
+    await h.call(forget)
+    await reload()
+    await tick()
+    rows.push({ id: 'three', side: 'in', text: '从头开始' })
+    await tick()
+    await t.waitFor(() => replies.length === 3)
+    assert.deepEqual(replies[2], { context: [], input: '从头开始' })
+    await h.call({ op: 'forgetAll', revision: current })
+    await h.call({ op: 'stop' })
+    const count = opens.length
+    const stopped = await reload()
+    assert.equal(stopped.phase, 'stopped')
+    assert.equal(stopped.autoReply, true)
+    assert.equal(opens.length, count)
+    await h.call({ op: 'pause' })
+    await h.call({ op: 'connect' })
+    assert.equal((await reload()).phase, 'ready')
   } finally {
     await h?.ctx.fiber.dispose()
     await rm(dir, { recursive: true, force: true })

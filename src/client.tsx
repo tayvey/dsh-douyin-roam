@@ -1,14 +1,20 @@
 import * as React from 'react'
+import { BrowserSettings, type BrowserDraft } from './client/BrowserSettings.js'
+import { FriendPicker } from './client/FriendPicker.js'
+import { PersonaEditor, usePersonaWriter } from './client/PersonaEditor.js'
+import { SettingsTabs, type Tab } from './client/SettingsTabs.js'
 import { UpdateHeader } from './client/UpdateHeader.js'
 import { createUpdates, type PluginManager, type Updates } from './client/updates.js'
 import {
   name,
   route,
   defaults,
+  maxAiNameLength,
   assistantLabel,
   firstReplyPrefix,
   needsLogin,
   type Choice,
+  type MutualList,
   type Settings,
   type Catalog,
   type View,
@@ -27,14 +33,23 @@ async function call<T>(body?: unknown): Promise<T> {
   return data
 }
 const css = `
-.dy-roam{--line:var(--dsw-alias-border-l2,#8893a439);--soft:color-mix(in srgb,currentColor 4%,transparent);--mute:var(--dsw-alias-label-secondary,#828894);--act:var(--dsw-alias-accent-primary,#3569de);font-size:13px;line-height:1.6;max-width:740px;overflow-wrap:anywhere;padding-bottom:30px}
+.dy-roam{
+  --line:var(--dsw-alias-border-l2,#8893a439);
+  --soft:color-mix(in srgb,currentColor 4%,transparent);
+  --mute:var(--dsw-alias-label-secondary,light-dark(#656d7b,#adb5c3));
+  --act:var(--dsw-alias-accent-primary,#3569de);
+  --link:var(--dsw-alias-accent-primary,light-dark(#275ac4,#81aaff));
+  container:roam / inline-size;width:100%;min-width:0;max-width:740px;
+  font-size:13px;line-height:1.6;overflow-wrap:anywhere;padding-bottom:30px
+}
 .dy-roam *{box-sizing:border-box}
 .dy-roam h2,.dy-roam h3,.dy-roam p{margin:0}
-.dy-roam h2{font-size:19px;font-weight:600}.dy-roam h3,.dy-roam summary{font-size:14px;font-weight:600}
+.dy-roam h2{font-size:19px;font-weight:600}.dy-roam h3{font-size:14px;font-weight:600}
 .dy-roam .bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dy-roam .grow{flex:1 1 auto;min-width:0}
-.dy-roam .box{margin:14px 0;border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;gap:12px}
+.dy-roam .box{margin:16px 0;border:1px solid var(--line);border-radius:14px;padding:18px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 .dy-roam .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:12px}
+.dy-roam .rules{grid-template-columns:repeat(2,minmax(0,1fr))}
 .dy-roam .row{border-top:1px solid var(--line);padding-top:12px}
 .dy-roam .muted,.dy-roam small{font-size:12px;color:var(--mute);font-weight:400}
 .dy-roam button,.dy-roam input,.dy-roam textarea,.dy-roam select{color:inherit;font:inherit;background:transparent;border:1px solid var(--line);border-radius:8px;padding:7px 10px;max-width:100%;min-width:0}
@@ -45,25 +60,70 @@ const css = `
 .dy-roam button[role=switch]{display:inline-flex;align-items:center;gap:8px;border:none;padding:6px 0;font-weight:500}
 .dy-roam button[role=switch]:before{content:'';width:32px;height:18px;border-radius:12px;background:radial-gradient(circle at 9px 50%,white 6px,transparent 7px) var(--mute)}
 .dy-roam button[role=switch][aria-checked=true]:before{background:radial-gradient(circle at 23px 50%,white 6px,transparent 7px) var(--act)}
-.dy-roam button,.dy-roam summary{cursor:pointer}
+.dy-roam button{cursor:pointer}
 .dy-roam button:hover:not(:disabled){border-color:var(--act)}
 .dy-roam button:disabled{opacity:.48;cursor:default}
+.dy-roam [role=tablist]{display:flex;gap:4px;margin-top:16px;box-shadow:inset 0 -1px var(--line);overflow-x:auto}
+.dy-roam button[role=tab]{position:relative;flex:1 0 auto;display:flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;padding:11px 8px;border:0;border-radius:7px 7px 0 0;color:var(--mute);font-weight:500}
+.dy-roam [role=tab]:hover{color:inherit;background:var(--soft)}
+.dy-roam [role=tab][aria-selected=true]{color:var(--link);box-shadow:inset 0 -2px currentColor;font-weight:600}
+.dy-roam [role=tab]:focus-visible{outline:2px solid var(--act);outline-offset:-3px}
+.dy-roam [role=tab][title]:after{content:'';position:absolute;top:6px;right:6px;width:6px;height:6px;background:var(--link);border-radius:50%}
+.dy-roam .guide{padding:9px 12px;border-radius:8px;background:var(--soft)}
+.dy-roam .jump{border:none;color:var(--link);padding:0}
+.dy-roam .jump:hover{text-decoration:underline}
+.dy-roam .check{display:flex;gap:8px;align-items:flex-start}
+.dy-roam .check input[type=checkbox]{flex-shrink:0;margin-top:2px}
+.dy-roam .save{display:grid;gap:8px}
 .dy-roam .main{background:var(--act);border-color:transparent;color:white;font-weight:500}
 .dy-roam .danger{color:#d84c4c}
+.dy-roam button.danger{color:light-dark(#bd2936,#ff858e);border-color:color-mix(in srgb,currentColor 55%,transparent)}
+.dy-roam button.danger:hover:not(:disabled){background:color-mix(in srgb,currentColor 10%,transparent);border-color:currentColor}
+.dy-roam button.main.danger{background:#c73542;border-color:transparent;color:white}
+.dy-roam button.main.danger:hover:not(:disabled){background:#b52936;border-color:transparent}
 .dy-roam .tag{display:inline-flex;align-items:center;gap:6px;border-radius:16px;background:var(--soft);padding:3px 10px;font-size:12px}
 .dy-roam .tag:before{display:block;content:'';width:7px;height:7px;background:currentColor;border-radius:50%}
 .dy-roam .success{color:#13a178}
 .dy-roam textarea{resize:vertical;line-height:1.65}
-.dy-roam .numbers{display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 16px;background:var(--soft);border-radius:10px}
-.dy-roam .numbers strong{display:block;font-size:17px;font-variant-numeric:tabular-nums}
+.dy-roam .numbers{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px 16px;background:var(--soft);border-radius:10px}
+.dy-roam .numbers strong{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+.dy-roam .log{display:grid;grid-template-columns:auto 1fr;gap:16px;align-items:baseline}
+.dy-roam .log small{font-variant-numeric:tabular-nums}
+.dy-roam .empty{text-align:center;padding:20px 0}
+.dy-roam .browser-settings button[aria-expanded]{border:0;padding:0;width:100%;text-align:left;font-weight:500}
+.dy-roam .browser-settings button[aria-expanded]:hover{color:var(--link)}
+.dy-roam .browser-settings button[aria-expanded] small{text-align:right}
+.dy-roam .browser-fields{display:grid;gap:10px;grid-template-columns:minmax(0,1fr);margin-top:12px}
+.dy-roam .picker{display:grid;gap:10px;background:var(--soft);border-radius:10px;padding:12px;grid-template-columns:minmax(0,1fr)}
+.dy-roam .picker .bar{gap:14px}
+.dy-roam .choices{max-height:245px;overflow:auto;overscroll-behavior:contain}
+.dy-roam .choices label{display:flex;align-items:center;gap:10px;padding:9px 6px;border-radius:6px}
+.dy-roam .choices label:has(input:enabled){cursor:pointer}
+.dy-roam .choices label:has(input:disabled){color:var(--mute)}
+.dy-roam .choices label:has(input:enabled):hover{background:var(--soft)}
+.dy-roam .choices label:has(input:checked:enabled){background:color-mix(in srgb,var(--act) 9%,transparent)}
+.dy-roam .choices input,.dy-roam .choices label>small{flex-shrink:0}
+@container roam (max-width:510px){
+  .dy-roam [role=tab] svg{display:none}
+  .dy-roam [role=tablist]{gap:0}
+  .dy-roam button[role=tab]{font-size:12px;padding:11px 3px}
+  .dy-roam .box{padding:14px}
+  .dy-roam .numbers{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 .dy-roam .bubble{background:var(--soft);padding:10px 14px;border-radius:10px;white-space:pre-wrap;user-select:text}
-.dy-roam details[open]>summary{margin-bottom:12px}
+.dy-roam button.assist{display:inline-flex;align-items:center;gap:5px;color:var(--link)}
+.dy-roam .writer{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:12px;border-radius:10px;background:color-mix(in srgb,var(--act) 6%,transparent)}
+.dy-roam .writer textarea,.dy-roam .writer .bubble{background:Canvas;color:CanvasText}
+.dy-roam .writer .preview-label{color:var(--link);margin-bottom:5px;font-weight:500}
+.dy-roam .writer small{flex-basis:220px}
 .dy-roam .notice{position:sticky;top:0;z-index:1;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:9px;margin-top:8px;padding:10px}
+.dy-roam .notice .grow{flex-basis:250px}
+.dy-roam .notice .bar{margin-left:auto}
 .dy-roam .takeover{display:grid;gap:4px;padding:10px 12px;border-left:3px solid var(--act);border-radius:6px;background:color-mix(in srgb,var(--act) 7%,transparent)}
 .dy-roam .updates{display:grid;gap:5px}
 .dy-roam .updates button{padding:4px 10px}
 .dy-roam .new-release{margin-top:5px}
-.dy-roam .updates .notes-toggle{color:var(--act);border:0;padding:0;font-size:12px}
+.dy-roam .updates .notes-toggle{color:var(--link);border:0;padding:0;font-size:12px}
 .dy-roam .release-notes,.dy-roam .updates code{padding:10px 12px;border:1px solid var(--line);border-radius:9px;flex:0 0 100%;min-width:0}
 .dy-roam .release-notes select{width:auto;padding:3px 8px}
 .dy-roam .release-notes [role=status]{margin-top:6px;white-space:pre-wrap;max-height:240px;overflow:auto;user-select:text}
@@ -89,38 +149,45 @@ function Icon({ size = 18, active }: { size?: number; active?: boolean }) {
   )
 }
 type Run = (data: object, success?: string) => Promise<boolean>
+type Notice =
+  | { kind: 'error' | 'success'; text: string }
+  | { kind: 'logout'; account: string }
+  | { kind: 'forget'; revision: number; friend?: Choice }
 export function Panel({ updates }: { updates: Updates }) {
   const takeoverHint = React.useId()
+  const replyHint = React.useId()
+  const memoryHint = React.useId()
   const updateState = React.useSyncExternalStore(updates.subscribe, updates.getSnapshot)
   const installing = updateState.phase === 'installing'
   const [v, view] = React.useState<View>()
   const [s, edit] = React.useState({ ...defaults })
+  const [browserDraft, editBrowser] = React.useState<BrowserDraft>()
   const revision = React.useRef(-1)
-  const dirty = React.useRef(false)
+  const [tab, setTab] = React.useState<Tab>('account')
+  const dirty = React.useRef(new Set<Tab>())
   const [cat, catalog] = React.useState<Catalog>({ workspaces: [], models: [] })
   const [efforts, setEfforts] = React.useState<Choice[]>([])
-  const [error, report] = React.useState('')
-  const [message, notify] = React.useState('')
+  const [notice, setNotice] = React.useState<Notice>()
+  const report = (text: string) => setNotice({ kind: 'error', text })
+  const error = notice?.kind === 'error' ? notice.text : ''
   const [busy, loading] = React.useState(false)
-  const [link, setLink] = React.useState('')
   const [input, question] = React.useState('')
   const [answer, reply] = React.useState('')
-  React.useEffect(() => reply(''), [s.role, s.markFirstReply])
-  const [confirmLogout, confirm] = React.useState(false)
-  const [consent, consented] = React.useState(false)
+  const writer = usePersonaWriter(s, v?.account, (request) => call({ op: 'writePersona', ...request }))
+  React.useEffect(() => reply(''), [s.role, s.aiName, s.markFirstReply, s.persona])
   const sequence = React.useRef(0)
   const accept = (data: View, reset = false) => {
     view(data)
-    if (reset || (!dirty.current && revision.current !== data.revision)) {
-      dirty.current = false
+    if (reset || (!dirty.current.size && revision.current !== data.revision)) {
+      dirty.current.clear()
       edit(data.settings)
       revision.current = data.revision
     }
   }
   const update = <K extends keyof Settings>(k: K, value: Settings[K]) => {
-    dirty.current = true
+    dirty.current.add(tab)
     edit((prev) => ({ ...prev, [k]: value }))
-    notify('')
+    if (notice?.kind === 'success') setNotice(undefined)
   }
   const refresh = () =>
     call<Catalog>({ op: 'catalog' })
@@ -165,20 +232,20 @@ export function Panel({ updates }: { updates: Updates }) {
     const { op } = data as { op: string }
     sequence.current++
     loading(true)
-    report('')
-    notify('')
+    setNotice(undefined)
     try {
       const next = await call<View>(data)
       sequence.current++
       accept(next, op === 'configure' || op === 'logout')
-      if (op === 'stop' && next.phase !== 'stopped') throw new Error('后台尚未停止，请重试。')
+      if (op === 'setBrowser' || op === 'logout') editBrowser(undefined)
+      if ((op === 'stop' || op === 'prepareUpdate') && next.phase !== 'stopped')
+        throw new Error('专用浏览器尚未关闭，请重试。')
       if (op === 'logout') {
-        confirm(false)
+        writer.edit(undefined)
         reply('')
         question('')
-        consented(false)
       }
-      notify(success)
+      if (success) setNotice({ kind: 'success', text: success })
       return true
     } catch (e) {
       report((e as Error).message)
@@ -189,7 +256,7 @@ export function Panel({ updates }: { updates: Updates }) {
   }
   const tryChat = async () => {
     loading(true)
-    report('')
+    setNotice(undefined)
     reply('')
     try {
       const d = await call<{ action: string; text?: string }>({ op: 'trial', settings: s, input })
@@ -205,17 +272,45 @@ export function Panel({ updates }: { updates: Updates }) {
   const ready = v.phase === 'ready'
   const connecting = v.phase === 'starting' || v.phase === 'restoring'
   const active = v.phase === 'manual' || v.phase === 'manualLogin'
+  const stopped = v.phase === 'stopped' && !!v.account
   const login = needsLogin(v.phase, v.account)
-  const historyHint = v.settings.history ? '接管期间的对话只用作上下文，不补发。' : '接管期间的消息会跳过。'
+  const confirmLogout = notice?.kind === 'logout' && notice.account === v.account
+  const forget = notice?.kind === 'forget' && notice.revision === v.revision ? notice : undefined
+  const confirm = confirmLogout || forget
+  const message = notice?.kind === 'success' ? notice.text : ''
+  const connectLabel =
+    v.phase === 'manual' ? '恢复后台' : v.phase === 'unconfirmed' ? '重新核对账号' : '开始抖音漫游'
+  const historyHint = '接管期间的对话只用作上下文，不补发。'
   const resumeHint = '核对原账号后会恢复自动回复。' + historyHint
   const modelIndex = cat.models.findIndex((m) => m.provider === s.provider && m.id === s.model)
-  const changed = dirty.current
-  const numeric = (
-    k: 'history' | 'hourly' | 'daily' | 'takeover' | 'merge',
-    label: string,
-    min: number,
-    max: number,
-  ) => (
+  const canPreview = modelIndex >= 0 && cat.workspaces.some((w) => w.id === s.workspace)
+  const changed = dirty.current.size > 0
+  const pendingBrowser = !!browserDraft && !v.activeBrowser && !active
+  const selectTab = (next: Tab) => {
+    if (next === tab) return
+    setNotice(undefined)
+    setTab(next)
+  }
+  const hasReplyTarget = v.friends.some((f) => f.enabled && !v.uncertain.includes(f.id))
+  const goTo = (target: Tab, label: string) => (
+    <button type="button" className="jump" onClick={() => selectTab(target)}>
+      {label}
+    </button>
+  )
+  const connectionHint = (
+    <>
+      {active
+        ? '接管期间，AI 回复已暂停。关闭专用窗口后自动恢复后台连接。'
+        : connecting
+          ? '正在连接后台，请稍候。'
+          : stopped
+            ? '漫游已停止。请先开始抖音漫游。'
+            : '请先登录抖音账号并连接后台。'}
+      {v.resumeAfterTakeover && resumeHint}
+      {!connecting && goTo('account', '前往账号登录')}
+    </>
+  )
+  const numeric = (k: 'takeover' | 'merge', label: string, min: number, max: number) => (
     <label>
       {label}
       <input
@@ -234,360 +329,495 @@ export function Panel({ updates }: { updates: Updates }) {
         updates={updates}
         state={updateState}
         phase={v.phase}
-        busy={busy}
-        changed={changed}
-        stop={() => run({ op: 'stop' })}
+        busy={busy || writer.writing}
+        changed={changed || !!browserDraft}
+        stop={() => run({ op: 'prepareUpdate' })}
       />
-      {(error || message || busy) && (
-        <div className="notice bar" role={error ? 'alert' : 'status'}>
-          <span className={'grow ' + (error ? 'danger' : '')}>{error || (busy ? '正在处理…' : message)}</span>
-          {!busy && (
-            <button
-              onClick={() => {
-                report('')
-                notify('')
-              }}
-            >
-              关闭
-            </button>
-          )}
-        </div>
-      )}
-      <div className="box" inert={installing}>
-        <div className="bar">
-          <h3 className="grow">{v.account || '连接抖音账号'}</h3>
-          {v.account && (
-            <button disabled={busy} onClick={() => confirm(!confirmLogout)}>
-              退出 / 换号
-            </button>
-          )}
-        </div>
-        {active ? (
-          <div className="takeover" role="status">
-            <strong>接管期间，AI 回复已暂停</strong>
-            <p>
-              {v.note}关闭专用窗口后自动恢复后台连接。{v.resumeAfterTakeover ? resumeHint : 'AI 回复保持暂停。'}
-            </p>
-          </div>
-        ) : (
-          <p role={v.phase === 'verify' ? 'alert' : 'status'}>
-            {v.note}
-            {v.resumeAfterTakeover && resumeHint}
-          </p>
-        )}
-        <div className="bar">
-          {running || ready ? (
-            <button
-              role="switch"
-              aria-checked={running}
-              disabled={
-                !running &&
-                (busy ||
-                  changed ||
-                  !consent ||
-                  !s.workspace ||
-                  !s.model ||
-                  !v.friends.some((f) => f.enabled && !v.uncertain.includes(f.id)))
-              }
-              onClick={() => run({ op: running ? 'pause' : 'start' })}
-            >
-              自动回复
-            </button>
-          ) : connecting ? null : login ? (
-            <button className="main" disabled={busy} onClick={() => run({ op: 'manual' })}>
-              {v.phase === 'verify' ? '打开浏览器验证' : '打开浏览器登录'}
-            </button>
-          ) : v.phase === 'manualLogin' ? null : (
-            <button className="main" disabled={busy} onClick={() => run({ op: 'connect' })}>
-              {v.phase === 'manual' ? '恢复后台' : v.phase === 'unconfirmed' ? '重新核对账号' : '连接后台'}
-            </button>
-          )}
-          {!active && !login && !connecting && (
-            <button
-              aria-describedby={running ? takeoverHint : undefined}
-              disabled={busy}
-              onClick={() => run({ op: 'manual' })}
-            >
-              打开浏览器接管
-            </button>
-          )}
-          {v.phase !== 'stopped' && <button onClick={() => run({ op: 'stop' })}>停止</button>}
-        </div>
-        {running && (
-          <small id={takeoverHint}>接管会暂停 AI 回复并取消待发内容。关窗后自动恢复。{historyHint}</small>
-        )}
-        {ready && (
-          <>
-            <label className="bar">
-              <input type="checkbox" checked={consent} onChange={(e) => consented(e.target.checked)} />
-              我同意将指定好友的聊天文本{v.settings.history > 0 && '（含暂停期间的上下文）'}
-              发送给所选模型提供方。
-            </label>
-            <small>开启后，AI 会直接发送回复，无需逐条确认。打开会话可能改变已读状态。</small>
-          </>
-        )}
-        {confirmLogout && (
-          <div className="row">
-            <p>将关闭专用浏览器并清除本机登录、好友、设置和记忆，不能撤销。其他设备不受影响。</p>
-            <button disabled={busy} className="danger" onClick={() => run({ op: 'logout' })}>
-              确认清除并退出
-            </button>{' '}
-            <button onClick={() => confirm(false)}>取消</button>
-          </div>
-        )}
-        <div className="numbers">
-          {[
-            ['今日收到', v.stats.received],
-            ['已回复', v.stats.sent],
-            ['模型调用', v.stats.calls],
-            ['Token', v.stats.tokens],
-          ].map(([label, n]) => (
-            <div key={label}>
-              <small>{label}</small>
-              <strong>{n}</strong>
+      <div inert={installing}>
+        <SettingsTabs
+          current={tab}
+          onSelect={selectTab}
+          dirty={browserDraft ? new Set<Tab>([...dirty.current, 'account']) : dirty.current}
+        >
+          {(error || message || busy || confirm) && (
+            <div className="notice bar" role={error || confirm ? 'alert' : 'status'}>
+              {confirm ? (
+                <>
+                  <span className="grow">
+                    {forget ? (
+                      <>
+                        {forget.friend
+                          ? `将清空与「${forget.friend.name}」（尾号 ${forget.friend.id.slice(-6)}）的本机记忆`
+                          : '将清空当前账号的全部本机记忆，包括已移除的好友'}
+                        ，并取消相应的待发回复。此操作无法撤销，不影响抖音聊天记录。
+                      </>
+                    ) : (
+                      '将关闭专用浏览器，清除本机登录、插件好友名单和账号设置。保留本机聊天记忆和浏览器选择。此操作无法撤销，不影响其他设备。'
+                    )}
+                  </span>
+                  <div className="bar">
+                    <button
+                      className="main danger"
+                      disabled={busy}
+                      onClick={() => {
+                        if (!forget) return run({ op: 'logout' })
+                        const { friend, revision } = forget
+                        return friend
+                          ? run(
+                              { op: 'friend', id: friend.id, action: 'forget', revision },
+                              '已清空这位好友的本机记忆',
+                            )
+                          : run({ op: 'forgetAll', revision }, '已清空当前账号的全部本机记忆')
+                      }}
+                    >
+                      {forget ? '确认清空' : '确认清除并退出'}
+                    </button>
+                    <button autoFocus onClick={() => setNotice(undefined)}>
+                      取消
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <span className={'grow ' + (error ? 'danger' : '')}>
+                    {error || (busy ? '正在处理…' : message)}
+                  </span>
+                  {!busy && <button onClick={() => setNotice(undefined)}>关闭</button>}
+                </>
+              )}
             </div>
-          ))}
-        </div>
-        <small>
-          独立浏览器 · 后台静音 · {v.checked ? '上次检查 ' + time(v.checked) : '尚未确认登录'}
-          。仅在符合平台规则并获得授权时启用。
-        </small>
-      </div>
-      <div className="box" inert={installing}>
-        <h3>指定好友 · {v.friends.filter((f) => f.enabled).length} 人启用</h3>
-        <p className="muted">
-          暂停状态下粘贴互关好友的网页版主页链接，验证后再启用。只处理新文字私信，跳过群聊和陌生人。
-        </p>
-        <div className="bar" style={{ flexWrap: 'nowrap' }}>
-          <input
-            className="grow"
-            placeholder="https://www.douyin.com/user/…"
-            aria-label="好友主页链接"
-            value={link}
-            onChange={(e) => setLink(e.target.value)}
-          />
-          <button
-            style={{ flexShrink: 0 }}
-            disabled={busy || !ready || !link.trim()}
-            onClick={async () => {
-              if (await run({ op: 'add', link })) setLink('')
-            }}
-          >
-            验证并添加
-          </button>
-        </div>
-        {v.friends.map((f) => {
-          const action = (action: string) => run({ op: 'friend', id: f.id, action })
-          const pending = v.uncertain.includes(f.id)
-          const held = f.enabled && f.until > 0
-          return (
-            <div className="bar row" key={f.id}>
-              <div className="grow">
-                <strong>{f.name}</strong> <small>…{f.id.slice(-6)}</small>
-                <p className="muted">
-                  {pending
-                    ? '发送结果不明，请先在抖音核对'
+          )}
+          {tab === 'account' && (
+            <div className="box">
+              <div className="bar">
+                <h3 className="grow">{v.account || '连接抖音账号'}</h3>
+                {v.account && (
+                  <button
+                    className="danger"
+                    disabled={busy}
+                    onClick={() =>
+                      setNotice(confirmLogout ? undefined : { kind: 'logout', account: v.account })
+                    }
+                  >
+                    退出 / 换号
+                  </button>
+                )}
+              </div>
+              {active ? (
+                <div className="takeover" role="status">
+                  <strong>接管期间，AI 回复已暂停</strong>
+                  <p>
+                    {v.note}直接关闭专用窗口后自动恢复后台连接。
+                    {v.resumeAfterTakeover ? resumeHint : 'AI 回复保持暂停。'}
+                  </p>
+                  <p>点击下方「停止抖音漫游」会保留登录，不再自动恢复后台。</p>
+                </div>
+              ) : (
+                <p role={v.phase === 'verify' ? 'alert' : 'status'}>
+                  {ready || running
+                    ? '账号已登录，后台已连接。'
+                    : login && !v.account && v.phase === 'stopped'
+                      ? '在专用浏览器窗口中完成扫码和验证，关窗后自动连接后台。'
+                      : v.note}
+                  {v.resumeAfterTakeover && resumeHint}
+                </p>
+              )}
+              <div className="bar" role="group" aria-label="抖音漫游总控">
+                {!running &&
+                  !ready &&
+                  !connecting &&
+                  (login ? (
+                    <button
+                      className="main"
+                      disabled={busy || pendingBrowser}
+                      onClick={() => run({ op: 'manual' })}
+                    >
+                      {v.phase === 'verify' ? '打开浏览器验证' : '打开浏览器登录'}
+                    </button>
+                  ) : v.phase === 'manualLogin' ? null : (
+                    <button
+                      className="main"
+                      disabled={busy || pendingBrowser}
+                      onClick={() => run({ op: 'connect' })}
+                    >
+                      {connectLabel}
+                    </button>
+                  ))}
+                {(v.phase !== 'stopped' || v.roaming) && (
+                  <button className="main danger" onClick={() => run({ op: 'stop' })}>
+                    停止抖音漫游
+                  </button>
+                )}
+                {!active && !login && !connecting && (
+                  <button
+                    aria-describedby={running ? takeoverHint : undefined}
+                    disabled={busy || pendingBrowser}
+                    onClick={() => run({ op: 'manual' })}
+                  >
+                    人工接管
+                  </button>
+                )}
+              </div>
+              {running && (
+                <small id={takeoverHint}>接管会暂停 AI 回复并取消待发内容。关窗后自动恢复。{historyHint}</small>
+              )}
+              {stopped && v.autoReply && <small>再次开始漫游时，核对原账号和模型后会恢复自动回复。</small>}
+              {pendingBrowser && <small>请先在高级设置中保存或放弃浏览器更改，再启动专用浏览器。</small>}
+              <small className="row">
+                独立浏览器 · 后台静音{v.checked ? ' · 上次核对 ' + time(v.checked) : ''}
+                {v.account && (v.roaming ? ' · 重启 DSH 后自动开始漫游' : ' · 重启 DSH 后保持停止')}
+              </small>
+              <BrowserSettings
+                view={v}
+                busy={busy || connecting}
+                draft={browserDraft}
+                edit={(value) => {
+                  editBrowser(value)
+                  setNotice(undefined)
+                }}
+                save={(value) => run({ op: 'setBrowser', ...value }, '浏览器设置已保存。')}
+              />
+            </div>
+          )}
+          {tab === 'config' && (
+            <div className="box">
+              <div className="bar">
+                <h3 className="grow">工作区与模型</h3>
+                <button onClick={refresh}>刷新列表</button>
+              </div>
+              <label>
+                工作区
+                <select value={s.workspace} onChange={(e) => update('workspace', e.target.value)}>
+                  <option value="">选择工作区</option>
+                  {cat.workspaces.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="grid">
+                <label>
+                  提供方 / 模型
+                  <select
+                    value={modelIndex}
+                    onChange={(e) => {
+                      const m = cat.models[Number(e.target.value)]
+                      update('provider', m?.provider ?? '')
+                      update('model', m?.id ?? '')
+                      update('effort', '')
+                    }}
+                  >
+                    <option value={-1}>选择模型</option>
+                    {cat.models.map((m, i) => (
+                      <option key={i} value={i}>
+                        {m.providerName} / {m.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {!!efforts.length && (
+                  <label>
+                    思考强度
+                    <select value={s.effort} onChange={(e) => update('effort', e.target.value)}>
+                      <option value="">模型默认</option>
+                      {efforts.map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+              <small>只使用模型聊天能力，不向好友开放工作区文件、命令、技能或其他会话。</small>
+              <h3 className="row">角色与性格</h3>
+              <div className="grid">
+                <label>
+                  账号角色
+                  <select
+                    value={s.role}
+                    disabled={busy}
+                    onChange={(e) => update('role', e.target.value as Settings['role'])}
+                  >
+                    <option value="owner">账号主人 · AI 专用小号</option>
+                    <option value="assistant">AI 助手 · 本人常用号</option>
+                  </select>
+                </label>
+                {s.role === 'owner' && (
+                  <label>
+                    AI 的名字
+                    <input
+                      aria-label="AI 的名字"
+                      placeholder="选填，留空则不设名字"
+                      autoComplete="off"
+                      disabled={busy}
+                      maxLength={maxAiNameLength}
+                      value={s.aiName}
+                      onChange={(e) => update('aiName', e.target.value)}
+                    />
+                  </label>
+                )}
+              </div>
+              {s.role === 'assistant' ? (
+                <>
+                  <small>AI 帮你代回消息。好友问起身份时，会说明自己是你的 AI 助手。</small>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={s.markFirstReply}
+                      disabled={busy}
+                      onChange={(e) => update('markFirstReply', e.target.checked)}
+                    />
+                    <span>首次回复每位好友时，在开头加上「{assistantLabel}」</span>
+                  </label>
+                </>
+              ) : (
+                <small>AI 以账号主人的身份聊天，回复不加助手前缀。名字只用于聊天，不会修改抖音昵称。</small>
+              )}
+              <PersonaEditor
+                writer={writer}
+                value={s.persona}
+                onChange={(value) => update('persona', value)}
+                available={canPreview}
+                busy={busy}
+              />
+              <div className="bar" style={{ flexWrap: 'nowrap' }}>
+                <input
+                  placeholder="模拟一条好友消息"
+                  aria-label="模拟消息"
+                  maxLength={1500}
+                  value={input}
+                  onChange={(e) => question(e.target.value)}
+                />
+                <button
+                  style={{ flexShrink: 0 }}
+                  disabled={busy || writer.writing || !input.trim() || !s.persona.trim() || !canPreview}
+                  onClick={tryChat}
+                >
+                  试聊
+                </button>
+              </div>
+              <small>
+                试聊使用当前表单和真实模型，会消耗额度，不会发到抖音。
+                {firstReplyPrefix(s) && '试聊按首次回复预览，不影响好友的标记记录。'}
+              </small>
+              {answer && <div className="bubble">{answer}</div>}
+            </div>
+          )}
+          {tab === 'friends' && (
+            <div className="box">
+              <div className="bar">
+                <h3 className="grow">
+                  指定好友 <small>{v.friends.length} 人</small>
+                </h3>
+                {v.account && (
+                  <button disabled={busy} onClick={() => setNotice({ kind: 'forget', revision: v.revision })}>
+                    清空全部记忆
+                  </button>
+                )}
+              </div>
+              <p className="muted">
+                打开「自动回复」后，AI
+                会回复名单中好友的新文字私信。移除好友会保留本机记忆，重新添加后可接着聊。
+              </p>
+              {ready ? (
+                <FriendPicker
+                  key={v.account + ':' + v.revision}
+                  friends={v.friends}
+                  busy={busy}
+                  revision={v.revision}
+                  load={() => call<MutualList>({ op: 'mutuals', revision: v.revision })}
+                  run={run}
+                />
+              ) : (
+                <p className="guide">
+                  {running ? (
+                    <>添加好友前，请先关闭自动回复。 {goTo('reply', '前往自动回复')}</>
+                  ) : (
+                    connectionHint
+                  )}
+                </p>
+              )}
+              {v.friends.map((f) => {
+                const action = (action: 'resolve' | 'resume' | 'remove') =>
+                  run({ op: 'friend', id: f.id, action })
+                const pending = v.uncertain.includes(f.id)
+                const held = f.enabled && f.until > 0
+                const status = pending
+                  ? '发送结果不明，请先在抖音核对'
+                  : !f.enabled
+                    ? '已停止回复。经对方同意后，可移除并重新添加。'
                     : held
                       ? f.until > Date.now()
                         ? '本人接管，' + time(f.until) + ' 复查'
                         : '本人接管，等待复查'
-                      : f.enabled
-                        ? '已启用'
-                        : '已暂停'}
-                </p>
-              </div>
-              {pending ? (
-                <button disabled={busy} onClick={() => action('resolve')}>
-                  我已核对，保持暂停
-                </button>
-              ) : (
-                <button disabled={busy} onClick={() => action(f.enabled && !held ? 'disable' : 'enable')}>
-                  {held ? '提前恢复' : f.enabled ? '暂停' : '启用'}
-                </button>
-              )}
-              <button disabled={busy} onClick={() => action('forget')}>
-                清空记忆
-              </button>
-              <button disabled={busy || pending} onClick={() => action('remove')}>
-                移除
-              </button>
+                      : ''
+                return (
+                  <div className="bar row" key={f.id}>
+                    <div className="grow">
+                      <strong>{f.name}</strong> <small>…{f.id.slice(-6)}</small>
+                      {status && <p className="muted">{status}</p>}
+                    </div>
+                    {pending ? (
+                      <button disabled={busy} onClick={() => action('resolve')}>
+                        我已核对
+                      </button>
+                    ) : (
+                      held && (
+                        <button disabled={busy} onClick={() => action('resume')}>
+                          提前恢复
+                        </button>
+                      )
+                    )}
+                    <button
+                      disabled={busy}
+                      onClick={() => setNotice({ kind: 'forget', revision: v.revision, friend: f })}
+                    >
+                      清空记忆
+                    </button>
+                    <button disabled={busy || pending} onClick={() => action('remove')}>
+                      移除
+                    </button>
+                  </div>
+                )
+              })}
             </div>
-          )
-        })}
-      </div>
-      <div className="box" inert={installing}>
-        <div className="bar">
-          <h3 className="grow">运行配置</h3>
-          <button onClick={refresh}>刷新列表</button>
-        </div>
-        <label>
-          工作区
-          <select value={s.workspace} onChange={(e) => update('workspace', e.target.value)}>
-            <option value="">选择工作区</option>
-            {cat.workspaces.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="grid">
-          <label>
-            提供方 / 模型
-            <select
-              value={modelIndex}
-              onChange={(e) => {
-                const m = cat.models[Number(e.target.value)]
-                update('provider', m?.provider ?? '')
-                update('model', m?.id ?? '')
-                update('effort', '')
-                consented(false)
-              }}
-            >
-              <option value={-1}>选择模型</option>
-              {cat.models.map((m, i) => (
-                <option key={i} value={i}>
-                  {m.providerName} / {m.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {!!efforts.length && (
-            <label>
-              思考强度
-              <select value={s.effort} onChange={(e) => update('effort', e.target.value)}>
-                <option value="">模型默认</option>
-                {efforts.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.name}
-                  </option>
-                ))}
-              </select>
-            </label>
           )}
-        </div>
-        <small>只使用模型聊天能力，不向好友开放工作区文件、命令、技能或其他会话。</small>
-        <label>
-          账号角色
-          <select
-            value={s.role}
-            disabled={busy}
-            onChange={(e) => {
-              update('role', e.target.value as Settings['role'])
-              consented(false)
-            }}
-          >
-            <option value="owner">账号主人 · AI 专用小号</option>
-            <option value="assistant">AI 助手 · 本人常用号</option>
-          </select>
-        </label>
-        {s.role === 'assistant' ? (
-          <>
-            <small>AI 帮你代回消息。好友问起身份时，会说明自己是你的 AI 助手。</small>
-            <label className="bar">
-              <input
-                type="checkbox"
-                checked={s.markFirstReply}
-                disabled={busy}
-                onChange={(e) => update('markFirstReply', e.target.checked)}
-              />
-              首次回复每位好友时，在开头加上「{assistantLabel}」
-            </label>
-          </>
-        ) : (
-          <small>AI 把这个账号当作自己的，用设定的名字和性格聊天。回复不加助手前缀。</small>
-        )}
-        {s.role !== v.settings.role && <small>保存新角色后，会清空原角色的对话记忆和待发回复。</small>}
-        <div className="bar row">
-          <h3 className="grow">性格与说话习惯</h3>
-          <button onClick={() => update('persona', defaults.persona)}>恢复默认</button>
-        </div>
-        <textarea
-          aria-label="性格"
-          value={s.persona}
-          rows={4}
-          maxLength={2000}
-          onChange={(e) => update('persona', e.target.value)}
-        />
-        <div className="bar" style={{ flexWrap: 'nowrap' }}>
-          <input
-            placeholder="模拟一条好友消息"
-            aria-label="模拟消息"
-            maxLength={1500}
-            value={input}
-            onChange={(e) => question(e.target.value)}
-          />
-          <button
-            style={{ flexShrink: 0 }}
-            disabled={busy || !input.trim() || modelIndex < 0 || !s.workspace}
-            onClick={tryChat}
-          >
-            试聊
-          </button>
-        </div>
-        <small>
-          试聊使用当前表单和真实模型，会消耗额度，不会发到抖音。
-          {firstReplyPrefix(s) && '试聊按首次回复预览，不影响好友的标记记录。'}
-        </small>
-        {answer && <div className="bubble">{answer}</div>}
-        <details className="row">
-          <summary>高级设置</summary>
-          <div className="grid">
-            {numeric('history', '每人保留消息数', 0, 40)}
-            {numeric('merge', '合并连发（秒）', 0, 12)}
-            {numeric('hourly', '每人每小时回复上限', 1, 100)}
-            {numeric('daily', '每日总回复上限', 1, 500)}
-            {numeric('takeover', '本人接管（分钟）', 1, 1440)}
-            <label>
-              静默开始
-              <input type="time" value={s.quietFrom} onChange={(e) => update('quietFrom', e.target.value)} />
-            </label>
-            <label>
-              静默结束
-              <input type="time" value={s.quietTo} onChange={(e) => update('quietTo', e.target.value)} />
-            </label>
-          </div>
-          <small>
-            检测到本人发言后，只暂停这位好友。到期时复查，若你又发了消息，从最后一次发言重新计时。恢复时只补充上下文，不补发回复。
-          </small>
-          <label className="bar" style={{ marginTop: 12 }}>
-            <input type="checkbox" checked={s.restore} onChange={(e) => update('restore', e.target.checked)} />
-            下次启动 DSH 时恢复上次仍在运行的回复任务
-          </label>
-        </details>
-        <div className="bar row">
-          <span className="muted grow">
-            {!changed
-              ? '设置已同步'
-              : running
-                ? '保存后会暂停并清除待发内容'
-                : v.resumeAfterTakeover
-                  ? '保存后将取消本次自动恢复'
-                  : '有未保存的修改'}
-          </span>
-          {changed && <button onClick={() => accept(v, true)}>放弃更改</button>}
-          <button
-            className="main"
-            disabled={!changed || busy}
-            onClick={() => run({ op: 'configure', settings: s, revision: revision.current }, '设置已保存')}
-          >
-            保存设置
-          </button>
-        </div>
-      </div>
-      <div className="box" inert={installing}>
-        <div className="bar">
-          <h3 className="grow">运行记录</h3>
-          <button disabled={busy} onClick={() => run({ op: 'forgetAll' })}>
-            清空全部记忆
-          </button>
-        </div>
-        <small>最近 25 条记录仅保留在本次运行中，不记录聊天正文。</small>
-        {v.logs.map((log, i) => (
-          <div key={i}>
-            <small>{time(log.at)}</small>　{log.message}
-          </div>
-        ))}
+          {tab === 'reply' && (
+            <>
+              <div className="box">
+                <div className="bar">
+                  <div className="grow">
+                    <h3>好友私信</h3>
+                    <p className="muted">仅回复指定好友的新文字私信。</p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={v.autoReply}
+                    aria-describedby={replyHint + ' ' + memoryHint}
+                    disabled={
+                      !v.autoReply && (!ready || busy || changed || !s.workspace || !s.model || !hasReplyTarget)
+                    }
+                    onClick={() => run({ op: v.autoReply ? 'pause' : 'start' })}
+                  >
+                    自动回复
+                  </button>
+                </div>
+                {!running &&
+                  (stopped && v.autoReply ? (
+                    <p className="guide">
+                      漫游已停止，当前不会回复。再次开始漫游后会恢复自动回复，你也可以现在关闭开关。
+                      {goTo('account', '前往账号登录')}
+                    </p>
+                  ) : !ready ? (
+                    <p className="guide">{connectionHint}</p>
+                  ) : changed ? (
+                    <p className="guide">请先保存设置或放弃更改，再开启自动回复。</p>
+                  ) : !s.workspace || !s.model ? (
+                    <p className="guide">请先选择工作区和模型。 {goTo('config', '前往运行配置')}</p>
+                  ) : !hasReplyTarget ? (
+                    <p className="guide">
+                      {v.friends.length ? '暂无可回复的好友，请检查名单。' : '请先添加至少一位互关好友。'}{' '}
+                      {goTo('friends', '前往指定好友')}
+                    </p>
+                  ) : null)}
+                <small id={replyHint}>
+                  开启后，AI 会直接发送回复。仅在漫游运行时生效，重启 DSH 后保留开关状态。
+                  打开会话可能改变已读状态，请遵守平台规则并确保已获授权。
+                </small>
+                <small id={memoryHint} className="row">
+                  每位好友的聊天记忆相互独立。来信和记忆（含摘要及暂停期间的对话）会发送给所选模型提供方。
+                  接近上下文上限时，DSH 会将早期对话发给摘要模型提供方进行压缩，消耗模型额度。
+                  原文和摘要以明文保存在本机，可在「指定好友」中手动清空。
+                </small>
+              </div>
+              <div className="box">
+                <h3>回复规则</h3>
+                <div className="grid rules">
+                  {numeric('merge', '合并连发（秒）', 0, 12)}
+                  {numeric('takeover', '本人接管（分钟）', 1, 1440)}
+                </div>
+                <small>
+                  检测到本人发言后，只暂停这位好友。到期时复查，若你又发了消息，从最后一次发言重新计时。恢复时只补充上下文，不补发回复。
+                </small>
+              </div>
+            </>
+          )}
+          {(tab === 'config' || tab === 'reply') && (
+            <div className="save">
+              {!s.persona.trim() && <small>请在「运行配置」中填写性格，或采用 AI 生成的性格。</small>}
+              {s.role !== v.settings.role && <small>保存新角色会取消待发回复，保留原有的对话记忆。</small>}
+              <div className="bar">
+                <span className="muted grow">
+                  {changed &&
+                    (dirty.current.size > 1
+                      ? '运行配置、自动回复 · '
+                      : dirty.current.has('config')
+                        ? '运行配置 · '
+                        : '自动回复 · ')}
+                  {!changed
+                    ? '设置已同步'
+                    : running
+                      ? '保存后会暂停并清除待发内容'
+                      : v.autoReply
+                        ? '保存后将取消本次自动恢复'
+                        : '有未保存的修改'}
+                </span>
+                {changed && (
+                  <button
+                    disabled={busy}
+                    onClick={() => {
+                      writer.edit(undefined)
+                      accept(v, true)
+                    }}
+                  >
+                    放弃更改
+                  </button>
+                )}
+                <button
+                  className="main"
+                  disabled={!changed || busy || !s.persona.trim()}
+                  onClick={() =>
+                    run({ op: 'configure', settings: s, revision: revision.current }, '设置已保存')
+                  }
+                >
+                  保存设置
+                </button>
+              </div>
+            </div>
+          )}
+          {tab === 'logs' && (
+            <div className="box">
+              <h3>今日统计</h3>
+              <div className="numbers">
+                {Object.entries({
+                  今日收到: v.stats.received,
+                  已回复: v.stats.sent,
+                  模型调用: v.stats.calls,
+                  'Token 用量': v.stats.tokens,
+                }).map(([label, n]) => (
+                  <div key={label}>
+                    <small>{label}</small>
+                    <strong>{n.toLocaleString('zh-CN')}</strong>
+                  </div>
+                ))}
+              </div>
+              <div className="row">
+                <h3>运行记录</h3>
+                <small>仅保留本次运行的最近 25 条记录，不记录聊天正文。</small>
+              </div>
+              {!v.logs.length && <p className="muted empty">暂无运行记录</p>}
+              {v.logs.map((log, i) => (
+                <div className="log" key={i}>
+                  <small>{time(log.at)}</small>
+                  <span>{log.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </SettingsTabs>
       </div>
     </section>
   )
