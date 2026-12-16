@@ -712,6 +712,21 @@ try {
   })
   await assert.rejects(sendTest('测试回执'), (e) => e instanceof SendUnconfirmed && /超时/.test(e.message))
   assert.equal(await modern.evaluate(() => window.clicks), 2)
+  // Make the button inaccessible only after the trial click and the durable write.
+  await assert.rejects(
+    sendTest('点击超时留下的草稿', () =>
+      button.evaluate((el) => {
+        el.disabled = true
+      }),
+    ),
+    (e) => e instanceof SendUnconfirmed && /提交发送操作时未收到确认/.test(e.message),
+  )
+  await button.evaluate((el) => {
+    el.disabled = false
+  })
+  assert.equal((await modernEditor.innerText()).trim(), '')
+  assert.equal(await modern.evaluate(() => window.clicks), 2)
+  assert.equal((await channel.read(uid)).at(-1).text, '更晚的消息')
   await checkMedia(channel, modern, uid, me.id)
   mutual = false
   await assert.rejects(

@@ -2,10 +2,11 @@ import type { Locator, Page } from 'playwright-core'
 import { Notice } from './state.js'
 
 // Identifiers stay inside the browser bridge. Only rendered pixels reach the model.
-export type MediaRef =
+export type MediaRef = { quoted?: string } & (
   | { kind: 'image' | 'file' | 'audio'; message: string }
   | { kind: 'video'; message: string; client?: string }
   | { kind: 'share'; message: string; item: string }
+)
 export type Visual = { kind: 'image' | 'video' | 'cover'; frames: Buffer[] }
 export type MediaPart =
   Visual | { kind: 'audio' | 'file' | 'unseenImage' | 'unseenVideo' | 'unplayable'; frames: [] }
@@ -188,11 +189,15 @@ async function extract(target: Locator, options: { item?: string; client?: strin
 export async function readVisual(page: Page, ref: MediaRef, signal: AbortSignal): Promise<Visual | undefined> {
   signal.throwIfAborted()
   if (!/^[1-9]\d{0,19}$/.test(ref.message) || new URL(page.url()).origin !== 'https://www.douyin.com') return
-  const row = page.locator('.componentsRightPanelwrapper [data-message-server-id="' + ref.message + '"]')
+  const bubble = page.locator('.componentsRightPanelwrapper [data-message-server-id="' + ref.message + '"]')
+  const row = ref.quoted ? bubble.locator('.MessageBoxRefContainerrefContainer') : bubble
   if ((await row.count()) !== 1) return
   if (ref.kind === 'file' || ref.kind === 'audio') return
   if (ref.kind === 'image') {
-    const frames = await extract(row.locator('.MessageItemImageImageBox img.commonMyImageimgReal'), {}, signal)
+    const selector = ref.quoted
+      ? '.MessageItemImagerefPreview img.MessageItemImagerefImage'
+      : '.MessageItemImageImageBox img.commonMyImageimgReal'
+    const frames = await extract(row.locator(selector), {}, signal)
     if (frames.length) return { kind: 'image', frames }
     return
   }
@@ -225,7 +230,9 @@ export async function readVisual(page: Page, ref: MediaRef, signal: AbortSignal)
     let opened = false
     try {
       signal.throwIfAborted()
-      await row.locator('.MessageItemVideovideoBox').click({ timeout: 2500 })
+      await row
+        .locator(ref.quoted ? '.MessageItemVideorefPreview' : '.MessageItemVideovideoBox')
+        .click({ timeout: 2500 })
       opened = true
       frames = await extract(preview.locator('video:visible'), { client: ref.client }, signal)
     } catch {
@@ -239,8 +246,11 @@ export async function readVisual(page: Page, ref: MediaRef, signal: AbortSignal)
     }
   }
   if (frames.length) return { kind: 'video', frames }
-  const poster =
-    ref.kind === 'share'
+  const poster = ref.quoted
+    ? ref.kind === 'share'
+      ? '.MessageItemShareAwemerefPreview img.MessageItemShareAwemerefImage'
+      : '.MessageItemVideorefPreview img.MessageItemVideorefImage'
+    : ref.kind === 'share'
       ? '.MessageItemShareAwemecontainer > img.commonMyImageimgReal'
       : '.MessageItemVideovideoBox img.MessageItemVideopostImage'
   const cover = await extract(row.locator(poster), {}, signal)

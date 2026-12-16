@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
 import { readMutuals } from './friends.js'
-import { ChatLoading, imSnapshot, messageTime, webProfile, type WebProfile } from './im.js'
+import { ChatLoading, imSnapshot, messageTime, webProfile, type Quote, type WebProfile } from './im.js'
 import { MediaChanged, readVisual, type MediaRef, type Visual } from './media.js'
 import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
 import { dataRoot, digest, Notice, profileId } from './state.js'
@@ -16,7 +16,9 @@ export type Bubble = {
   text: string
   time?: number
   media?: MediaRef
+  quote?: Quote
 }
+export const quoteKey = (row: Bubble) => row.quote && digest(row.id, JSON.stringify(row.quote))
 export interface Channel {
   open(directory: string, manual: boolean, choice: BrowserChoice): Promise<BrowserKind>
   close(): Promise<void>
@@ -36,6 +38,7 @@ export interface Channel {
     valid: () => boolean,
     prepare: () => Promise<void>,
     media?: MediaRef[],
+    quotes?: string[],
   ): Promise<string | false>
   release(id?: string): Promise<void>
   alive(): boolean
@@ -62,6 +65,7 @@ export const latest = (messages: Bubble[]) => messages.at(-1)?.id ?? 'empty'
 // The send action has not been attempted. The caller can safely release any reservation.
 export class SendSkipped extends Notice {}
 export class SendUnconfirmed extends Notice {}
+export class DraftPresent extends Notice {}
 
 async function sendCheck<T>(stage: string, check: () => Promise<T>) {
   try {
@@ -199,13 +203,14 @@ async function accountPath(p: Page) {
 }
 
 type Peer = Awaited<ReturnType<typeof profile>> & { id: string; uid?: string }
-type Chat = { page: Page; peer: Peer; opened: number; reading?: Promise<void> }
+type Chat = { page: Page; peer: Peer; opened: number; reading?: Promise<void>; checkedQuote?: string }
 
 function hasMedia(messages: Bubble[], ref: MediaRef) {
   return messages.some(
     ({ side, media }) =>
       side === 'in' &&
       media?.message === ref.message &&
+      media.quoted === ref.quoted &&
       media.kind === ref.kind &&
       (ref.kind !== 'share' || (media.kind === 'share' && media.item === ref.item)) &&
       (ref.kind !== 'video' || (media.kind === 'video' && media.client === ref.client)),
@@ -302,7 +307,12 @@ async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
   if (!data) return
   return {
     ...data,
-    rows: data.rows.map(({ stamp, ...row }) => ({ ...row, media: undefined, time: messageTime(stamp) })),
+    rows: data.rows.map(({ stamp, ...row }) => ({
+      ...row,
+      media: undefined,
+      quote: undefined,
+      time: messageTime(stamp),
+    })),
   }
 }
 
@@ -315,10 +325,12 @@ async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
     const key =
       r.raw || JSON.stringify(result.rows.slice(Math.max(0, i - 3), i + 1).map((m) => [m.side, m.text, m.time]))
     const media = r.media
-    const id = media
-      ? digest(peer.id, key, r.side, media.kind, media.kind === 'share' ? media.item : '')
-      : digest(peer.id, key, r.side, r.text)
-    return { id, side: r.side, text: r.text, time: r.time, media }
+    // The reply is still the same incoming message if its quote loads or disappears later.
+    const id =
+      media && !media.quoted
+        ? digest(peer.id, key, r.side, media.kind, media.kind === 'share' ? media.item : '')
+        : digest(peer.id, key, r.side, r.text)
+    return { id, side: r.side, text: r.text, time: r.time, media, quote: r.quote }
   })
   return { messages, draft: result.draft }
 }
@@ -607,11 +619,20 @@ export class DouyinBrowser implements Channel {
   }
   async read(id: string, catchUp = false) {
     const opening = !this.chats.has(id)
-    const { page, peer } = await this.chat(id)
+    const chat = await this.chat(id)
+    const { page, peer } = chat
     // On first open, wait briefly for the entire verified snapshot. A visible
     // message alone says nothing about whether the header has finished loading.
-    const v = await (opening ? readySnapshot : snapshot)(page, peer, this.owner, catchUp)
-    if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
+    let v = await (opening ? readySnapshot : snapshot)(page, peer, this.owner, catchUp)
+    // The card can mount just after the question. Give it one more render
+    // before advancing the cursor, without repeatedly waiting on withdrawn quotes.
+    const last = v.messages.at(-1)
+    if (!v.draft && last?.quote === 'unavailable' && chat.checkedQuote !== last.id) {
+      chat.checkedQuote = last.id
+      await wait(350)
+      v = await snapshot(page, peer, this.owner, catchUp)
+    }
+    if (v.draft) throw new DraftPresent('检测到未发送的输入内容，已暂停以便本人处理。')
     return v.messages
   }
   async media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal) {
@@ -645,6 +666,7 @@ export class DouyinBrowser implements Channel {
     valid: () => boolean,
     prepare: () => Promise<void>,
     media: MediaRef[] = [],
+    quotes: string[] = [],
   ) {
     const who = await sendCheck('核对登录账号', () => this.identity(true))
     if (who.kind === 'login') return false
@@ -663,26 +685,30 @@ export class DouyinBrowser implements Channel {
       throw new SendSkipped('媒体预览尚未关闭')
     const read = () => readySnapshot(page, peer, this.owner)
     const current = (rows: Bubble[]) =>
-      valid() && latest(rows) === expected && media.every((ref) => hasMedia(rows, ref))
+      valid() &&
+      latest(rows) === expected &&
+      media.every((ref) => hasMedia(rows, ref)) &&
+      quotes.every((key) => rows.some((row) => row.quote && quoteKey(row) === key))
     const before = await sendCheck('核对单聊', read)
     if (!current(before.messages) || before.draft) return false
     const input = page.locator(editor).filter({ visible: true })
     const send = page.locator(sendButton).filter({ visible: true })
     if ((await sendCheck('查找输入框', () => input.count())) !== 1) throw new SendSkipped('未找到唯一的输入框')
     if (!valid()) return false
-    let attempted = false
+    let confirmed = false
     try {
       await sendCheck('填写回复', () => input.fill(text))
       const check = await sendCheck('核对输入内容', read)
       if (!current(check.messages) || check.draft !== text) return false
       const count = await sendCheck('查找发送按钮', () => send.count())
       if (count > 1) throw new SendSkipped('发送按钮不唯一')
+      // Wait out transient overlays or disabled buttons before recording an attempt.
+      if (count === 1) await sendCheck('等待发送按钮可用', () => send.click({ trial: true, timeout: 3500 }))
       // Persist the intent late, then recheck the page after the asynchronous write.
       await prepare()
       if (!valid() || !(await sendCheck('复核登录状态', () => this.hasSession()))) return false
       const final = await sendCheck('复核单聊', read)
       if (!current(final.messages) || final.draft !== text) return false
-      attempted = true
       let clickFailed = false
       try {
         if (count === 1) await send.click({ timeout: 1500 })
@@ -698,8 +724,11 @@ export class DouyinBrowser implements Channel {
         try {
           const after = await snapshot(page, peer, this.owner)
           if (after.draft) continue
-          const confirmed = receipt(final.messages, after.messages, text)
-          if (confirmed) return confirmed
+          const result = receipt(final.messages, after.messages, text)
+          if (result) {
+            confirmed = true
+            return result
+          }
         } catch (e) {
           if (e instanceof ChatLoading) continue
           throw new SendUnconfirmed('提交后无法核对原单聊')
@@ -708,10 +737,10 @@ export class DouyinBrowser implements Channel {
       if (clickFailed) throw new SendUnconfirmed('提交发送操作时未收到确认')
       throw new SendUnconfirmed(valid() ? '等待原单聊发送回执超时' : '核对发送回执时运行状态已变更')
     } finally {
-      if (!attempted) {
-        // Clear only our own unsubmitted text in the same verified conversation.
+      if (!confirmed && this.chats.get(id) === chat) {
+        // A failed click can leave our own draft behind. Never erase a changed draft.
         const current = await read().catch(() => undefined)
-        if (current?.draft === text) await input.fill('').catch(() => {})
+        if (current?.draft === text) await input.fill('', { timeout: 1500 }).catch(() => {})
       }
     }
   }

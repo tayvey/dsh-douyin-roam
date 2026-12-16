@@ -1,8 +1,8 @@
-import { SendSkipped, SendUnconfirmed, type Bubble, type Channel } from './browser.js'
+import { DraftPresent, quoteKey, SendSkipped, SendUnconfirmed, type Bubble, type Channel } from './browser.js'
 import { cleanBrowserChoice, resolveBrowser } from './browser-choice.js'
-import { replyWithMemory } from './context.js'
+import { ReplyFailure, replyWithMemory } from './context.js'
 import { SummaryFailure } from './compaction.js'
-import { ChatLoading } from './im.js'
+import { AwaitingReceipt, ChatLoading } from './im.js'
 import {
   MediaChanged,
   MediaFailure,
@@ -16,6 +16,7 @@ import { ChatMemory, type MemoryLine } from './memory.js'
 import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
+  assistantLabel,
   firstReplyPrefix,
   formatReply,
   needsLogin,
@@ -36,11 +37,26 @@ type Batch = {
   due: number
   anchor: string
   media: MediaRef[]
+  quotes: string[]
   controller?: AbortController
 }
 const minute = 60000
 const restoreGrace = 6000
+const receiptGrace = 15000
+type PendingReply = Exclude<State['pending'][string], string>
 const optOut = /别再?自动回|不要自动回|停止自动回|别回了|别再发了|别用AI回/i
+
+function incoming(row: Bubble) {
+  const { text, quote, media } = row
+  if (!quote) return media ? '【' + mediaLabels[media.kind] + '】' : text
+  if (quote === 'unavailable') return '【引用内容不可见】' + text
+  const author = quote.side === 'in' ? '好友' : '本账号'
+  if (media)
+    return '【引用' + author + (media.kind === 'share' ? '' : '的') + mediaLabels[media.kind] + '】' + text
+  if (!quote.text || sensitive(quote.text) || quote.text.length > 1500) return '【引用内容不可见】' + text
+  const combined = '【引用' + author + '的文字】' + JSON.stringify(quote.text) + '\n【好友新消息】' + text
+  return combined.length <= 3000 ? combined : '【引用内容过长】' + text
+}
 
 export class Roam {
   private phase: Phase = 'stopped'
@@ -48,7 +64,9 @@ export class Roam {
   private checked = 0
   private logs: View['logs'] = []
   private listening = new Set<string>()
-  private waiting = new Set<string>()
+  private waiting = new Map<string, 'loading' | 'draft'>()
+  private reopened = new WeakSet<PendingReply>()
+  private late = new Map<string, PendingReply>()
   private submitting?: string
   private batches = new Map<string, Batch>()
   private writes = Promise.resolve()
@@ -86,7 +104,7 @@ export class Roam {
       roaming: s.roaming,
       autoReply: s.autoReply,
       resumeAfterTakeover:
-        s.autoReply && (this.phase === 'manual' || this.phase === 'restoring' || this.phase === 'unconfirmed'),
+        s.autoReply && ['manual', 'manualLogin', 'restoring', 'unconfirmed'].includes(this.phase),
       account: s.accountName,
       revision: s.revision,
       settings: s.settings,
@@ -95,7 +113,8 @@ export class Roam {
       checked: this.checked,
       logs: this.logs,
       uncertain: Object.keys(s.pending).filter((id) => id !== this.submitting),
-      waiting: [...this.waiting],
+      waiting: [...this.waiting.keys()].filter((id) => this.waiting.get(id) === 'loading'),
+      withDraft: [...this.waiting.keys()].filter((id) => this.waiting.get(id) === 'draft'),
     })
   }
   private log(message: string) {
@@ -139,6 +158,7 @@ export class Roam {
     for (const id of this.batches.keys()) this.cancel(id)
     this.listening.clear()
     this.waiting.clear()
+    this.late.clear()
     this.preview?.abort()
     this.preview = undefined
   }
@@ -146,6 +166,7 @@ export class Roam {
     const f = this.state.friends.find((f) => f.id === id)
     return (
       this.phase === 'running' &&
+      this.state.autoReply &&
       this.active &&
       !!f?.enabled &&
       f.until <= this.clock() &&
@@ -178,11 +199,18 @@ export class Roam {
     const takingOver = this.phase === 'manualLogin' || this.phase === 'manual'
     if (op === 'pause') {
       this.state.autoReply = false
-      if (!this.active && this.phase !== 'running') return this.save()
+      if (!this.active && this.phase !== 'running') {
+        if (this.phase === 'ready') this.status('ready', '后台已连接，AI 回复已暂停。')
+        return this.save()
+      }
     }
     if (takingOver) {
       if (op === 'manual') return
       if (op === 'start') throw new Notice('你正在接管浏览器，请先关闭专用窗口。')
+    }
+    if (op === 'start') {
+      if (!this.state.roaming || !this.state.account) throw new Notice('请先开始抖音漫游。')
+      this.state.autoReply = true
     }
     // A click on Restore can arrive just after the poll noticed the window closing.
     if (op === 'connect' && (this.phase === 'restoring' || this.phase === 'running')) return
@@ -190,7 +218,6 @@ export class Roam {
     if (closing) this.resetBrowser()
     if (op === 'stop' || op === 'logout') this.state.roaming = false
     if (op === 'connect' && this.state.account && !login) this.state.roaming = true
-    if (op === 'logout') this.state.autoReply = false
     // Invalidate in-flight work before waiting for slow browser I/O.
     this.cancelWork()
     const epoch = this.epoch
@@ -229,11 +256,6 @@ export class Roam {
           if (!this.browser.alive()) this.status('stopped', '已暂停')
           else this.status('ready', '已暂停，待发内容已取消。')
         } else if (op === 'start') {
-          if (!this.state.roaming) throw new Notice('请先开始抖音漫游。')
-          this.assertConfigured()
-          await this.models.check(this.state.settings)
-          if (epoch !== this.epoch) return
-          this.active = true
           await this.browser.release()
           if (epoch !== this.epoch) return
           if (this.browser.alive() && this.connected) await this.identify(true)
@@ -269,17 +291,9 @@ export class Roam {
     })
   }
   private hasEnabledFriend() {
-    return this.state.friends.some((f) => f.enabled && (!this.state.pending[f.id] || f.id === this.submitting))
+    return this.state.friends.some((f) => f.enabled)
   }
-  private assertConfigured() {
-    if (!this.state.account) throw new Notice('请先在专用浏览器中登录并确认账号。')
-    if (!this.hasEnabledFriend()) throw new Notice('没有可回复的好友，请检查「指定好友」名单。')
-  }
-  private async waitForWindowLogin() {
-    if (this.state.autoReply) {
-      this.state.autoReply = false
-      await this.save()
-    }
+  private waitForWindowLogin() {
     this.loginSeen = false
     this.status('manualLogin', '请在专用窗口完成登录和验证。')
   }
@@ -298,7 +312,7 @@ export class Roam {
     if (epoch !== this.epoch) return
     this.activeBrowser = kind
     this.checkSince = this.clock()
-    if (mode === 'manualLogin') await this.waitForWindowLogin()
+    if (mode === 'manualLogin') this.waitForWindowLogin()
     else if (mode === 'manual') this.status(mode, '你可以继续使用专用窗口。')
     else {
       this.connected = true
@@ -306,9 +320,8 @@ export class Roam {
     }
   }
   private async awaitLogin(kind: 'login' | 'verify' | 'unconfirmed') {
-    if (this.active || (kind !== 'unconfirmed' && this.state.autoReply)) {
+    if (this.active) {
       this.cancelWork()
-      this.state.autoReply = false
       if (kind === 'unconfirmed') await this.browser.release()
       await this.save()
     }
@@ -343,7 +356,6 @@ export class Roam {
     if (this.state.account && this.state.account !== who.id) {
       this.cancelWork()
       this.state.roaming = false
-      this.state.autoReply = false
       await this.browser.close()
       this.status('error', '检测到账号变更。请先退出旧账号，再重新登录。各账号的记忆分开保留。')
       await this.save()
@@ -361,39 +373,58 @@ export class Roam {
       if (epoch !== this.epoch) return
     }
     this.checked = this.clock()
+    if (this.state.autoReply && !this.hasEnabledFriend()) {
+      this.active = false
+      this.status('ready', '自动回复已开启，正在等待添加可回复的好友。')
+      return
+    }
     if (this.state.autoReply && !this.active) {
       try {
-        this.assertConfigured()
         await this.models.check(this.state.settings)
       } catch (e) {
         if (epoch !== this.epoch) return
-        this.state.autoReply = false
-        this.log('未能恢复自动回复。' + reason(e))
-        await this.save()
+        if (this.state.autoReply) this.waitForModel(e)
+        else this.status('ready', '后台已连接，AI 回复已暂停。')
+        return
       }
       if (epoch !== this.epoch) return
       // The switch, settings or friend list may have changed during the check.
       this.active = this.state.autoReply
     }
-    if (this.active) {
-      this.assertConfigured()
+    if (this.active && this.state.autoReply) {
       this.status('running', '自动回复已启用，仅处理指定好友。')
-      if (!this.state.autoReply) {
-        this.state.autoReply = true
-        await this.save()
-      }
     } else this.status('ready', '后台已连接，AI 回复已暂停。开启后只处理新消息。')
+  }
+  private waitForModel(error: unknown) {
+    this.cancelWork()
+    this.checked = this.clock()
+    const note = '未能恢复自动回复，稍后自动复查模型。' + reason(error)
+    if (this.note !== note) this.log(note)
+    this.status('ready', note)
   }
   async configure(settings: Settings, revision: number) {
     if (this.state.revision !== revision) throw new Notice('配置已更新，请刷新设置再保存。')
     if (settings.model || settings.provider || settings.workspace) await this.models.check(settings)
     if (revision !== this.state.revision) throw new Notice('配置已变更，请刷新。')
-    if (this.phase === 'running' || this.active) await this.control('pause')
-    if (revision !== this.state.revision) throw new Notice('配置已变更，请刷新。')
-    this.state.autoReply = false
+    const refresh = this.phase === 'running' || (this.phase === 'ready' && this.state.autoReply)
+    if (refresh) {
+      this.cancelWork()
+      this.status('ready', '设置已更改，正在重新核对账号和模型。')
+    }
+    const epoch = this.epoch
     this.state.settings = settings
     this.state.revision++
     await this.save()
+    if (refresh)
+      await this.queue(async () => {
+        if (epoch !== this.epoch || !this.alive || !this.state.autoReply) return
+        try {
+          await this.browser.release()
+          if (epoch === this.epoch) await this.identify(true)
+        } catch (e) {
+          if (epoch === this.epoch) this.fail(e)
+        }
+      })
   }
   private friendAccess(revision: number) {
     const epoch = this.epoch
@@ -444,13 +475,13 @@ export class Roam {
       if (!valid()) throw new Notice('账号或运行状态已变化，已取消添加。')
       this.state.friends.push(...additions)
       await this.save()
+      if (valid() && !this.active && this.state.autoReply) await this.identify(true)
     })
   }
   async friend(id: string, action: 'resume' | 'forget' | 'remove' | 'resolve' | 'resolveResume') {
     const f = this.state.friends.find((f) => f.id === id)
     if (!f) throw new Notice('好友不存在。')
     if (this.submitting === id && action !== 'forget') throw new Notice('正在发送，请稍后再操作。')
-    if (action === 'remove' && this.state.pending[id]) throw new Notice('请先核对未确认的发送。')
     if (action === 'resume' && (!f.enabled || !f.until || this.state.pending[id]))
       throw new Notice('仅可提前结束本人接管。')
     const resolving = action === 'resolve' || action === 'resolveResume'
@@ -458,6 +489,7 @@ export class Roam {
     this.cancel(id)
     this.listening.delete(id)
     this.waiting.delete(id)
+    this.late.delete(id)
     if (action === 'forget') this.memory.clear(this.state.account, id)
     // Re-adding resumes saved context but never imports messages from outside the list.
     if (action === 'forget' || action === 'remove') delete this.state.positions[id]
@@ -470,12 +502,13 @@ export class Roam {
       }
     }
     if (action === 'remove') {
+      delete this.state.pending[id]
       this.state.friends = this.state.friends.filter((v) => v.id !== id)
     }
     if (action === 'resume') f.until = 0
-    if (!this.hasEnabledFriend()) {
-      this.state.autoReply = false
-      if (this.active) await this.control('pause')
+    if (this.active && !this.hasEnabledFriend() && this.phase === 'running') {
+      this.cancelWork()
+      this.status('ready', '自动回复已开启，正在等待添加可回复的好友。')
     }
     await this.save()
     await this.queue(() => this.browser.release(id))
@@ -486,6 +519,7 @@ export class Roam {
     this.memory.clear(this.state.account)
     this.state.positions = {}
     this.listening.clear()
+    this.late.clear()
     this.log('已清空当前账号的全部聊天记忆和待发回复。')
     await this.save()
   }
@@ -596,7 +630,8 @@ export class Roam {
       const prev = this.batches.get(id)
       this.cancel(id)
       const started = prev?.started ?? now
-      const text = r.media ? '【' + mediaLabels[r.media.kind] + '】' : r.text
+      const text = incoming(r)
+      const quoted = quoteKey(r)
       const input = prev ? prev.input + '\n' + text : text
       const media = [...(prev?.media ?? []), ...(r.media ? [r.media] : [])]
       if (input.length > 3000) {
@@ -609,6 +644,7 @@ export class Roam {
         firstKey: prev?.firstKey ?? r.key,
         input,
         media,
+        quotes: [...(prev?.quotes ?? []), ...(quoted ? [quoted] : [])],
         started,
         due: Math.min(started + 12000, now + this.state.settings.merge * 1000),
         anchor: r.id,
@@ -724,7 +760,10 @@ export class Roam {
       .catch((e) => {
         if (
           valid() &&
-          (e instanceof ContextOverflow || e instanceof SummaryFailure || e instanceof MediaChanged)
+          (e instanceof ContextOverflow ||
+            e instanceof SummaryFailure ||
+            e instanceof MediaChanged ||
+            e instanceof ReplyFailure)
         ) {
           this.batches.delete(id)
           this.log(e.message)
@@ -734,18 +773,36 @@ export class Roam {
         if (epoch === this.epoch && !ctrl.signal.aborted && this.alive) this.fail(e)
       })
   }
-  private async deliver(id: string, { anchor, media }: Batch, body: string, current: () => boolean) {
+  private async deliver(id: string, { anchor, media, quotes }: Batch, body: string, current: () => boolean) {
     const s = this.state
     const valid = () =>
-      current() && this.active && s.friends.some((f) => f.id === id && f.enabled && f.until <= this.clock())
-    await this.models.check(s.settings)
+      current() &&
+      s.autoReply &&
+      this.active &&
+      s.friends.some((f) => f.id === id && f.enabled && f.until <= this.clock())
+    try {
+      await this.models.check(s.settings)
+    } catch (error) {
+      if (valid()) this.waitForModel(error)
+      return
+    }
+    if (!valid()) return
     const session = await this.browser.hasSession()
     if (!valid()) return
     if (!session) return this.awaitLogin('login')
+    const prefix = s.disclosed.includes(id) ? '' : firstReplyPrefix(s.settings)
+    const text = formatReply(prefix, body)
+    const record = () => ({
+      anchor: digest(id, anchor),
+      reply: digest(s.account, id, text),
+      at: this.clock(),
+      prefixed: !!prefix,
+    })
     const prepare = async () => {
       if (!valid()) return
+      this.late.delete(id)
       this.submitting = id
-      s.pending[id] = digest(id, anchor)
+      s.pending[id] = record()
       try {
         await this.save()
       } catch (e) {
@@ -754,24 +811,15 @@ export class Roam {
       }
     }
     try {
-      const prefix = s.disclosed.includes(id) ? '' : firstReplyPrefix(s.settings)
-      const text = formatReply(prefix, body)
       let ok: string | false
       try {
-        ok = await this.browser.send(id, s.account, anchor, text, valid, prepare, media)
+        ok = await this.browser.send(id, s.account, anchor, text, valid, prepare, media, quotes)
       } catch (e) {
         if (e instanceof SendUnconfirmed || (s.pending[id] && !(e instanceof Notice))) {
-          s.pending[id] ??= digest(id, anchor)
+          s.pending[id] ??= record()
           this.submitting = undefined
-          this.listening.delete(id)
           const detail = e instanceof SendUnconfirmed ? e.message : '提交后未能确认发送结果'
-          this.log(detail + '。已暂停该好友，请在「指定好友」核对，不会重发。')
-          if (this.active && !this.hasEnabledFriend()) {
-            this.cancelWork()
-            s.autoReply = false
-            this.status('ready', '后台已连接，暂无可回复的好友。请在「指定好友」核对发送结果。')
-            await this.browser.release()
-          }
+          this.log(detail + '。将自动复查原会话，不会重发。')
           return
         }
         delete s.pending[id]
@@ -795,9 +843,64 @@ export class Roam {
       await this.save()
     }
   }
+  // Poll the original chat without another send attempt. The durable incoming
+  // cursor already covers the triggering message, even if the plugin restarted.
+  private async reconcile(id: string, rows: Bubble[]) {
+    const s = this.state
+    const pending = s.pending[id] ?? this.late.get(id)
+    if (!pending) return true
+    const legacy = typeof pending === 'string'
+    const anchor = legacy ? pending : pending.anchor
+    const index = rows.findIndex((r) => r.side === 'in' && digest(id, r.id) === anchor)
+    const outgoing = index < 0 ? [] : rows.slice(index + 1).filter((r) => r.side !== 'in')
+    const age = legacy ? Infinity : this.clock() - pending.at
+    // After the hold expires keep just the last fingerprint in memory, until
+    // the next send or outgoing bubble. A slow echo needn't trigger takeover.
+    if (!s.pending[id]) {
+      if (age >= 2 * minute || index < 0) {
+        this.late.delete(id)
+        return true
+      }
+      if (!outgoing.length) return true
+      this.late.delete(id)
+    }
+    const sent = outgoing[0]
+    if (
+      !legacy &&
+      outgoing.length === 1 &&
+      sent?.side === 'out' &&
+      !rows.slice(0, index + 1).some((r) => r.id === sent.id) &&
+      digest(s.account, id, sent.text) === pending.reply
+    ) {
+      const key = digest(s.account, id, sent.id)
+      if (!s.seen.includes(key)) {
+        if (s.positions[id]) {
+          const text =
+            pending.prefixed && sent.text.startsWith(assistantLabel)
+              ? sent.text.slice(assistantLabel.length)
+              : sent.text
+          this.memory.append(s.account, id, [{ key, who: '我', text }])
+        }
+        this.markSeen([key])
+        if (pending.prefixed && !s.disclosed.includes(id)) s.disclosed.push(id)
+        this.today().sent++
+      }
+      this.log('已自动确认迟到的发送回执，继续回复新消息。')
+    } else {
+      if (!legacy && !outgoing.length && age < receiptGrace) return false
+      if (!s.pending[id]) return true
+      if (!legacy && index >= 0 && !outgoing.length && age < 2 * minute) this.late.set(id, pending)
+      // Never count an ambiguous send as successful. Unknown outgoing messages
+      // still go through normal manual-takeover checks in observe().
+      if (legacy || index < 0) this.listening.delete(id)
+      this.log('原会话已核对，未确认的回复不重发，仅继续处理新消息。')
+    }
+    delete s.pending[id]
+    await this.save()
+    return true
+  }
   private fail(e: unknown) {
     this.cancelWork()
-    this.state.autoReply = false
     this.status('error', reason(e))
     this.log(this.note)
     void this.save().catch(() => {})
@@ -806,8 +909,9 @@ export class Roam {
     return this.queue(async () => {
       if (!this.alive) return
       const epoch = this.epoch
+      const reconnecting = this.reconnectAt > 0 && this.clock() >= this.reconnectAt
       try {
-        if (this.reconnectAt && this.clock() >= this.reconnectAt) {
+        if (reconnecting) {
           this.reconnectAt = 0
           await this.connect('background')
           return
@@ -818,7 +922,7 @@ export class Roam {
           if (!this.browser.alive()) return await this.connect('restoring')
           if (this.phase === 'manual') {
             const session = await this.browser.hasSession().catch(() => undefined)
-            if (epoch === this.epoch && session === false) await this.waitForWindowLogin()
+            if (epoch === this.epoch && session === false) this.waitForWindowLogin()
             return
           }
           const complete = await this.browser.loginComplete()
@@ -828,8 +932,6 @@ export class Roam {
         } else if (this.phase === 'unconfirmed' || this.phase === 'restoring') {
           const elapsed = this.clock() - this.checkSince
           if (elapsed > 180000) {
-            this.state.autoReply = false
-            await this.save()
             await this.browser.close()
             this.status('error', '未能从个人主页核对抖音号，已停止重试。请检查网络或打开浏览器查看「我」页面。')
             return
@@ -841,48 +943,87 @@ export class Roam {
           const session = await this.browser.hasSession()
           if (epoch !== this.epoch) return
           if (!session) return await this.awaitLogin('login')
-          if (this.phase === 'ready') return
+          if (this.phase === 'ready') {
+            if (this.state.autoReply && this.hasEnabledFriend() && this.clock() - this.checked >= 30000)
+              await this.identify(true)
+            return
+          }
           if (this.clock() - this.checked >= 60000) {
-            await this.models.check(this.state.settings)
+            try {
+              await this.models.check(this.state.settings)
+            } catch (e) {
+              if (epoch === this.epoch) this.waitForModel(e)
+              return
+            }
             if (epoch !== this.epoch) return
             await this.identify(true)
           }
           for (const f of this.state.friends) {
             if (epoch !== this.epoch) return
-            if (!this.allowed(f.id)) {
+            const pending = this.state.pending[f.id]
+            if (!this.active || !f.enabled || f.until > this.clock()) {
               this.listening.delete(f.id)
               continue
             }
             let rows: Bubble[]
             try {
-              rows = await this.browser.read(f.id, f.until > 0 || !this.listening.has(f.id))
+              rows = await this.browser.read(f.id, !!pending || f.until > 0 || !this.listening.has(f.id))
             } catch (e) {
               if (epoch !== this.epoch) return
-              if (!(e instanceof ChatLoading)) throw e
-              if (!this.allowed(f.id)) continue
+              if (!(e instanceof ChatLoading || e instanceof DraftPresent)) throw e
+              if (!this.state.friends.includes(f)) continue
               // Retry this same page on the next poll. Do not move the cursor,
               // deliver an old batch or let this chat block other friends.
               this.cancel(f.id)
-              this.listening.delete(f.id)
-              if (!this.waiting.has(f.id)) {
-                this.waiting.add(f.id)
-                this.log(e.message + '，正在自动重试。可在「指定好友」查看。')
+              if (!pending || e instanceof DraftPresent) this.listening.delete(f.id)
+              const kind = e instanceof DraftPresent ? 'draft' : 'loading'
+              if (this.waiting.get(f.id) !== kind) {
+                this.waiting.set(f.id, kind)
+                this.log(
+                  e instanceof DraftPresent
+                    ? '单聊有未发送的草稿，请先处理。仅暂停这位好友。'
+                    : e.message + '，正在自动重试。可在「指定好友」查看。',
+                )
+              }
+              // A stale local sending placeholder can outlive the server request.
+              // Reopen just this chat once, only when its verified editor is empty.
+              if (
+                e instanceof AwaitingReceipt &&
+                pending &&
+                typeof pending !== 'string' &&
+                this.clock() - pending.at >= 30000 &&
+                !this.reopened.has(pending)
+              ) {
+                this.reopened.add(pending)
+                await this.browser.release(f.id)
               }
               continue
             }
             if (epoch !== this.epoch) return
+            if (pending !== this.state.pending[f.id] || !this.state.friends.includes(f)) continue
+            if ((pending || this.late.has(f.id)) && !(await this.reconcile(f.id, rows))) continue
+            if (epoch !== this.epoch || !this.allowed(f.id)) continue
             if (this.waiting.delete(f.id)) this.log('单聊已核对，已恢复监听，不补发旧消息。')
             await this.observe(f, rows)
             const b = this.batches.get(f.id)
             if (b && !b.controller && b.due <= this.clock() && this.allowed(f.id)) this.generate(f.id, b)
           }
+          if (this.active && !this.hasEnabledFriend()) {
+            this.cancelWork()
+            this.status('ready', '自动回复已开启，正在等待添加可回复的好友。')
+            await this.browser.release()
+          }
           if (epoch === this.epoch) this.retries = 0
         }
       } catch (e) {
         if (epoch !== this.epoch) return
-        if (this.active && !(e instanceof Notice) && this.retries < 3) {
+        if (
+          (this.active || reconnecting) &&
+          this.state.autoReply &&
+          !(e instanceof Notice) &&
+          this.retries < 3
+        ) {
           this.cancelWork()
-          this.active = true
           this.reconnectAt = this.clock() + [5000, 15000, 60000][this.retries++]!
           this.status('starting', '连接中断，稍后重新连接…')
         } else this.fail(e)

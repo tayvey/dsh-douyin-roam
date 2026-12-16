@@ -57,6 +57,11 @@ export function messageTime(stamp: string) {
 }
 
 type Message = {
+  referenceInfo?: {
+    referenced_message_id: { toString(): string }
+    ref_message_type: { toString(): string }
+    referenced_message_status: number
+  }
   clientId?: string
   conversationType: number
   conversationId: string
@@ -73,9 +78,30 @@ type Message = {
   isNormalMsg: boolean
   indexInConversation: { toString(): string }
 }
+type Card = Pick<
+  Message,
+  | 'serverId'
+  | 'conversationId'
+  | 'conversationType'
+  | 'sender'
+  | 'secSender'
+  | 'isFromMe'
+  | 'type'
+  | 'clientId'
+  | 'content'
+> & {
+  currentMessage: Message
+  isRefMessage: boolean
+  visible: boolean
+  refMessageStatus: number
+  parsedContent?: { text?: unknown; itemId?: unknown; name?: unknown }
+}
+export type Quote = { original: string; side: 'in' | 'out'; text?: string } | 'unavailable'
 
 // A partially rendered IM panel must never be mistaken for a legacy or empty conversation.
 export class ChatLoading extends Notice {}
+// The IM client has not assigned an outgoing ID yet and the editor is empty.
+export class AwaitingReceipt extends ChatLoading {}
 
 // Douyin renders a virtual list, newest first. The web IM client already decoded both
 // history and push responses. Only read the object bound to this exact server ID.
@@ -113,6 +139,7 @@ export async function imSnapshot(
         return?: Fiber
         memoizedProps?: {
           message?: Message
+          refMessage?: Card
           curConversation?: { id: string; type?: number }
           opponentUserProfile?: { uid: string; sec_uid: string }
         }
@@ -148,7 +175,95 @@ export async function imSnapshot(
         stamp: string
         index: string
         media?: MediaRef
+        quote?: Quote
       }[] = []
+      // The original can have scrolled out of the virtual list. In that case the
+      // reply's own card is the only source, never a nearby bubble or the root of a thread.
+      const mounted = new Map(
+        nodes.map((node) => [node.dataset.messageServerId, fiberOf(node)?.return?.memoizedProps?.message]),
+      )
+      const normal = (m: Message) =>
+        m.isStrangerMessage === false && m.serverStatus === 0 && m.isNormalMsg && !m.isRecalled
+      const decode = (
+        m: Message | Card,
+        message: string,
+        incoming: boolean,
+      ): { text?: string; media?: MediaRef } => {
+        if (incoming) {
+          if (m.type === 17) return { media: { kind: 'audio', message } }
+          if (m.type === 27) return { media: { kind: 'image', message } }
+          if (m.type === 30)
+            return {
+              media: {
+                kind: 'video',
+                message,
+                client: typeof m.clientId === 'string' ? m.clientId : undefined,
+              },
+            }
+        }
+        if (m.type !== 7 && !(incoming && (m.type === 8 || m.type === 150))) return {}
+        try {
+          if (typeof m.content !== 'string' || m.content.length > 65536) return {}
+          const body = ('isRefMessage' in m && m.parsedContent) || JSON.parse(m.content)
+          if (m.type === 7 && typeof body?.text === 'string') return { text: body.text.trim() }
+          if (m.type === 8 && typeof body?.itemId === 'string' && /^\d{6,22}$/.test(body.itemId))
+            return { media: { kind: 'share', message, item: body.itemId } }
+          if (m.type === 150 && typeof body?.name === 'string') {
+            if (/\.(?:mp3|wav|m4a|aac|flac|ogg|opus|amr)$/i.test(body.name))
+              return { media: { kind: 'audio', message } }
+            if (/\.(?:jpe?g|png|webp|gif|avif|heic|mp4|webm|mov|m4v|mkv|avi)$/i.test(body.name))
+              return { media: { kind: 'file', message } }
+          }
+        } catch {}
+        return {}
+      }
+      const quoted = (node: Element, m: Message): { quote: Quote; media?: MediaRef } | undefined => {
+        const info = m.referenceInfo
+        const original = info?.referenced_message_id?.toString()
+        const boxes = node.querySelectorAll('.MessageBoxRefContainerrefContainer')
+        if ((!original || original === '0') && !boxes.length) return
+        const missing = { quote: 'unavailable' as const }
+        if (
+          info?.referenced_message_status !== 0 ||
+          !original ||
+          !/^[1-9]\d{0,19}$/.test(original) ||
+          original === m.serverId
+        )
+          return missing
+        if (boxes.length !== 1 || !visible(boxes[0]!)) return missing
+        const card = fiberOf(boxes[0]!)?.return?.memoizedProps?.refMessage
+        if (
+          !card ||
+          card.serverId !== original ||
+          String(card.type) !== info.ref_message_type?.toString() ||
+          card.visible !== true ||
+          card.isRefMessage !== true ||
+          card.refMessageStatus !== 0 ||
+          card.conversationType !== 1 ||
+          card.conversationId !== selected ||
+          card.currentMessage?.serverId !== m.serverId ||
+          card.currentMessage.conversationId !== selected ||
+          typeof card.isFromMe !== 'boolean' ||
+          card.sender !== (card.isFromMe ? owner : peer.uid) ||
+          (!card.isFromMe && card.secSender !== peer.id)
+        )
+          return missing
+        const source = mounted.get(original)
+        if (
+          source &&
+          (!normal(source) ||
+            source.type !== card.type ||
+            source.sender !== card.sender ||
+            source.conversationId !== selected ||
+            !/^\d{1,20}$/.test(source.indexInConversation?.toString()) ||
+            BigInt(source.indexInConversation.toString()) >= BigInt(m.indexInConversation.toString()))
+        )
+          return missing
+        const { text, media } = decode(card, m.serverId, true)
+        if (!text && !media) return missing
+        const side = card.isFromMe ? 'out' : 'in'
+        return { quote: { original, side, text }, media: media && { ...media, quoted: original } }
+      }
       const seen = new Set<string>()
       const temporary = (value?: string) => value == null || value === '' || value === '0'
       let sending = false
@@ -185,44 +300,15 @@ export async function imSnapshot(
         }
         if (!index || !/^\d{1,20}$/.test(index)) return null
         const stamp = msg.createdAt instanceof Date ? msg.createdAt.getTime() : NaN
-        let text = ''
-        let media: MediaRef | undefined
-        // A mutual friend's history can still contain stranger-marked messages.
-        // Keep their verified position for deduplication and send checks, never their content.
-        if (msg.isStrangerMessage === false && msg.serverStatus === 0 && msg.isNormalMsg && !msg.isRecalled) {
-          const message = msg.serverId
-          if (!msg.isFromMe && msg.type === 17) media = { kind: 'audio', message }
-          else if (!msg.isFromMe && msg.type === 27) media = { kind: 'image', message }
-          else if (!msg.isFromMe && msg.type === 30)
-            media = {
-              kind: 'video',
-              message,
-              client: typeof msg.clientId === 'string' ? msg.clientId : undefined,
-            }
-          else if (
-            (msg.type === 7 || (!msg.isFromMe && (msg.type === 8 || msg.type === 150))) &&
-            typeof msg.content === 'string' &&
-            msg.content.length <= 65536
-          ) {
-            try {
-              const body = JSON.parse(msg.content)
-              if (msg.type === 7 && typeof body?.text === 'string') text = body.text.trim()
-              if (msg.type === 8 && typeof body?.itemId === 'string' && /^\d{6,22}$/.test(body.itemId))
-                media = { kind: 'share', message, item: body.itemId }
-              if (msg.type === 150 && typeof body?.name === 'string') {
-                if (/\.(?:mp3|wav|m4a|aac|flac|ogg|opus|amr)$/i.test(body.name))
-                  media = { kind: 'audio', message }
-                else if (/\.(?:jpe?g|png|webp|gif|avif|heic|mp4|webm|mov|m4v|mkv|avi)$/i.test(body.name))
-                  media = { kind: 'file', message }
-              }
-            } catch {}
-          }
-        }
+        // A stranger-marked or recalled row contributes only its position.
+        const { text = '', media } = normal(msg) ? decode(msg, msg.serverId, !msg.isFromMe) : {}
+        const reference = text && !msg.isFromMe ? quoted(node, msg) : undefined
         rows.push({
           raw: msg.serverId,
           side: msg.isFromMe ? 'out' : 'in',
           text,
-          media,
+          media: reference?.media ?? media,
+          quote: reference?.quote,
           stamp:
             Number.isSafeInteger(stamp) && stamp >= 1e12 && stamp <= Date.now() + 60000
               ? String(stamp)
@@ -235,26 +321,28 @@ export async function imSnapshot(
           index,
         })
       }
-      if (sending) return 'sending'
+      const draft = editor.innerText.replace(/[\u200b\ufeff]/g, '').trim()
+      if (sending) return draft ? 'sendingWithDraft' : 'sending'
       rows.sort((a, b) => Number(BigInt(a.index) - BigInt(b.index)))
       if (rows.some((r, i) => i > 0 && r.index === rows[i - 1]!.index)) return null
-      const draft = editor.innerText.replace(/[\u200b\ufeff]/g, '').trim()
       return { rows: catchUp ? rows : rows.slice(-60), draft, empty: false }
     },
     { peer: { id: peer.id, uid: peer.uid }, owner, catchUp, origin },
   )
   if (result === 'profile') throw new ChatLoading('单聊好友资料尚未加载完整')
   if (result === 'messages') throw new ChatLoading('单聊消息列表尚未显示')
-  if (result === 'sending') throw new ChatLoading('单聊消息正在等待服务器确认')
+  if (result === 'sending') throw new AwaitingReceipt('单聊消息正在等待服务器确认')
+  if (result === 'sendingWithDraft') throw new ChatLoading('单聊消息正在等待服务器确认，已保留输入内容')
   if (result === null) throw new Notice('无法可靠确认单聊对象或消息列表，已暂停。请打开浏览器核对页面。')
   if (!result) return
   return {
     ...result,
-    rows: result.rows.map(({ raw, side, text, stamp, media }) => ({
+    rows: result.rows.map(({ raw, side, text, stamp, media, quote }) => ({
       raw,
       side,
       text,
       media,
+      quote,
       time: messageTime(stamp),
     })),
   }

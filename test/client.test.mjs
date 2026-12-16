@@ -15,10 +15,12 @@ async function renderSettings(
     github = () => new Response(null, { status: 404 }),
     manager,
     phase = 'stopped',
+    autoReply = phase === 'running',
     settings = defaults,
     vision,
     friends = [],
     waiting = [],
+    withDraft = [],
     uncertain = [],
     logs = [],
     note = '',
@@ -45,13 +47,14 @@ async function renderSettings(
     phase,
     settings,
     roaming: phase !== 'stopped',
-    autoReply: phase === 'running',
+    autoReply,
     resumeAfterTakeover: false,
     note,
     revision: 0,
     account,
     friends,
     waiting,
+    withDraft,
     logs,
     stats: initial().stats,
     uncertain,
@@ -124,8 +127,6 @@ async function renderSettings(
       state.phase = 'stopped'
     }
     if (data.op === 'configure') {
-      state.autoReply = false
-      state.resumeAfterTakeover = false
       state.revision++
       state.settings = data.settings
     }
@@ -228,7 +229,7 @@ test('a slow chat keeps the reply switch on and identifies the waiting friend wi
   )
 })
 
-test('the reply tab directs a held friend to review without stopping other chats or restarting the switch', async (t) => {
+test('pending receipts are checked automatically without a manual confirmation button', async (t) => {
   const { tab, click, ops } = await renderSettings(t, {
     phase: 'running',
     account: '示例账号',
@@ -241,13 +242,28 @@ test('the reply tab directs a held friend to review without stopping other chats
   await click('查看指定好友')
   const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
   assert.doesNotMatch(rows[0].textContent, /核对发送/)
-  assert.match(rows[1].textContent, /请先在抖音核对发送结果/)
-  await click('已核对，恢复后续新消息')
-  assert.deepEqual(ops.at(-1), { op: 'friend', id: 'friend-b', action: 'resolveResume' })
+  assert.match(rows[1].textContent, /正在自动复查发送结果.*不会重发/)
+  assert.doesNotMatch(rows[1].textContent, /已核对，恢复|我已核对/)
   assert.equal(
     ops.some((op) => ['pause', 'stop', 'start', 'connect'].includes(op.op)),
     false,
   )
+})
+
+test('a draft shows which friend needs attention while leaving the switch on', async (t) => {
+  const { tab, click } = await renderSettings(t, {
+    phase: 'running',
+    account: '示例账号',
+    friends: [{ id: 'friend-a', name: '测试', enabled: true, until: 0 }],
+    withDraft: ['friend-a'],
+    uncertain: ['friend-a'],
+  })
+  const reply = await tab('自动回复')
+  assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
+  assert.match(reply.textContent, /草稿，处理后自动复查/)
+  assert.doesNotMatch(reply.textContent, /正在自动复查/)
+  await click('查看指定好友')
+  assert.match(document.body.textContent, /测试.*草稿清空后自动复查/)
 })
 
 test('the reply tab shows the actual interruption reason instead of asking a signed-in user to log in', async (t) => {
@@ -732,7 +748,7 @@ for (const phase of ['stopped', 'ready', 'running', 'unconfirmed', 'error']) {
   })
 }
 
-test('takeover explains restoring automatic replies until new settings are saved', async (t) => {
+test('saving settings during takeover preserves the chosen reply switch', async (t) => {
   const { button, click, select, tab } = await renderSettings(t, { account: '原账号', phase: 'running' })
   const hint = document.getElementById(button('人工接管').getAttribute('aria-describedby'))
   assert.equal(button('人工接管').hasAttribute('title'), false)
@@ -749,9 +765,9 @@ test('takeover explains restoring automatic replies until new settings are saved
   assert.ok(button('恢复后台'))
   await tab('运行配置')
   await select('账号角色', 'assistant')
-  assert.match(document.body.textContent, /保存后将取消本次自动恢复/)
+  assert.match(document.body.textContent, /保存后保留自动回复开关/)
   await click('保存设置')
-  assert.match((await tab('账号登录')).textContent, /AI 回复保持暂停/)
+  assert.match((await tab('账号登录')).textContent, /恢复自动回复/)
 })
 
 test('a saved account can reconnect silently or open a persistent manual window', async (t) => {
@@ -1413,4 +1429,18 @@ test('reply and memory disclosures stay visible as small print before and after 
     assert.match(text, /直接发送回复.*聊天记忆相互独立.*暂停期间的对话.*所选模型提供方/)
     assert.match(text, /DSH.*摘要模型提供方.*压缩.*明文保存在本机.*手动清空/)
   }
+})
+
+test('the saved switch stays on and can be turned off while waiting for a model or new friend', async (t) => {
+  const note = '自动回复已开启，正在等待添加可回复的好友。'
+  const { tab, ops } = await renderSettings(t, { phase: 'ready', autoReply: true, account: '原账号', note })
+  assert.equal(document.querySelector('header .tag').textContent, '自动回复待恢复')
+  const reply = await tab('自动回复')
+  const button = reply.querySelector('[role=switch]')
+  assert.equal(button.getAttribute('aria-checked'), 'true')
+  assert.equal(button.disabled, false)
+  assert.ok(reply.textContent.includes(note))
+  await act(async () => button.click())
+  assert.equal(ops.at(-1).op, 'pause')
+  assert.equal(button.getAttribute('aria-checked'), 'false')
 })

@@ -1,6 +1,6 @@
 import { summaryRequest, SummaryFailure } from './compaction.js'
 import type { ChatMemory } from './memory.js'
-import { mediaFeedback, unavailable, withoutFrames, type MediaPart } from './media.js'
+import { MediaFailure, mediaFeedback, unavailable, withoutFrames, type MediaPart } from './media.js'
 import {
   ContextOverflow,
   estimateTokens,
@@ -10,6 +10,13 @@ import {
   type Usage,
 } from './model.js'
 import type { Settings } from './shared.js'
+import { Notice } from './state.js'
+
+export class ReplyFailure extends Notice {
+  constructor() {
+    super('本轮模型调用失败，已跳过这条回复。收到新消息后会继续尝试。')
+  }
+}
 
 function overhead({ system, data }: { system: string; data: object }) {
   return estimateTokens(system) + estimateTokens(JSON.stringify(data)) + 64
@@ -93,7 +100,12 @@ export async function replyWithMemory(
           return { action: 'reply', text: mediaFeedback(visuals) }
         return result
       } catch (e) {
-        if (!(e instanceof ContextOverflow) || retried || !chunk.tokens) throw e
+        signal.throwIfAborted()
+        if (!(e instanceof ContextOverflow)) {
+          if (e instanceof MediaFailure) throw e
+          throw new ReplyFailure()
+        }
+        if (retried || !chunk.tokens) throw e
         // The provider rejected the estimate. Replan once from the last saved summary.
         retried = true
         budget = replyBase(summary) + Math.floor(chunk.tokens * 0.65)

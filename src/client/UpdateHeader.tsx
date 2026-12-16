@@ -78,12 +78,13 @@ interface HeaderProps {
   updates: Updates
   state: UpdateState
   phase: Phase
+  autoReply: boolean
   busy: boolean
   changed: boolean
   stop: () => Promise<boolean>
 }
 
-export function UpdateHeader({ updates, state, phase, busy, changed, stop }: HeaderProps) {
+export function UpdateHeader({ updates, state, phase, autoReply, busy, changed, stop }: HeaderProps) {
   const [copyStatus, setCopyStatus] = React.useState('')
   const checking = state.phase === 'checking' || state.phase === 'installing'
   React.useEffect(() => {
@@ -113,7 +114,7 @@ export function UpdateHeader({ updates, state, phase, busy, changed, stop }: Hea
             'tag ' + (phase === 'running' ? 'success' : ['verify', 'error'].includes(phase) ? 'danger' : '')
           }
         >
-          {states[phase]}
+          {phase === 'ready' && autoReply ? '自动回复待恢复' : states[phase]}
         </span>
         <button type="button" disabled={checking} onClick={check}>
           检查更新

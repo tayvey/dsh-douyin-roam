@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { latest } from '../lib/browser.js'
+import { latest, quoteKey } from '../lib/browser.js'
 
 // Synthetic WebP and WebM, recorded and decoded entirely by the offline browser.
 export async function checkMedia(channel, page, uid, account) {
@@ -131,6 +131,97 @@ export async function checkMedia(channel, page, uid, account) {
   assert.equal(share.kind, 'video')
   assert.deepEqual(await colors(share), [0, 1, 2])
   assert.equal(context.pages().length, count)
+  // The virtual list need not contain the original. Use the quotation's own
+  // player and thumbnail, never the avatar or the adjacent unquoted message.
+  const quote = async (type) => {
+    await page.evaluate((type) => {
+      window.add(++window.i, '我给你发的这个你看了没有', false)
+      const row = document.querySelector('[data-message-server-id]')
+      const m = row.__reactFiber$mock.return.memoizedProps.message
+      const original = String(9100000000000000000n + BigInt(window.i))
+      m.referenceInfo = {
+        referenced_message_id: { toString: () => original },
+        ref_message_type: { toString: () => String(type) },
+        referenced_message_status: 0,
+      }
+      const refMessage = {
+        ...m,
+        serverId: original,
+        type,
+        refMessageStatus: 0,
+        isRefMessage: true,
+        visible: true,
+        currentMessage: { serverId: m.serverId, conversationId: m.conversationId },
+        clientId: 'reference-video',
+        parsedContent: { itemId: '123456789123456789', text: '被引用的文字' },
+      }
+      const box = document.createElement('div')
+      box.className = 'MessageBoxRefContainerrefContainer'
+      box.__reactFiber$mock = { return: { memoizedProps: { refMessage } } }
+      const name = type === 27 ? 'Image' : type === 30 ? 'Video' : 'ShareAweme'
+      box.innerHTML =
+        '<div class="MessageItem' +
+        name +
+        'refPreview"><img class="commonMyImageimgReal MessageItem' +
+        name +
+        'refImage"><img class="commonMyImageimgReal" src="data:,"></div>'
+      box.querySelector('img').src = window.photo
+      if (type === 30)
+        box.firstChild.onclick = () => {
+          const preview = document.createElement('div')
+          preview.className = 'commonFavoriteMediaPreviewpreview'
+          preview.dataset.previewId = refMessage.clientId
+          preview.innerHTML =
+            '<video muted></video><button class="commonFavoriteMediaPreviewclose">关闭</button>'
+          preview.querySelector('button').onclick = () => preview.remove()
+          document.body.prepend(preview)
+          const v = preview.querySelector('video')
+          v.src = window.movie
+          v.onloadedmetadata = () => {
+            if (!Number.isFinite(v.duration)) v.currentTime = 100
+          }
+        }
+      if (type === 27) setTimeout(() => row.append(box), 120)
+      else row.append(box)
+    }, type)
+    const row = (await channel.read(uid)).at(-1)
+    assert.equal(row.quote.side, 'in')
+    assert.equal(row.text, '我给你发的这个你看了没有')
+    return row
+  }
+  for (const type of [27, 30, 8]) {
+    const row = await quote(type)
+    const part = await channel.media(uid, row.media, row.id, new AbortController().signal)
+    assert.deepEqual(await colors(part), type === 27 ? [0] : [0, 1, 2])
+    assert.equal(context.pages().length, count)
+    assert.equal(await page.locator('.commonFavoriteMediaPreviewpreview').count(), 0)
+  }
+  const quotedText = await quote(7)
+  assert.equal(quotedText.quote.text, '被引用的文字')
+  const clicksBefore = await page.evaluate(() => window.clicks)
+  assert.equal(
+    await channel.send(
+      uid,
+      account,
+      quotedText.id,
+      '不会发出',
+      () => true,
+      async () => {
+        await page.evaluate(() => {
+          document.querySelector(
+            '[data-message-server-id]',
+          ).__reactFiber$mock.return.memoizedProps.message.referenceInfo.referenced_message_status = 1
+        })
+      },
+      [],
+      [quoteKey(quotedText)],
+    ),
+    false,
+  )
+  assert.equal(await page.evaluate(() => window.clicks), clicksBefore)
+  assert.equal(latest(await channel.read(uid)), quotedText.id)
+  assert.equal((await page.locator('[contenteditable]').innerText()).trim(), '')
+  console.log('Passed quoted photo, direct and shared video extraction and withdrawn text checks.')
   const posterUrl = 'https://offline.douyinpic.com/example.webp'
   const webp = Buffer.from((await page.evaluate(() => window.photo)).split(',')[1], 'base64')
   await context.route(posterUrl, (route) =>

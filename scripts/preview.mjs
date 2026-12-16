@@ -51,8 +51,6 @@ window.fetch=async(url,init)=>{
   }
   if(body.op==='configure'){
     body.settings.aiName=body.settings.aiName.trim()
-    state.autoReply=false
-    if(state.phase==='running'){state.phase='ready';state.note='已暂停，设置已保存。'}
     state.settings=body.settings;state.revision++
   }
   if(body.op==='start'){
@@ -79,12 +77,12 @@ window.fetch=async(url,init)=>{
   if(body.op==='mutuals')return json({items:mutuals,partial:false})
   if(body.op==='addFriends')for(const f of mutuals){
     if(body.ids.includes(f.id)&&!state.friends.some(v=>v.id===f.id))state.friends.push({...f,enabled:true,until:0})
+    if(state.autoReply&&state.friends.length&&state.phase==='ready')state.phase='running'
   }
   if(body.op==='friend'&&body.action==='remove'){
     state.friends=state.friends.filter(f=>f.id!==body.id)
     if(!state.friends.length){
-      state.autoReply=false
-      if(state.phase==='running')state.phase='ready'
+      if(state.phase==='running'){state.phase='ready';state.note='自动回复已开启，正在等待添加可回复的好友。'}
     }
   }
   if(['manual','logout','forgetAll'].includes(body.op)||body.action==='forget')return Response.json({error:'此操作仅在安装插件后可用。'},{status:400})

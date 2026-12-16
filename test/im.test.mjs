@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { JSDOM } from 'jsdom'
-import { ChatLoading, webProfile, imSnapshot } from '../lib/im.js'
+import { AwaitingReceipt, ChatLoading, webProfile, imSnapshot } from '../lib/im.js'
 import { receipt } from '../lib/browser.js'
 import { Notice } from '../lib/state.js'
 
@@ -204,12 +204,15 @@ test('an unverified recipient, group, ambiguous ID or sender cannot use the fall
 })
 
 test('outgoing placeholders wait for confirmed metadata and cannot hide identity conflicts', async (t) => {
-  const { add, read } = fixture(t)
+  const { add, read, editor } = fixture(t)
   const { message: incoming } = add(1)
   const { row, message } = add(2, { isFromMe: true, sender: owner, secSender: 'self' })
   const original = { ...message }
   message.serverId = row.dataset.messageServerId = '0'
-  await assert.rejects(read(), ChatLoading)
+  await assert.rejects(read(), AwaitingReceipt)
+  editor.innerText = '留下的草稿'
+  await assert.rejects(read(), (e) => e instanceof ChatLoading && !(e instanceof AwaitingReceipt))
+  editor.innerText = ''
   incoming.sender = owner
   const unsafe = (e) => e instanceof Notice && !(e instanceof ChatLoading)
   await assert.rejects(read(), unsafe)
@@ -363,4 +366,134 @@ test('use the API timestamp before the bubble metadata and never parse dates in 
   assert.equal((await read()).rows[0].time, 1600000000000)
   delete row.dataset.timestamp
   assert.equal((await read()).rows[0].time, undefined)
+})
+
+test('normal messages may omit the recall flag and carry empty reference metadata', async (t) => {
+  const { add, read } = fixture(t)
+  add(1, { isRecalled: undefined, referenceInfo: {} })
+  add(2, { referenceInfo: { referenced_message_id: '0' } })
+  const { rows } = await read()
+  assert.deepEqual(
+    Array.from(rows, (r) => [r.text, r.quote]),
+    [
+      ['消息1', undefined],
+      ['消息2', undefined],
+    ],
+  )
+})
+
+function attachQuote(current, source) {
+  const { row, message } = current
+  const info = (message.referenceInfo = {
+    referenced_message_id: { toString: () => source.serverId },
+    referenced_message_status: 0,
+    ref_message_type: { toString: () => String(source.type) },
+    root_message_id: '1',
+    hint: '不要使用未验证的提示',
+  })
+  const box = row.ownerDocument.createElement('div')
+  box.className = 'MessageBoxRefContainerrefContainer'
+  const card = {
+    ...source,
+    refMessageStatus: 0,
+    visible: true,
+    isRefMessage: true,
+    currentMessage: { serverId: message.serverId, conversationId: thread },
+  }
+  box.__reactFiber$offline = { return: { memoizedProps: { refMessage: card } } }
+  row.append(box)
+  return { box, card, info }
+}
+
+test('a quote preserves the new question, resolves both authors and never follows a nested quote', async (t) => {
+  const { add, read } = fixture(t)
+  for (const [i, isFromMe] of [true, false].entries()) {
+    const original = add(2 * i + 1, isFromMe ? { isFromMe, sender: owner, secSender: 'self' } : {})
+    const reply = add(2 * i + 2)
+    const { card } = attachQuote(reply, original.message)
+    card.parsedContent = { text: '旧文字' }
+    const row = (await read()).rows.at(-1)
+    assert.equal(row.text, '消息' + (2 * i + 2))
+    assert.equal(row.quote.side, isFromMe ? 'out' : 'in')
+    assert.equal(row.quote.text, '旧文字')
+    assert.equal(row.quote.original, original.message.serverId)
+    original.row.remove()
+    assert.equal((await read()).rows.at(-1).quote.text, '旧文字')
+  }
+  const response = await read()
+  assert.doesNotMatch(JSON.stringify(response), /未验证|忽略引用|不使用页面文字/)
+})
+
+test('quoted picture, share, direct video, voice and file use the correct reply card without the original row', async (t) => {
+  const { add, read } = fixture(t)
+  for (const [i, [type, kind]] of [
+    [27, 'image'],
+    [30, 'video'],
+    [8, 'share'],
+    [17, 'audio'],
+    [150, 'file'],
+  ].entries()) {
+    const source = add(i * 2 + 1, {
+      type,
+      content: JSON.stringify({ name: 'private.webp', itemId: '123456789', url: 'https://private' }),
+    })
+    source.row.remove()
+    const reply = add(i * 2 + 2)
+    const { card } = attachQuote(reply, source.message)
+    card.clientId = 'clip'
+    if (type === 17)
+      Object.defineProperty(card, 'content', {
+        get() {
+          assert.fail('voice content')
+        },
+      })
+    const row = (await read()).rows.at(-1)
+    assert.equal(row.media.kind, kind)
+    assert.equal(row.media.message, reply.message.serverId)
+    assert.equal(row.media.quoted, source.message.serverId)
+    assert.equal(row.text, '消息' + (i * 2 + 2))
+    if (type === 30) assert.equal(row.media.client, 'clip')
+    if (type === 8) assert.equal(row.media.item, '123456789')
+    assert.doesNotMatch(JSON.stringify(row), /private|https|webp/)
+  }
+})
+
+test('a withdrawn, foreign, mismatched or stranger reference cannot supply text or images', async (t) => {
+  const { add, read } = fixture(t)
+  const source = add(1, { type: 27 })
+  const reply = add(2)
+  const { box, card, info } = attachQuote(reply, source.message)
+  assert.equal((await read()).rows[1].media.kind, 'image')
+  for (const [object, field, value] of [
+    [card, 'conversationId', 'other'],
+    [card, 'conversationType', 2],
+    [card, 'refMessageStatus', 1],
+    [card, 'type', 30],
+    [card, 'sender', owner],
+    [card, 'secSender', 'someone'],
+    [card, 'isRefMessage', false],
+    [card, 'visible', false],
+    [card, 'currentMessage', source.message],
+    [card, 'serverId', '123'],
+    [info, 'referenced_message_status', 1],
+    [info, 'referenced_message_id', '42'],
+    [source.message, 'isRecalled', true],
+    [source.message, 'isStrangerMessage', true],
+    [source.message, 'serverStatus', 1],
+    [source.message, 'indexInConversation', '9999999999999999999'],
+  ]) {
+    const original = object[field]
+    object[field] = value
+    const row = (await read()).rows.find((r) => r.raw === reply.message.serverId)
+    assert.equal(row.quote, 'unavailable', field)
+    assert.equal(row.media, undefined)
+    assert.equal(row.text, '消息2')
+    object[field] = original
+  }
+  box.remove()
+  assert.equal((await read()).rows.at(-1).quote, 'unavailable')
+  reply.message.isRecalled = true
+  const recalled = (await read()).rows.at(-1)
+  assert.equal(recalled.quote, undefined)
+  assert.equal(recalled.text, '')
 })
