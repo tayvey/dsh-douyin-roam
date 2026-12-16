@@ -1,4 +1,4 @@
-import type { Bubble, Channel } from './browser.js'
+import { SendSkipped, SendUnconfirmed, type Bubble, type Channel } from './browser.js'
 import { cleanBrowserChoice, resolveBrowser } from './browser-choice.js'
 import { replyWithMemory } from './context.js'
 import { SummaryFailure } from './compaction.js'
@@ -39,6 +39,7 @@ export class Roam {
   private logs: View['logs'] = []
   private listening = new Set<string>()
   private waiting = new Set<string>()
+  private submitting?: string
   private batches = new Map<string, Batch>()
   private writes = Promise.resolve()
   private jobs = Promise.resolve()
@@ -83,7 +84,7 @@ export class Roam {
       stats: this.today(),
       checked: this.checked,
       logs: this.logs,
-      uncertain: Object.keys(s.pending),
+      uncertain: Object.keys(s.pending).filter((id) => id !== this.submitting),
       waiting: [...this.waiting],
     })
   }
@@ -258,7 +259,7 @@ export class Roam {
     })
   }
   private hasEnabledFriend() {
-    return this.state.friends.some((f) => f.enabled && !this.state.pending[f.id])
+    return this.state.friends.some((f) => f.enabled && (!this.state.pending[f.id] || f.id === this.submitting))
   }
   private assertConfigured() {
     if (!this.state.account) throw new Notice('请先在专用浏览器中登录并确认账号。')
@@ -426,23 +427,28 @@ export class Roam {
       await this.save()
     })
   }
-  async friend(id: string, action: 'resume' | 'forget' | 'remove' | 'resolve') {
+  async friend(id: string, action: 'resume' | 'forget' | 'remove' | 'resolve' | 'resolveResume') {
     const f = this.state.friends.find((f) => f.id === id)
     if (!f) throw new Notice('好友不存在。')
+    if (this.submitting === id && action !== 'forget') throw new Notice('正在发送，请稍后再操作。')
     if (action === 'remove' && this.state.pending[id]) throw new Notice('请先核对未确认的发送。')
     if (action === 'resume' && (!f.enabled || !f.until || this.state.pending[id]))
       throw new Notice('仅可提前结束本人接管。')
-    if (action === 'resolve' && !this.state.pending[id]) throw new Notice('没有待核对的发送。')
+    const resolving = action === 'resolve' || action === 'resolveResume'
+    if (resolving && !this.state.pending[id]) throw new Notice('没有待核对的发送。')
     this.cancel(id)
     this.listening.delete(id)
     this.waiting.delete(id)
     if (action === 'forget') this.memory.clear(this.state.account, id)
     // Re-adding resumes saved context but never imports messages from outside the list.
     if (action === 'forget' || action === 'remove') delete this.state.positions[id]
-    if (action === 'resolve') {
+    if (resolving) {
       delete this.state.pending[id]
-      f.enabled = false
-      f.until = 0
+      // Older clients only confirm the outcome. Resuming new messages requires an explicit choice.
+      if (action === 'resolve') {
+        f.enabled = false
+        f.until = 0
+      }
     }
     if (action === 'remove') {
       this.state.friends = this.state.friends.filter((v) => v.id !== id)
@@ -631,17 +637,45 @@ export class Roam {
     const session = await this.browser.hasSession()
     if (!valid()) return
     if (!session) return this.awaitLogin('login')
-    s.pending[id] = digest(id, anchor)
-    await this.save()
+    const prepare = async () => {
+      if (!valid()) return
+      this.submitting = id
+      s.pending[id] = digest(id, anchor)
+      try {
+        await this.save()
+      } catch (e) {
+        delete s.pending[id]
+        throw e
+      }
+    }
     try {
       const prefix = s.disclosed.includes(id) ? '' : firstReplyPrefix(s.settings)
       const text = formatReply(prefix, body)
-      const ok =
-        valid() &&
-        (await this.browser.send(id, s.account, anchor, text, valid).catch(() => {
-          this.log('发送结果不明，暂停该好友，请人工核对。')
-          throw new Notice('未确认发送结果，已停止该会话，不会重发。')
-        }))
+      let ok: string | false
+      try {
+        ok = await this.browser.send(id, s.account, anchor, text, valid, prepare)
+      } catch (e) {
+        if (e instanceof SendUnconfirmed || (s.pending[id] && !(e instanceof Notice))) {
+          s.pending[id] ??= digest(id, anchor)
+          this.submitting = undefined
+          this.listening.delete(id)
+          const detail = e instanceof SendUnconfirmed ? e.message : '提交后未能确认发送结果'
+          this.log(detail + '。已暂停该好友，请在「指定好友」核对，不会重发。')
+          if (this.active && !this.hasEnabledFriend()) {
+            this.cancelWork()
+            s.autoReply = false
+            this.status('ready', '后台已连接，暂无可回复的好友。请在「指定好友」核对发送结果。')
+            await this.browser.release()
+          }
+          return
+        }
+        delete s.pending[id]
+        if (e instanceof Notice && !(e instanceof SendSkipped || e instanceof ChatLoading))
+          throw new Notice('发送前核对失败，本轮未发送。' + e.message)
+        const detail = e instanceof Notice ? e.message : '浏览器操作失败'
+        this.log('发送前' + detail + '，本轮未发送。')
+        return
+      }
       delete s.pending[id]
       if (ok) {
         const key = digest(s.account, id, ok)
@@ -652,6 +686,7 @@ export class Roam {
         if (current()) this.memory.append(s.account, id, [{ key, who: '我', text: body }])
       } else this.log('会话或状态发生变化，已取消旧回复。')
     } finally {
+      this.submitting = undefined
       await this.save()
     }
   }

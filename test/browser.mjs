@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { chromium } from 'playwright-core'
-import { DouyinBrowser, latest, browserPath } from '../lib/browser.js'
+import { DouyinBrowser, latest, browserPath, SendSkipped, SendUnconfirmed } from '../lib/browser.js'
 import { Roam } from '../lib/engine.js'
 import { ChatMemory } from '../lib/memory.js'
 import { initial } from '../lib/state.js'
@@ -94,8 +94,25 @@ try {
   assert.equal(rows[0].text, '你好')
   assert.equal(rows[0].side, 'in')
   chatPage = context.pages().find((p) => p.url().endsWith(uid))
-  assert.equal(await channel.send(uid, me.id, 'old', '旧草稿', () => true), false)
-  const receipt = await channel.send(uid, me.id, latest(rows), '本地回复', () => true)
+  assert.equal(
+    await channel.send(
+      uid,
+      me.id,
+      'old',
+      '旧草稿',
+      () => true,
+      async () => {},
+    ),
+    false,
+  )
+  const receipt = await channel.send(
+    uid,
+    me.id,
+    latest(rows),
+    '本地回复',
+    () => true,
+    async () => {},
+  )
   const after = await channel.read(uid)
   assert.equal(receipt, latest(after))
   assert.equal(after.at(-1).text, '本地回复')
@@ -107,7 +124,17 @@ try {
     if ((await editor.innerText()) === '取消这条') await context.clearCookies()
     return hasSession()
   }
-  assert.equal(await channel.send(uid, me.id, receipt, '取消这条', () => true), false)
+  assert.equal(
+    await channel.send(
+      uid,
+      me.id,
+      receipt,
+      '取消这条',
+      () => true,
+      async () => {},
+    ),
+    false,
+  )
   delete channel.hasSession
   assert.equal(await channel.hasSession(), false)
   assert.equal((await editor.innerText()).trim(), '')
@@ -159,7 +186,14 @@ try {
   group = false
   account = 'different'
   await assert.rejects(
-    channel.send(uid, me.id, latest(rows), '拒绝', () => true),
+    channel.send(
+      uid,
+      me.id,
+      latest(rows),
+      '拒绝',
+      () => true,
+      async () => {},
+    ),
     /身份/,
   )
   account = 'captcha'
@@ -579,7 +613,14 @@ try {
       ['in', '新来信', 1700000000002],
     ],
   )
-  const confirmed = await channel.send(uid, me.id, latest(current), '测试回执', () => true)
+  const confirmed = await channel.send(
+    uid,
+    me.id,
+    latest(current),
+    '测试回执',
+    () => true,
+    async () => {},
+  )
   assert.ok(confirmed)
   assert.equal(latest(await channel.read(uid)), confirmed)
   // Even a filtered message must invalidate a reply prepared against an earlier position.
@@ -588,11 +629,85 @@ try {
   const skipped = await channel.read(uid)
   assert.equal(skipped.at(-1).text, '')
   assert.notEqual(latest(skipped), confirmed)
-  assert.equal(await channel.send(uid, me.id, confirmed, '已过期', () => true), false)
+  assert.equal(
+    await channel.send(
+      uid,
+      me.id,
+      confirmed,
+      '已过期',
+      () => true,
+      async () => {},
+    ),
+    false,
+  )
   assert.equal(latest(await channel.read(uid)), latest(skipped))
+  // The second send temporarily has no server ID. The friend replies before our next poll.
+  await modern.evaluate(() => {
+    window.add(5, '第二次来信', false)
+    window.clicks = 0
+    const panel = document.querySelector('section')
+    const box = panel.querySelector('[contenteditable]')
+    panel.querySelector('button').onclick = () => {
+      window.clicks++
+      window.add(6, box.innerText, true)
+      box.innerText = ''
+      const node = panel.firstElementChild
+      const { message } = node.__reactFiber$mock.return.memoizedProps
+      const serverId = message.serverId
+      node.dataset.messageServerId = message.serverId = '0'
+      setTimeout(() => {
+        node.dataset.messageServerId = message.serverId = serverId
+        window.add(7, '收到啦', false)
+      }, 3300)
+    }
+  })
+  let reservations = 0
+  const sendTest = async (
+    text,
+    prepare = async () => {
+      reservations++
+    },
+  ) => channel.send(uid, me.id, latest(await channel.read(uid)), text, () => true, prepare)
+  const second = await sendTest('测试回执')
+  const received = await channel.read(uid)
+  assert.ok(second && second !== confirmed)
+  assert.equal(second, received.at(-2).id)
+  assert.equal(received.at(-1).text, '收到啦')
+  assert.equal(reservations, 1)
+  assert.equal(await modern.evaluate(() => window.clicks), 1)
+  // An ambiguous control must never lead to a click or leave our own draft behind.
+  const button = modern.locator('section button')
+  await button.evaluate((el) => el.after(el.cloneNode(true)))
+  await assert.rejects(sendTest('不应发送'), SendSkipped)
+  assert.equal(reservations, 1)
+  await button.last().evaluate((el) => el.remove())
+  // Change the chat or draft during the durable write. Never overwrite a user's draft.
+  assert.equal(await sendTest('旧回复', () => modern.evaluate(() => window.add(8, '更晚的消息', false))), false)
+  const modernEditor = modern.locator('[contenteditable]')
+  assert.equal((await modernEditor.innerText()).trim(), '')
+  assert.equal(await sendTest('放弃', () => modernEditor.fill('保留我的草稿')), false)
+  assert.equal(await modernEditor.innerText(), '保留我的草稿')
+  await modernEditor.fill('')
+  assert.equal(await modern.evaluate(() => window.clicks), 1)
+  // A missing receipt cannot be confirmed by old identical text or trigger a second click.
+  await button.evaluate((el) => {
+    el.onclick = () => {
+      window.clicks++
+      document.querySelector('[contenteditable]').innerText = ''
+    }
+  })
+  await assert.rejects(sendTest('测试回执'), (e) => e instanceof SendUnconfirmed && /超时/.test(e.message))
+  assert.equal(await modern.evaluate(() => window.clicks), 2)
   mutual = false
   await assert.rejects(
-    channel.send(uid, me.id, confirmed, '取消互关后禁止发送', () => true),
+    channel.send(
+      uid,
+      me.id,
+      confirmed,
+      '取消互关后禁止发送',
+      () => true,
+      async () => {},
+    ),
     /互相关注/,
   )
   assert.ok(calls.includes('self') && calls.includes('other'))

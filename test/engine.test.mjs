@@ -4,7 +4,8 @@ import { setImmediate as settle } from 'node:timers/promises'
 import { Roam } from '../lib/engine.js'
 import { ChatLoading } from '../lib/im.js'
 import { ChatMemory } from '../lib/memory.js'
-import { freshStats, initial, schema, settings } from '../lib/state.js'
+import { freshStats, initial, Notice, schema, settings } from '../lib/state.js'
+import { SendSkipped, SendUnconfirmed } from '../lib/browser.js'
 import { assistantLabel, formatReply } from '../lib/shared.js'
 import { decode } from '../lib/model.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -37,8 +38,10 @@ async function harness(reply, send, restore, history, memory = new ChatMemory(':
     release: async () => {},
     read: async (id) => rows[id],
     inspect: async () => '好友',
-    async send(id, account, anchor, text, valid) {
+    async send(id, account, anchor, text, valid, prepare) {
       if (!valid() || rows[id].at(-1).id !== anchor) return false
+      await prepare()
+      if (!valid()) return false
       sends.push({ id, account, text })
       if (send) return send()
       rows[id].push(msg('out' + sends.length, text, 'out'))
@@ -1112,6 +1115,146 @@ test('sensitive messages stay private and only the assistant suggests manual han
     assert.equal(h.sends[0].text, (role === 'assistant' ? assistantLabel : '') + '回周末好')
   }
 })
+test('an uncertain second reply pauses only that friend, including after the account refresh', async () => {
+  const h = await harness()
+  h.rows[a].push(msg('one', '第一条'))
+  await h.tick()
+  const send = h.bridge.send
+  h.bridge.send = async (...args) => {
+    await args[5]()
+    throw Error('private browser error')
+  }
+  h.rows[a].push(msg('two', '第二条'))
+  await h.tick(58000)
+  assert.equal(h.saved.stats.sent, 1)
+  assert.equal(h.engine.view().phase, 'running')
+  assert.equal(h.saved.autoReply, true)
+  assert.deepEqual(h.engine.view().uncertain, [a])
+  assert.doesNotMatch(JSON.stringify(h.engine.view().logs), /private|第二条|friend-a/)
+  h.bridge.send = send
+  h.rows[a].push(msg('held', '核对期间'))
+  h.rows[b].push(msg('other', '另一位好友'))
+  await h.tick(61000)
+  assert.deepEqual(
+    h.sends.map((v) => v.id),
+    [a, b],
+  )
+  assert.equal(h.saved.stats.sent, 2)
+  await h.engine.friend(a, 'resolveResume')
+  await h.tick()
+  assert.equal(h.calls.length, 3)
+  assert.deepEqual(h.saved.pending, {})
+  h.rows[a].push(msg('new', '刚发的'))
+  await h.tick()
+  assert.equal(h.sends.at(-1).text, '回刚发的')
+  assert.deepEqual(
+    h.calls.at(-1).context.map((x) => x.text),
+    ['第一条', '回第一条', '第二条', '核对期间'],
+  )
+  await h.engine.dispose()
+})
+
+test('a preflight failure is never a pending delivery or a retry of the original message', async () => {
+  const h = await harness()
+  const send = h.bridge.send
+  h.bridge.send = async () => {
+    throw new ChatLoading('单聊消息列表尚未显示')
+  }
+  h.rows[a].push(msg('first'))
+  await h.tick()
+  assert.deepEqual(h.saved.pending, {})
+  assert.equal(h.engine.view().phase, 'running')
+  assert.match(h.engine.view().logs[0].message, /发送前.*未发送/)
+  h.bridge.send = send
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  h.rows[a].push(msg('next'))
+  await h.tick()
+  assert.equal(h.saved.stats.sent, 1)
+  await h.engine.dispose()
+})
+
+test('a failed final check releases the reservation and an account mismatch still stops all sends', async () => {
+  const h = await harness()
+  h.bridge.send = async (_id, _account, _anchor, _text, _valid, prepare) => {
+    await prepare()
+    throw new SendSkipped('复核单聊失败')
+  }
+  h.rows[a].push(msg('one'))
+  await h.tick()
+  assert.deepEqual(h.saved.pending, {})
+  assert.equal(h.engine.view().phase, 'running')
+  assert.match(h.engine.view().logs[0].message, /复核单聊失败.*未发送/)
+  h.bridge.send = async () => {
+    throw new Notice('账号身份变化')
+  }
+  h.rows[a].push(msg('two'))
+  await h.tick()
+  assert.equal(h.engine.view().phase, 'error')
+  assert.match(h.engine.view().note, /未发送.*账号身份变化/)
+  assert.equal(h.saved.autoReply, false)
+  assert.deepEqual(h.saved.pending, {})
+  assert.equal(h.saved.stats.sent, 0)
+  await h.engine.dispose()
+})
+
+test('a reservation write failure prevents the click and does not claim an unknown delivery', async () => {
+  const h = await harness()
+  const persist = h.engine.persist
+  h.engine.persist = async (state) => {
+    if (state.pending[a]) throw new Error('disk offline')
+    return persist(state)
+  }
+  h.rows[a].push(msg('one'))
+  await h.tick()
+  assert.equal(h.sends.length, 0)
+  assert.equal(h.engine.view().phase, 'error')
+  assert.match(h.engine.view().note, /保存本地状态失败/)
+  assert.deepEqual(h.saved.pending, {})
+  assert.deepEqual(h.engine.view().uncertain, [])
+  await h.engine.dispose()
+})
+
+test('an in-flight reservation survives a crash but cannot be resolved until the browser returns', async () => {
+  const result = Promise.withResolvers()
+  const h = await harness(undefined, () => result.promise)
+  h.rows[a].push(msg('first'))
+  await h.tick()
+  assert.ok(h.saved.pending[a])
+  assert.deepEqual(h.engine.view().uncertain, [])
+  await assert.rejects(h.engine.friend(a, 'resolve'), /正在发送/)
+  await assert.rejects(h.engine.friend(a, 'resolveResume'), /正在发送/)
+  await assert.rejects(h.engine.friend(a, 'remove'), /正在发送/)
+  const pause = h.engine.control('pause')
+  result.reject(new Error('late failure'))
+  await pause
+  assert.equal(h.engine.view().phase, 'ready')
+  assert.equal(h.saved.autoReply, false)
+  assert.deepEqual(h.engine.view().uncertain, [a])
+  await h.engine.dispose()
+})
+
+test('a hold on the last friend leaves the browser connected and the switch off until explicit restart', async () => {
+  const h = await harness(undefined, () => {
+    throw new SendUnconfirmed('等待原单聊发送回执超时')
+  })
+  await h.engine.friend(b, 'remove')
+  h.rows[a].push(msg('first'))
+  await h.tick()
+  assert.equal(h.engine.view().phase, 'ready')
+  assert.equal(h.saved.autoReply, false)
+  assert.equal(h.saved.roaming, true)
+  assert.ok(h.saved.pending[a])
+  assert.match(h.engine.view().logs[0].message, /回执超时.*不会重发/)
+  await h.engine.friend(a, 'resolveResume')
+  assert.equal(h.saved.autoReply, false)
+  assert.equal(h.state.friends[0].enabled, true)
+  await h.engine.control('start')
+  await h.tick()
+  assert.equal(h.sends.length, 1)
+  await h.engine.dispose()
+})
+
 test('ambiguous send persists a hold across restart, no blind retry', async () => {
   const h = await harness(undefined, () => {
     throw Error('unknown')

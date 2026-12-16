@@ -642,12 +642,12 @@ export function Panel({ updates }: { updates: Updates }) {
                 </p>
               )}
               {v.friends.map((f) => {
-                const action = (action: 'resolve' | 'resume' | 'remove') =>
+                const action = (action: 'resolve' | 'resolveResume' | 'resume' | 'remove') =>
                   run({ op: 'friend', id: f.id, action })
                 const pending = v.uncertain.includes(f.id)
                 const held = f.enabled && f.until > 0
                 const status = pending
-                  ? '发送结果不明，请先在抖音核对'
+                  ? '请先在抖音核对发送结果。不会重发旧消息。'
                   : !f.enabled
                     ? '已停止回复。经对方同意后，可移除并重新添加。'
                     : held
@@ -664,8 +664,8 @@ export function Panel({ updates }: { updates: Updates }) {
                       {status && <p className="muted">{status}</p>}
                     </div>
                     {pending ? (
-                      <button disabled={busy} onClick={() => action('resolve')}>
-                        我已核对
+                      <button disabled={busy} onClick={() => action(f.enabled ? 'resolveResume' : 'resolve')}>
+                        {f.enabled ? '已核对，恢复后续新消息' : '我已核对'}
                       </button>
                     ) : (
                       held && (
@@ -715,6 +715,12 @@ export function Panel({ updates }: { updates: Updates }) {
                     {goTo('friends', '查看指定好友')}
                   </p>
                 )}
+                {!!v.uncertain.length && (
+                  <p className="guide" role="status">
+                    有 {v.uncertain.length} 位好友的发送结果待核对，已暂停对其回复，不会重发。
+                    {goTo('friends', '查看指定好友')}
+                  </p>
+                )}
                 {!running &&
                   (stopped && v.autoReply ? (
                     <p className="guide">
@@ -727,7 +733,7 @@ export function Panel({ updates }: { updates: Updates }) {
                     <p className="guide">请先保存设置或放弃更改，再开启自动回复。</p>
                   ) : !s.workspace || !s.model ? (
                     <p className="guide">请先选择工作区和模型。 {goTo('config', '前往运行配置')}</p>
-                  ) : !hasReplyTarget ? (
+                  ) : !hasReplyTarget && !v.uncertain.length ? (
                     <p className="guide">
                       {v.friends.length ? '暂无可回复的好友，请检查名单。' : '请先添加至少一位互关好友。'}{' '}
                       {goTo('friends', '前往指定好友')}

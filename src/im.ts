@@ -141,24 +141,39 @@ export async function imSnapshot(
       if (!nodes.length) return 'messages'
       const rows: { raw: string; side: 'out' | 'in'; text: string; stamp: string; index: string }[] = []
       const seen = new Set<string>()
+      const temporary = (value?: string) => value == null || value === '' || value === '0'
+      let sending = false
 
       for (const node of nodes) {
         const msg = fiberOf(node)?.return?.memoizedProps?.message
         if (
           !msg ||
-          !/^[1-9]\d{0,19}$/.test(msg.serverId) ||
-          msg.serverId !== node.dataset.messageServerId ||
           msg.conversationType !== 1 ||
-          typeof msg.conversationId !== 'string' ||
+          msg.conversationId !== selected ||
           typeof msg.isStrangerMessage !== 'boolean' ||
           typeof msg.isFromMe !== 'boolean' ||
           msg.sender !== (msg.isFromMe ? owner : peer.uid) ||
           (!msg.isFromMe && msg.secSender !== peer.id)
         )
           return null
-        if (selected !== msg.conversationId || seen.has(msg.serverId)) return null
+        // An outgoing bubble may appear before the server assigns its ID.
+        // Never expose a partial list or let a placeholder count as a receipt.
+        if (msg.isFromMe && temporary(msg.serverId) && temporary(node.dataset.messageServerId)) {
+          sending = true
+          continue
+        }
+        if (
+          !/^[1-9]\d{0,19}$/.test(msg.serverId) ||
+          msg.serverId !== node.dataset.messageServerId ||
+          seen.has(msg.serverId)
+        )
+          return null
         seen.add(msg.serverId)
         const index = msg.indexInConversation?.toString()
+        if (msg.isFromMe && temporary(index)) {
+          sending = true
+          continue
+        }
         if (!index || !/^\d{1,20}$/.test(index)) return null
         const stamp = msg.createdAt instanceof Date ? msg.createdAt.getTime() : NaN
         let text = ''
@@ -194,6 +209,7 @@ export async function imSnapshot(
           index,
         })
       }
+      if (sending) return 'sending'
       rows.sort((a, b) => Number(BigInt(a.index) - BigInt(b.index)))
       if (rows.some((r, i) => i > 0 && r.index === rows[i - 1]!.index)) return null
       const draft = editor.innerText.replace(/[\u200b\ufeff]/g, '').trim()
@@ -203,6 +219,7 @@ export async function imSnapshot(
   )
   if (result === 'profile') throw new ChatLoading('单聊好友资料尚未加载完整')
   if (result === 'messages') throw new ChatLoading('单聊消息列表尚未显示')
+  if (result === 'sending') throw new ChatLoading('单聊消息正在等待服务器确认')
   if (result === null) throw new Notice('无法可靠确认单聊对象或消息列表，已暂停。请打开浏览器核对页面。')
   if (!result) return
   return {

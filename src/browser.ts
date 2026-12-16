@@ -26,6 +26,7 @@ export interface Channel {
     expected: string,
     text: string,
     valid: () => boolean,
+    prepare: () => Promise<void>,
   ): Promise<string | false>
   release(id?: string): Promise<void>
   alive(): boolean
@@ -48,6 +49,36 @@ const sendButton =
   '.componentsRightPanelwrapper .messageMsgInputpublishBtn, button:text-is("发送"), [role="button"]:text-is("发送"), [class*="sendButton"]:text-is("发送"), [data-e2e="chat-send"]'
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const latest = (messages: Bubble[]) => messages.at(-1)?.id ?? 'empty'
+
+// The send action has not been attempted. The caller can safely release any reservation.
+export class SendSkipped extends Notice {}
+export class SendUnconfirmed extends Notice {}
+
+async function sendCheck<T>(stage: string, check: () => Promise<T>) {
+  try {
+    return await check()
+  } catch (e) {
+    if (e instanceof Notice) throw e
+    throw new SendSkipped(stage + '失败')
+  }
+}
+
+export function receipt(before: Bubble[], after: Bubble[], text: string) {
+  if (!before.length) return
+  const anchor = latest(before)
+  const i = after.findIndex((m) => m.id === anchor)
+  if (i < 0 || after.findLastIndex((m) => m.id === anchor) !== i) return
+  const outgoing = after.slice(i + 1).filter((m) => m.side !== 'in')
+  const reply = outgoing[0]
+  if (
+    outgoing.length === 1 &&
+    reply?.side === 'out' &&
+    reply.text === text &&
+    !before.some((m) => m.id === reply.id) &&
+    !after.slice(0, i).some((m) => m.id === reply.id)
+  )
+    return reply.id
+}
 
 async function blocked(p: Page) {
   if (new URL(p.url()).origin !== base || verifyText.test(await p.title())) return true
@@ -263,6 +294,19 @@ async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
     return { id: digest(peer.id, key, r.side, r.text), side: r.side, text: r.text, time: r.time }
   })
   return { messages, draft: result.draft }
+}
+
+// Wait only for missing data, never for an identity mismatch to go away.
+async function readySnapshot(page: Page, peer: Peer, owner?: string, catchUp = false) {
+  const deadline = Date.now() + 1500
+  for (;;) {
+    try {
+      return await snapshot(page, peer, owner, catchUp)
+    } catch (e) {
+      if (!(e instanceof ChatLoading) || Date.now() >= deadline) throw e
+      await wait(150)
+    }
+  }
 }
 
 export class DouyinBrowser implements Channel {
@@ -536,51 +580,79 @@ export class DouyinBrowser implements Channel {
     const { page, peer } = await this.chat(id)
     // On first open, wait briefly for the entire verified snapshot. A visible
     // message alone says nothing about whether the header has finished loading.
-    const deadline = Date.now() + (opening ? 1500 : 0)
-    for (;;) {
-      try {
-        const v = await snapshot(page, peer, this.owner, catchUp)
-        if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
-        return v.messages
-      } catch (e) {
-        if (!(e instanceof ChatLoading) || Date.now() >= deadline) throw e
-        await wait(150)
-      }
-    }
+    const v = await (opening ? readySnapshot : snapshot)(page, peer, this.owner, catchUp)
+    if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
+    return v.messages
   }
-  async send(id: string, account: string, expected: string, text: string, valid: () => boolean) {
-    const who = await this.identity(true)
+  async send(
+    id: string,
+    account: string,
+    expected: string,
+    text: string,
+    valid: () => boolean,
+    prepare: () => Promise<void>,
+  ) {
+    const who = await sendCheck('核对登录账号', () => this.identity(true))
     if (who.kind === 'login') return false
-    if (who.kind !== 'ready' || who.id !== account) throw new Notice('账号身份变化，停止发送。')
-    const peer = await this.temporary((p) => this.verified(p, id))
-    const { page } = await this.chat(id)
-    const before = await snapshot(page, peer, this.owner)
+    if (who.kind === 'verify') throw new Notice('抖音需要验证，请打开专用浏览器完成验证。')
+    if (who.kind !== 'ready' || who.id !== account)
+      throw new Notice('无法核对原账号身份，停止发送。请重新连接。')
+    if (!valid()) return false
+    const peer = await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
+    if (!valid()) return false
+    const chat = await sendCheck('打开单聊', () => this.chat(id))
+    if (chat.peer.uid && !peer.uid) throw new SendSkipped('未能重新取得好友身份信息')
+    const { page } = chat
+    const read = () => readySnapshot(page, peer, this.owner)
+    const before = await sendCheck('核对单聊', read)
     if (!valid() || latest(before.messages) !== expected || before.draft) return false
     const input = page.locator(editor).filter({ visible: true })
-    if ((await input.count()) !== 1) return false
-    await input.fill(text)
-    const check = await snapshot(page, peer, this.owner)
-    if (!valid() || latest(check.messages) !== expected || check.draft !== text) {
-      if (check.draft === text) await input.fill('')
-      return false
-    }
     const send = page.locator(sendButton).filter({ visible: true })
-    const count = await send.count()
-    const session = await this.hasSession()
-    const final = await snapshot(page, peer, this.owner)
-    if (!session || !valid() || latest(final.messages) !== expected || final.draft !== text) {
-      if (final.draft === text) await input.fill('')
-      return false
+    if ((await sendCheck('查找输入框', () => input.count())) !== 1) throw new SendSkipped('未找到唯一的输入框')
+    if (!valid()) return false
+    let attempted = false
+    try {
+      await sendCheck('填写回复', () => input.fill(text))
+      const check = await sendCheck('核对输入内容', read)
+      if (!valid() || latest(check.messages) !== expected || check.draft !== text) return false
+      const count = await sendCheck('查找发送按钮', () => send.count())
+      if (count > 1) throw new SendSkipped('发送按钮不唯一')
+      // Persist the intent late, then recheck the page after the asynchronous write.
+      await prepare()
+      if (!valid() || !(await sendCheck('复核登录状态', () => this.hasSession()))) return false
+      const final = await sendCheck('复核单聊', read)
+      if (!valid() || latest(final.messages) !== expected || final.draft !== text) return false
+      attempted = true
+      let clickFailed = false
+      try {
+        if (count === 1) await send.click({ timeout: 1500 })
+        else await input.press('Enter', { timeout: 1500 })
+      } catch {
+        // A browser timeout can happen after the event has already reached the page.
+        clickFailed = true
+      }
+      // Only poll the original chat. Never click again, even if the receipt is late.
+      const deadline = Date.now() + 8000
+      while (Date.now() < deadline && valid()) {
+        await wait(350)
+        try {
+          const after = await snapshot(page, peer, this.owner)
+          if (after.draft) continue
+          const confirmed = receipt(final.messages, after.messages, text)
+          if (confirmed) return confirmed
+        } catch (e) {
+          if (e instanceof ChatLoading) continue
+          throw new SendUnconfirmed('提交后无法核对原单聊')
+        }
+      }
+      if (clickFailed) throw new SendUnconfirmed('提交发送操作时未收到确认')
+      throw new SendUnconfirmed(valid() ? '等待原单聊发送回执超时' : '核对发送回执时运行状态已变更')
+    } finally {
+      if (!attempted) {
+        // Clear only our own unsubmitted text in the same verified conversation.
+        const current = await read().catch(() => undefined)
+        if (current?.draft === text) await input.fill('').catch(() => {})
+      }
     }
-    if (count === 1) await send.click({ timeout: 1500 })
-    else if (count === 0) await input.press('Enter', { timeout: 1500 })
-    else throw new Notice('发送按钮不唯一，请人工核对。')
-    for (let i = 0; i < 8; i++) {
-      await wait(350)
-      const after = await snapshot(page, peer, this.owner)
-      const last = after.messages.at(-1)
-      if (!after.draft && last?.side === 'out' && last.text === text && last.id !== expected) return last.id
-    }
-    throw new Notice('未确认发送结果。')
   }
 }

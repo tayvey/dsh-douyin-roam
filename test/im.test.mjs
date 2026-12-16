@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { JSDOM } from 'jsdom'
 import { ChatLoading, webProfile, imSnapshot } from '../lib/im.js'
+import { receipt } from '../lib/browser.js'
 import { Notice } from '../lib/state.js'
 
 const origin = 'https://www.douyin.com'
@@ -200,6 +201,50 @@ test('an unverified recipient, group, ambiguous ID or sender cannot use the fall
   await assert.rejects(read(), /单聊/)
   row.remove()
   assert.equal((await read()).rows.length, 1)
+})
+
+test('outgoing placeholders wait for confirmed metadata and cannot hide identity conflicts', async (t) => {
+  const { add, read } = fixture(t)
+  const { message: incoming } = add(1)
+  const { row, message } = add(2, { isFromMe: true, sender: owner, secSender: 'self' })
+  const original = { ...message }
+  message.serverId = row.dataset.messageServerId = '0'
+  await assert.rejects(read(), ChatLoading)
+  incoming.sender = owner
+  const unsafe = (e) => e instanceof Notice && !(e instanceof ChatLoading)
+  await assert.rejects(read(), unsafe)
+  incoming.sender = peer.uid
+  message.conversationId = '0:1:1:2'
+  await assert.rejects(read(), unsafe)
+  Object.assign(message, original)
+  await assert.rejects(read(), unsafe)
+  row.dataset.messageServerId = message.serverId
+  message.indexInConversation = null
+  await assert.rejects(read(), ChatLoading)
+  message.indexInConversation = original.indexInConversation
+  assert.equal((await read()).rows.length, 2)
+})
+
+test('a receipt must be a single new outgoing message after the original anchor', () => {
+  const old = { id: 'old', side: 'out', text: '相同回复' }
+  const anchor = { id: 'anchor', side: 'in', text: '来信' }
+  const reply = { ...old, id: 'reply' }
+  const follow = { ...anchor, id: 'follow' }
+  const confirm = (...rows) => receipt([old, anchor], rows, old.text)
+  assert.equal(confirm(old, anchor, reply, follow), reply.id)
+  assert.equal(confirm(anchor, reply), reply.id)
+  for (const rows of [
+    [old, anchor],
+    [old, reply],
+    [anchor, old],
+    [reply, anchor],
+    [anchor, follow],
+    [anchor, reply, { ...reply, id: 'copy' }],
+    [anchor, reply, { ...follow, side: 'unknown' }],
+    [anchor, { ...reply, text: '' }],
+    [anchor, anchor, reply],
+  ])
+    assert.equal(confirm(...rows), undefined)
 })
 
 test('a verified mutual chat can contain stranger-marked rows without exposing their text', async (t) => {

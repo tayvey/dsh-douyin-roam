@@ -18,6 +18,7 @@ async function renderSettings(
     settings = defaults,
     friends = [],
     waiting = [],
+    uncertain = [],
     logs = [],
     note = '',
     account = '',
@@ -52,7 +53,7 @@ async function renderSettings(
     waiting,
     logs,
     stats: initial().stats,
-    uncertain: [],
+    uncertain,
   }
   const ops = []
   const checks = []
@@ -204,6 +205,28 @@ test('a slow chat keeps the reply switch on and identifies the waiting friend wi
   assert.equal(rows.length, 2)
   assert.doesNotMatch(rows[0].textContent, /等待单聊/)
   assert.match(rows[1].textContent, /等待单聊加载/)
+  assert.equal(
+    ops.some((op) => ['pause', 'stop', 'start', 'connect'].includes(op.op)),
+    false,
+  )
+})
+
+test('the reply tab directs a held friend to review without stopping other chats or restarting the switch', async (t) => {
+  const { tab, click, ops } = await renderSettings(t, {
+    phase: 'running',
+    account: '示例账号',
+    friends: ['friend-a', 'friend-b'].map((id) => ({ id, name: id, enabled: true, until: 0 })),
+    uncertain: ['friend-b'],
+  })
+  const reply = await tab('自动回复')
+  assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
+  assert.match(reply.textContent, /1 位好友的发送结果待核对.*不会重发/)
+  await click('查看指定好友')
+  const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
+  assert.doesNotMatch(rows[0].textContent, /核对发送/)
+  assert.match(rows[1].textContent, /请先在抖音核对发送结果/)
+  await click('已核对，恢复后续新消息')
+  assert.deepEqual(ops.at(-1), { op: 'friend', id: 'friend-b', action: 'resolveResume' })
   assert.equal(
     ops.some((op) => ['pause', 'stop', 'start', 'connect'].includes(op.op)),
     false,
