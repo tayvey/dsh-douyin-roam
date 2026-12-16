@@ -70,19 +70,61 @@ async function setup(t, { compaction = true, capacity = 8192, output, overflow }
   }
   const stats = { calls: 0, tokens: 0 }
   const models = new DshModels(ctx)
-  const reply = (memory, key, s = settings) =>
+  const reply = (memory, key, s = settings, visuals) =>
     replyWithMemory(
       models,
       memory,
       owner,
       peer,
-      { firstKey: key, input: input(key).text },
+      { firstKey: key, input: input(key).text, visuals },
       s,
       new AbortController().signal,
       (metric, n) => (stats[metric] += n),
     )
   return { ctx, calls, stats, reply }
 }
+
+test('multiple clips share a limited context window and only the live reply receives images', async (t) => {
+  const { ctx, calls, reply } = await setup(t)
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  const saved = []
+  ctx.provide('attachments', {
+    async saveImages(inputs) {
+      return inputs.map(({ data, mediaType }, i) => {
+        saved.push(data.toString())
+        return {
+          attachmentId: 'sha256:' + String(i).repeat(64),
+          width: 32,
+          height: 32,
+          bytes: data.length,
+          mediaType,
+        }
+      })
+    },
+  })
+  const visuals = ['first', 'second'].map((key) => ({
+    kind: 'video',
+    frames: [0, 1, 2].map((i) => Buffer.from(key + i)),
+  }))
+  memory.append(owner, peer, [...history(22), input('movie')])
+  await reply(memory, 'movie', settings, visuals)
+  assert.ok(calls.some((c) => c.compact))
+  for (const c of calls.filter((c) => c.compact)) {
+    assert.equal(c.data.本轮媒体, undefined)
+    assert.doesNotMatch(JSON.stringify(c.opts.messages), /attachmentId|视频按时间/)
+  }
+  assert.ok(saved.length >= 2 && saved.length < 6)
+  assert.ok(saved[0].startsWith('first') && saved.at(-1).startsWith('second'))
+  const answer = calls.at(-1)
+  assert.equal(answer.opts.messages[0].content.length, saved.length + 1)
+  assert.equal(answer.data.本轮媒体.length, 2)
+  assert.equal(visuals[0].frames.length, 3)
+  memory.append(owner, peer, [input('again')])
+  await reply(memory, 'again')
+  assert.equal(calls.at(-1).opts.messages[0].content.length, 1)
+  assert.equal(calls.at(-1).data.本轮媒体, undefined)
+})
 
 test('DSH compacts only the older prefix, carries checkpoints across restarts and never publishes the chat', async (t) => {
   const { ctx, calls, stats, reply } = await setup(t)

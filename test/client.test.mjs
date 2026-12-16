@@ -16,6 +16,7 @@ async function renderSettings(
     manager,
     phase = 'stopped',
     settings = defaults,
+    vision,
     friends = [],
     waiting = [],
     uncertain = [],
@@ -86,7 +87,7 @@ async function renderSettings(
     if (data.op === 'catalog')
       return Response.json({
         workspaces: [{ id: 'w', name: '私聊' }],
-        models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider' }],
+        models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider', vision }],
       })
     if (data.op === 'efforts') return Response.json([{ id: 'lite', name: 'Lite' }])
     if (data.op === 'writePersona') return writePersona(data)
@@ -188,6 +189,22 @@ async function renderSettings(
       el.dispatchEvent(new w.Event('change', { bubbles: true }))
     })
   return { root, open, click, button, select, tab, checks, ops, dispose }
+}
+
+for (const vision of [true, false, undefined]) {
+  test('settings explain media handling and report only known model capabilities ' + vision, async (t) => {
+    const { tab } = await renderSettings(t, {
+      vision,
+      settings: { ...defaults, workspace: 'w', provider: 'p', model: 'm' },
+    })
+    const config = await tab('运行配置')
+    assert.equal(config.textContent.includes('Chat · 支持图片'), vision === true)
+    assert.equal(config.textContent.includes('当前模型不支持图片输入'), vision === false)
+    const reply = await tab('自动回复')
+    assert.match(reply.textContent, /图片预览和视频抽帧，不传音频/)
+    assert.match(reply.textContent, /视频打不开或收到语音.*设定的语气/)
+    assert.match(reply.textContent, /清空记忆不会删除 DSH 附件/)
+  })
 }
 
 test('a slow chat keeps the reply switch on and identifies the waiting friend without a manual action', async (t) => {
@@ -513,10 +530,34 @@ test('closed picker ignores late results and supports retry and refresh without 
   assert.doesNotMatch(panel.textContent, /主页链接|验证并添加/)
 })
 
-test('friend discovery cannot start while disconnected, running or in takeover', async (t) => {
-  const { tab, click, button } = await renderSettings(t, { phase: 'running', account: '账号' })
-  await tab('指定好友')
-  assert(!button('选择互关好友'))
+test('append mutual friends while replying, but not during takeover or after disconnect', async (t) => {
+  const items = [
+    { id: 'friend-a', name: '原好友' },
+    { id: 'friend-b', name: '新好友' },
+  ]
+  const { tab, click, button, ops } = await renderSettings(t, {
+    phase: 'running',
+    account: '账号',
+    friends: [{ ...items[0], enabled: true, until: 0 }],
+    mutuals: () => Response.json({ items, partial: false }),
+  })
+  const panel = await tab('指定好友')
+  assert.doesNotMatch(panel.textContent, /请先关闭自动回复/)
+  await click('选择互关好友')
+  const [existing, next] = panel.querySelectorAll('.choices input')
+  assert(existing.checked && existing.disabled)
+  await act(async () => next.click())
+  await click('添加所选好友')
+  assert.match(panel.textContent, /指定好友 2 人.*原好友.*核验后昵称/)
+  assert.deepEqual(
+    ops.filter((o) => o.op && o.op !== 'catalog'),
+    [
+      { op: 'mutuals', revision: 0 },
+      { op: 'addFriends', ids: ['friend-b'], revision: 0 },
+    ],
+  )
+  const reply = await tab('自动回复')
+  assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
   await tab('账号登录')
   await click('人工接管')
   await tab('指定好友')

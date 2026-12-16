@@ -8,6 +8,7 @@ import { DouyinBrowser, latest, browserPath, SendSkipped, SendUnconfirmed } from
 import { Roam } from '../lib/engine.js'
 import { ChatMemory } from '../lib/memory.js'
 import { initial } from '../lib/state.js'
+import { checkMedia } from './media-browser.mjs'
 
 const root = await mkdtemp(join(tmpdir(), 'roam-browser-test-'))
 const dir = randomUUID()
@@ -462,6 +463,7 @@ try {
   ]
   const pagesRead = []
   let challengeList = false
+  let profileFromPage = false
   const conversation = '0:1:' + ownerUid + ':' + friendUid
   const calls = []
   await context.route('**/*', async (route) => {
@@ -479,6 +481,7 @@ try {
     if (url.pathname.startsWith(profileBase)) {
       const own = url.pathname.endsWith('/self/')
       calls.push(own ? 'self' : 'other')
+      if (own && profileFromPage) return route.fulfill({ json: { status_code: 1 } })
       return route.fulfill({
         json: {
           status_code: 0,
@@ -498,11 +501,12 @@ try {
     const response = profileBase + (self ? 'self/' : 'other/?sec_user_id=' + uid)
     const page = self
       ? `<div data-e2e="user-info"><h1>当前用户</h1>
+          ${profileFromPage ? '<p>抖音号：myaccount</p><button>编辑资料</button>' : ''}
           <button data-e2e="user-info-follow">关注 5</button>
          </div>
          <iframe srcdoc="<script>fetch('${following}?frame=1')<\/script>" hidden></iframe>
          <script>
-           document.querySelector('button').onclick=async()=>{
+           document.querySelector('[data-e2e="user-info-follow"]').onclick=async()=>{
              history.replaceState(null, '', '?show=following')
              const frame = document.querySelector('iframe')
              await frame.contentWindow.fetch('${following}?frame=1')
@@ -613,6 +617,16 @@ try {
       ['in', '新来信', 1700000000002],
     ],
   )
+  // The picker can verify the account from the page alone. Its missing UID must not invalidate the open IM.
+  profileFromPage = true
+  followingPages[0] = { status_code: 0, has_more: false, followings: [followed(uid)] }
+  assert.deepEqual(await channel.mutuals(me.id, () => true), {
+    items: [{ id: uid, name: '同名好友' }],
+    partial: false,
+  })
+  profileFromPage = false
+  assert.equal(context.pages().length, 2)
+  assert.deepEqual(await channel.read(uid), current)
   const confirmed = await channel.send(
     uid,
     me.id,
@@ -698,6 +712,7 @@ try {
   })
   await assert.rejects(sendTest('测试回执'), (e) => e instanceof SendUnconfirmed && /超时/.test(e.message))
   assert.equal(await modern.evaluate(() => window.clicks), 2)
+  await checkMedia(channel, modern, uid, me.id)
   mutual = false
   await assert.rejects(
     channel.send(

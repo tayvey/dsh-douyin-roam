@@ -4,12 +4,19 @@ import { chromium, type BrowserContext, type Frame, type Page } from 'playwright
 import { profilePath, resolveBrowser } from './browser-choice.js'
 import { readMutuals } from './friends.js'
 import { ChatLoading, imSnapshot, messageTime, webProfile, type WebProfile } from './im.js'
+import { MediaChanged, readVisual, type MediaRef, type Visual } from './media.js'
 import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
 import { dataRoot, digest, Notice, profileId } from './state.js'
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
-export type Bubble = { id: string; side: 'in' | 'out' | 'unknown'; text: string; time?: number }
+export type Bubble = {
+  id: string
+  side: 'in' | 'out' | 'unknown'
+  text: string
+  time?: number
+  media?: MediaRef
+}
 export interface Channel {
   open(directory: string, manual: boolean, choice: BrowserChoice): Promise<BrowserKind>
   close(): Promise<void>
@@ -20,6 +27,7 @@ export interface Channel {
   mutuals(account: string, valid: () => boolean): Promise<MutualList>
   inspect(id: string): Promise<string>
   read(id: string, catchUp?: boolean): Promise<Bubble[]>
+  media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal): Promise<Visual | undefined>
   send(
     id: string,
     account: string,
@@ -27,6 +35,7 @@ export interface Channel {
     text: string,
     valid: () => boolean,
     prepare: () => Promise<void>,
+    media?: MediaRef[],
   ): Promise<string | false>
   release(id?: string): Promise<void>
   alive(): boolean
@@ -190,7 +199,18 @@ async function accountPath(p: Page) {
 }
 
 type Peer = Awaited<ReturnType<typeof profile>> & { id: string; uid?: string }
-type Chat = { page: Page; peer: Peer; opened: number }
+type Chat = { page: Page; peer: Peer; opened: number; reading?: Promise<void> }
+
+function hasMedia(messages: Bubble[], ref: MediaRef) {
+  return messages.some(
+    ({ side, media }) =>
+      side === 'in' &&
+      media?.message === ref.message &&
+      media.kind === ref.kind &&
+      (ref.kind !== 'share' || (media.kind === 'share' && media.item === ref.item)) &&
+      (ref.kind !== 'video' || (media.kind === 'video' && media.client === ref.client)),
+  )
+}
 
 // Older layouts can only be used when the header links unambiguously identify this friend.
 async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
@@ -280,7 +300,10 @@ async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
     { peer: { id: peer.id, avatar: peer.avatar }, editor, base, catchUp },
   )
   if (!data) return
-  return { ...data, rows: data.rows.map(({ stamp, ...row }) => ({ ...row, time: messageTime(stamp) })) }
+  return {
+    ...data,
+    rows: data.rows.map(({ stamp, ...row }) => ({ ...row, media: undefined, time: messageTime(stamp) })),
+  }
 }
 
 async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
@@ -291,7 +314,11 @@ async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
     // With no exposed message ID, require overlapping history on the next read.
     const key =
       r.raw || JSON.stringify(result.rows.slice(Math.max(0, i - 3), i + 1).map((m) => [m.side, m.text, m.time]))
-    return { id: digest(peer.id, key, r.side, r.text), side: r.side, text: r.text, time: r.time }
+    const media = r.media
+    const id = media
+      ? digest(peer.id, key, r.side, media.kind, media.kind === 'share' ? media.item : '')
+      : digest(peer.id, key, r.side, r.text)
+    return { id, side: r.side, text: r.text, time: r.time, media }
   })
   return { messages, draft: result.draft }
 }
@@ -378,7 +405,7 @@ export class DouyinBrowser implements Channel {
       .waitFor({ timeout: 5000 })
       .catch(() => {})
   }
-  private async checkPage(p: Page): Promise<Identity | undefined> {
+  private async checkPage(p: Page, remember = true): Promise<Identity | undefined> {
     if (await blocked(p)) return { kind: 'verify' }
     const step = await loginStep(p.mainFrame())
     if (step) return step
@@ -391,9 +418,11 @@ export class DouyinBrowser implements Channel {
     if (api?.number && dom.self && dom.number && dom.number !== api.number) return { kind: 'unconfirmed' }
     const self = api?.number ? api : dom
     if ((api?.number || (dom.self && new URL(p.url()).pathname.startsWith('/user/'))) && self.number) {
-      this.owner = api?.uid
-      this.authAt = Date.now()
-      this.probeAt = 0
+      if (remember) {
+        this.owner = api?.uid
+        this.authAt = Date.now()
+        this.probeAt = 0
+      }
       return {
         kind: 'ready',
         id: digest(self.number),
@@ -515,7 +544,8 @@ export class DouyinBrowser implements Channel {
   async mutuals(account: string, valid: () => boolean) {
     return this.temporary(async (p) => {
       await this.visitSelf(p)
-      const who = await this.checkPage(p)
+      // The picker runs alongside active chats and must never change their verified owner.
+      const who = await this.checkPage(p, false)
       if (who?.kind === 'verify') throw new Notice('请先人工接管，在抖音完成验证。')
       if (!valid() || who?.kind !== 'ready' || who.id !== account || !(await this.hasSession()))
         throw new Notice('无法核对当前登录账号，请重新连接。')
@@ -538,7 +568,7 @@ export class DouyinBrowser implements Channel {
         await chat.page.close().catch(() => {})
       }
   }
-  private async chat(id: string) {
+  private async chat(id: string): Promise<Chat> {
     const existing = this.chats.get(id)
     if (existing) {
       if (existing.page.isClosed() || (await blocked(existing.page)))
@@ -584,6 +614,29 @@ export class DouyinBrowser implements Channel {
     if (v.draft) throw new Notice('检测到未发送的输入内容，已暂停以便本人处理。')
     return v.messages
   }
+  async media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal) {
+    const chat = this.chats.get(id)
+    if (!chat) throw new MediaChanged()
+    const matches = async () => {
+      signal.throwIfAborted()
+      if (chat !== this.chats.get(id) || !(await this.hasSession()) || (await blocked(chat.page))) return false
+      const { messages, draft } = await snapshot(chat.page, chat.peer, this.owner)
+      return !draft && latest(messages) === anchor && hasMedia(messages, ref)
+    }
+    // Serialize previews per chat. Other friends and the normal poll keep running.
+    const job = (chat.reading ?? Promise.resolve()).then(async () => {
+      if (!(await matches().catch(() => false))) throw new MediaChanged()
+      const visual = await readVisual(chat.page, ref, signal).catch(() => undefined)
+      signal.throwIfAborted()
+      if (!(await matches().catch(() => false))) throw new MediaChanged()
+      return visual
+    })
+    chat.reading = job.then(
+      () => {},
+      () => {},
+    )
+    return job
+  }
   async send(
     id: string,
     account: string,
@@ -591,6 +644,7 @@ export class DouyinBrowser implements Channel {
     text: string,
     valid: () => boolean,
     prepare: () => Promise<void>,
+    media: MediaRef[] = [],
   ) {
     const who = await sendCheck('核对登录账号', () => this.identity(true))
     if (who.kind === 'login') return false
@@ -602,10 +656,16 @@ export class DouyinBrowser implements Channel {
     if (!valid()) return false
     const chat = await sendCheck('打开单聊', () => this.chat(id))
     if (chat.peer.uid && !peer.uid) throw new SendSkipped('未能重新取得好友身份信息')
+    await chat.reading
+    if (!valid() || chat !== this.chats.get(id)) return false
     const { page } = chat
+    if (await page.locator('.commonFavoriteMediaPreviewpreview:visible').count())
+      throw new SendSkipped('媒体预览尚未关闭')
     const read = () => readySnapshot(page, peer, this.owner)
+    const current = (rows: Bubble[]) =>
+      valid() && latest(rows) === expected && media.every((ref) => hasMedia(rows, ref))
     const before = await sendCheck('核对单聊', read)
-    if (!valid() || latest(before.messages) !== expected || before.draft) return false
+    if (!current(before.messages) || before.draft) return false
     const input = page.locator(editor).filter({ visible: true })
     const send = page.locator(sendButton).filter({ visible: true })
     if ((await sendCheck('查找输入框', () => input.count())) !== 1) throw new SendSkipped('未找到唯一的输入框')
@@ -614,14 +674,14 @@ export class DouyinBrowser implements Channel {
     try {
       await sendCheck('填写回复', () => input.fill(text))
       const check = await sendCheck('核对输入内容', read)
-      if (!valid() || latest(check.messages) !== expected || check.draft !== text) return false
+      if (!current(check.messages) || check.draft !== text) return false
       const count = await sendCheck('查找发送按钮', () => send.count())
       if (count > 1) throw new SendSkipped('发送按钮不唯一')
       // Persist the intent late, then recheck the page after the asynchronous write.
       await prepare()
       if (!valid() || !(await sendCheck('复核登录状态', () => this.hasSession()))) return false
       const final = await sendCheck('复核单聊', read)
-      if (!valid() || latest(final.messages) !== expected || final.draft !== text) return false
+      if (!current(final.messages) || final.draft !== text) return false
       attempted = true
       let clickFailed = false
       try {

@@ -45,7 +45,10 @@ export type Contact = { id: string; name: string; enabled: boolean; until: numbe
 export type Choice = { id: string; name: string }
 export type MutualList = { items: Choice[]; partial: boolean }
 export const maxFriendSelection = 50
-export type Catalog = { workspaces: Choice[]; models: (Choice & { provider: string; providerName: string })[] }
+export type Catalog = {
+  workspaces: Choice[]
+  models: (Choice & { provider: string; providerName: string; vision?: boolean })[]
+}
 export const assistantLabel = '（AI 助手回复）'
 export function firstReplyPrefix(settings: Settings) {
   return settings.role === 'assistant' && settings.markFirstReply ? assistantLabel : ''

@@ -298,6 +298,62 @@ test('recalled, unsupported, unconfirmed and malformed messages cannot turn into
   assert.ok((await read()).rows.every((x) => x.text === ''))
 })
 
+test('only verified incoming media produces a reference, never a URL, caption, key or filename', async (t) => {
+  const { add, read } = fixture(t)
+  const content = JSON.stringify({
+    itemId: '1234567890123456789',
+    name: 'private.webp',
+    skey: 'private',
+    url: 'https://example.org',
+  })
+  const photo = add(1, { type: 27, content })
+  add(2, { type: 30, content, clientId: 'video-client' })
+  add(3, { type: 8, content })
+  add(4, { type: 150, content })
+  for (const [i, change] of [
+    { isStrangerMessage: true },
+    { isRecalled: true },
+    { serverStatus: 1 },
+    { isNormalMsg: false },
+    { isFromMe: true, sender: owner },
+    { type: 8, content: '{"itemId":"../other"}' },
+    { type: 150, content: '{"name":"private.exe"}' },
+  ].entries())
+    add(5 + i, { type: 27, content, ...change })
+  const { rows } = await read()
+  assert.deepEqual(
+    Array.from(rows.slice(0, 4), (r) => r.media.kind),
+    ['image', 'video', 'share', 'file'],
+  )
+  assert.equal(rows[0].media.message, photo.message.serverId)
+  assert.equal(rows[1].media.client, 'video-client')
+  assert.equal(rows[2].media.item, '1234567890123456789')
+  assert.ok(rows.slice(4).every((r) => !r.media))
+  assert.doesNotMatch(JSON.stringify(rows), /private|https|skey|webp/)
+})
+
+test('a voice bubble needs no player, transcript or audio data and only incoming voice is eligible', async (t) => {
+  const { add, read } = fixture(t)
+  const { row, message } = add(1, { type: 17 })
+  row.innerHTML =
+    '<div class="MessageItemAudioaudioBoxWrapper"><div class="MessageItemAudioaudioBox"></div></div>'
+  Object.defineProperty(message, 'content', {
+    get() {
+      assert.fail('must not open audio data')
+    },
+  })
+  add(2, { type: 150, content: '{"name":"private.M4A"}' })
+  add(3, { type: 17, isFromMe: true, sender: owner })
+  add(4, { type: 17, isRecalled: true })
+  add(5, { type: 17, isStrangerMessage: true })
+  const { rows } = await read()
+  assert.deepEqual(
+    Array.from(rows, (r) => r.media?.kind),
+    ['audio', 'audio', undefined, undefined, undefined],
+  )
+  assert.doesNotMatch(JSON.stringify(rows), /private|M4A/)
+})
+
 test('use the API timestamp before the bubble metadata and never parse dates in the text', async (t) => {
   const { add, read } = fixture(t)
   const { row, message } = add(1, { content: '{"text":"2025-01-01T09:00:00Z"}' })

@@ -43,7 +43,7 @@ window.fetch=async(url,init)=>{
     if(path.endsWith('/contents/package.json'))return json({...pkg,version:new URL(url).searchParams.get('ref')===sha?next:pkg.version})
     return json({tag_name:path.split('/').at(-1),body:'离线示例 · 此处展示所选版本的发布说明。点击更新只会模拟安装。'})
   }
-  if(body.op==='catalog')return json({workspaces:[{id:'chat',name:'抖音漫游'}],models:[{id:'demo-chat',name:'示例模型',providerName:'本地预览',provider:'demo'}]})
+  if(body.op==='catalog')return json({workspaces:[{id:'chat',name:'抖音漫游'}],models:[{id:'demo-chat',name:'示例模型',providerName:'本地预览',provider:'demo',vision:true}]})
   if(body.op==='efforts')return json([{id:'low',name:'低'},{id:'high',name:'高'}])
   if(body.op==='setBrowser'){
     state.browser=body.browser
@@ -91,6 +91,12 @@ window.fetch=async(url,init)=>{
   return json(state)
 }
 const main=document.querySelector('main')
+if(main.dataset.tab==='指定好友'){
+  state.phase='running'
+  state.autoReply=true
+  state.note='模拟运行中，不会向外发送消息。'
+  state.friends=mutuals.slice(0,3).map(f=>({...f,enabled:true,until:0}))
+}
 if(main.dataset.tab){
   const observer=new MutationObserver(()=>{
     const tab=Array.from(main.querySelectorAll('[role=tab]')).find(el=>el.textContent===main.dataset.tab)

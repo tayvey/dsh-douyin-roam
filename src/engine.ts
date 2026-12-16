@@ -3,6 +3,15 @@ import { cleanBrowserChoice, resolveBrowser } from './browser-choice.js'
 import { replyWithMemory } from './context.js'
 import { SummaryFailure } from './compaction.js'
 import { ChatLoading } from './im.js'
+import {
+  MediaChanged,
+  MediaFailure,
+  mediaFeedback,
+  mediaLabels,
+  withoutFrames,
+  type MediaRef,
+  type MediaPart,
+} from './media.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
 import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
@@ -26,6 +35,7 @@ type Batch = {
   started: number
   due: number
   anchor: string
+  media: MediaRef[]
   controller?: AbortController
 }
 const minute = 60000
@@ -385,42 +395,51 @@ export class Roam {
     this.state.revision++
     await this.save()
   }
-  private async withFriendAccess<T>(revision: number, work: (valid: () => boolean) => Promise<T>) {
+  private friendAccess(revision: number) {
     const epoch = this.epoch
-    const valid = () =>
-      this.alive && this.epoch === epoch && this.state.revision === revision && this.phase === 'ready'
-    return this.queue(async () => {
-      if (this.phase !== 'ready' || !this.connected || !this.state.account)
-        throw new Notice('请在专用浏览器中登录，待后台显示「回复已暂停」后再选择好友。')
-      if (!valid()) throw new Notice('运行状态已变化，请重新选择好友。')
-      return work(valid)
-    })
+    const available = () =>
+      this.alive &&
+      this.connected &&
+      !!this.state.account &&
+      (this.phase === 'ready' || (this.phase === 'running' && this.active))
+    if (!available()) throw new Notice('请先在专用浏览器中登录并连接后台，再选择好友。')
+    if (this.state.revision !== revision) throw new Notice('运行状态已变化，请重新选择好友。')
+    return () => this.epoch === epoch && this.state.revision === revision && available()
   }
   async mutuals(revision: number) {
-    return this.withFriendAccess(revision, async (valid) => {
-      const list = await this.browser.mutuals(this.state.account, valid)
-      if (!valid()) throw new Notice('运行状态已变化，请重新读取好友。')
-      return list
-    })
+    const valid = this.friendAccess(revision)
+    const list = await this.browser.mutuals(this.state.account, valid)
+    if (!valid()) throw new Notice('运行状态已变化，请重新读取好友。')
+    return list
   }
   async addFriends(ids: string[], revision: number) {
-    return this.withFriendAccess(revision, async (valid) => {
-      if (this.state.friends.some((f) => ids.includes(f.id))) throw new Notice('此好友已添加。')
+    const valid = this.friendAccess(revision)
+    const selected = new Set(ids)
+    const checkSelection = () => {
+      if (!valid()) throw new Notice('运行状态已变化，已取消添加。')
+      if (this.state.friends.some((f) => selected.has(f.id))) throw new Notice('此好友已添加。')
+    }
+    // Only the account page and the final commit share the queue with chat polling and delivery.
+    await this.queue(async () => {
+      checkSelection()
       await this.identify(true)
-      if (!valid()) throw new Notice(this.phase === 'ready' ? '账号信息已变化，请重新选择好友。' : this.note)
-      // Commit the selection together, only after checking each actual profile.
-      const additions: Contact[] = []
-      for (const id of new Set(ids)) {
-        try {
-          const name = await this.browser.inspect(id)
-          additions.push({ name, id, enabled: true, until: 0 })
-        } catch (e) {
-          if (ids.length === 1) throw e
-          throw new Notice('本次未添加好友。主页尾号 ' + id.slice(-6) + ' 核验失败。' + reason(e))
-        }
-        if (!valid()) throw new Notice('运行状态已变化，已取消添加。')
+      if (!valid() && this.phase !== 'ready' && this.phase !== 'running') throw new Notice(this.note)
+    })
+    const additions: Contact[] = []
+    for (const id of selected) {
+      if (!valid()) throw new Notice('账号或运行状态已变化，已取消添加。')
+      try {
+        const name = await this.browser.inspect(id)
+        additions.push({ name, id, enabled: true, until: 0 })
+      } catch (e) {
+        if (ids.length === 1) throw e
+        throw new Notice('本次未添加好友。主页尾号 ' + id.slice(-6) + ' 核验失败。' + reason(e))
       }
-      if (additions.length > 1) await this.identify(true)
+    }
+    return this.queue(async () => {
+      // Another settings window may have added one of these friends during inspection.
+      checkSelection()
+      if (this.active || additions.length > 1) await this.identify(true)
       else if (!(await this.browser.hasSession())) throw new Notice('登录已失效，已取消添加。')
       if (!valid()) throw new Notice('账号或运行状态已变化，已取消添加。')
       this.state.friends.push(...additions)
@@ -564,9 +583,9 @@ export class Roam {
         continue
       }
       this.today().received++
-      if (!r.text || r.text.length > 1500 || (r.time && now - r.time > 5 * minute)) {
+      if ((!r.text && !r.media) || r.text.length > 1500 || (r.time && now - r.time > 5 * minute)) {
         this.cancel(id)
-        this.log('已跳过非文字、过期或过长的消息。')
+        this.log('已跳过不支持、过期或过长的消息。')
         continue
       }
       if (sensitive(r.text)) {
@@ -577,13 +596,19 @@ export class Roam {
       const prev = this.batches.get(id)
       this.cancel(id)
       const started = prev?.started ?? now
-      const input = prev ? prev.input + '\n' + r.text : r.text
-      if (input.length > 3000) continue
-      additions.push({ key: r.key, who: '好友', text: r.text })
+      const text = r.media ? '【' + mediaLabels[r.media.kind] + '】' : r.text
+      const input = prev ? prev.input + '\n' + text : text
+      const media = [...(prev?.media ?? []), ...(r.media ? [r.media] : [])]
+      if (input.length > 3000) {
+        this.log('本轮合并的来信过长，已跳过。')
+        continue
+      }
+      additions.push({ key: r.key, who: '好友', text })
       this.batches.set(id, {
         // Save the whole burst immediately but exclude it from the historical context.
         firstKey: prev?.firstKey ?? r.key,
         input,
+        media,
         started,
         due: Math.min(started + 12000, now + this.state.settings.merge * 1000),
         anchor: r.id,
@@ -595,32 +620,112 @@ export class Roam {
     this.markSeen(fresh.map((r) => r.key))
     await this.save()
   }
+  private async visuals(id: string, batch: Batch, signal: AbortSignal) {
+    const visuals: MediaPart[] = []
+    let vision = true
+    if (batch.media.some((ref) => ref.kind !== 'file' && ref.kind !== 'audio')) {
+      try {
+        await this.models.checkVision(this.state.settings, signal)
+      } catch (e) {
+        signal.throwIfAborted()
+        if (!(e instanceof MediaFailure)) throw e
+        vision = false
+        this.log(e.message)
+      }
+    }
+    let previews = 0
+    for (const ref of batch.media) {
+      signal.throwIfAborted()
+      if (ref.kind === 'file' || ref.kind === 'audio') {
+        visuals.push({ kind: ref.kind, frames: [] })
+        this.log(
+          ref.kind === 'file' ? '文件卡片没有预览，按看不到内容回复。' : '语音不转写，按听不到内容回复。',
+        )
+        continue
+      }
+      if (!vision || ++previews > 6) {
+        if (previews === 7) this.log('本轮仅提取前 6 项画面，其余按无法查看处理。')
+        visuals.push({ kind: ref.kind === 'image' ? 'unseenImage' : 'unseenVideo', frames: [] })
+        continue
+      }
+      const visual = await this.browser.media(id, ref, batch.anchor, signal).catch((e) => {
+        signal.throwIfAborted()
+        if (e instanceof MediaChanged) throw e
+        return undefined
+      })
+      signal.throwIfAborted()
+      if (visual?.frames.length) {
+        if (visual.kind === 'cover') this.log('视频暂时无法播放，本轮仅识别封面。')
+        visuals.push(visual)
+      } else {
+        this.log('未能读取' + mediaLabels[ref.kind] + '画面，将说明无法查看。')
+        visuals.push({ kind: ref.kind === 'image' ? 'unseenImage' : 'unplayable', frames: [] })
+      }
+    }
+    return visuals
+  }
   private generate(id: string, b: Batch) {
     const epoch = this.epoch
     const ctrl = (b.controller = new AbortController())
     const valid = () => !ctrl.signal.aborted && epoch === this.epoch && this.alive && this.batches.get(id) === b
     const s = this.state.settings
-    void replyWithMemory(this.models, this.memory, this.state.account, id, b, s, ctrl.signal, (metric, n) => {
+    const usage: Usage = (metric, n) => {
       if (valid()) this.today()[metric] += n
-    })
+    }
+    const generate = async () => {
+      let visuals = b.media.length ? await this.visuals(id, b, ctrl.signal) : []
+      if (!valid() || !this.allowed(id)) return
+      const reply = () =>
+        replyWithMemory(
+          this.models,
+          this.memory,
+          this.state.account,
+          id,
+          { ...b, visuals },
+          s,
+          ctrl.signal,
+          usage,
+        )
+      if (!visuals.length) return reply()
+      // A provider can reject images even if its catalog advertised them. Retry only
+      // generation, once, with this same friend's text and explicit visibility limits.
+      while (true) {
+        try {
+          return await reply()
+        } catch (e) {
+          if (!valid() || !this.allowed(id)) return
+          if (!(e instanceof MediaFailure || e instanceof ContextOverflow)) throw e
+          if (!visuals.some((v) => v.frames.length)) break
+          this.log('本轮画面未能交给模型，改用文字接话。')
+          visuals = visuals.map(withoutFrames)
+        }
+      }
+      this.log('未生成可用的媒体回复，改用简短提示。')
+      return { action: 'reply' as const, text: mediaFeedback(visuals) }
+    }
+    void generate()
       .then((result) =>
         this.queue(async () => {
           if (!valid() || !this.allowed(id)) return
           try {
             await this.save()
             if (!valid() || !this.allowed(id)) return
+            if (!result) return
             if (result.action !== 'reply' || sensitive(result.text)) {
-              this.logNoReply(result.action === 'reply' ? 'skip' : result.action)
+              this.logNoReply(result.action === 'human' ? restrictedAction(s.role) : 'skip')
               return
             }
-            await this.deliver(id, b.anchor, result.text, valid)
+            await this.deliver(id, b, result.text, valid)
           } finally {
             if (this.batches.get(id) === b) this.batches.delete(id)
           }
         }),
       )
       .catch((e) => {
-        if (valid() && (e instanceof ContextOverflow || e instanceof SummaryFailure)) {
+        if (
+          valid() &&
+          (e instanceof ContextOverflow || e instanceof SummaryFailure || e instanceof MediaChanged)
+        ) {
           this.batches.delete(id)
           this.log(e.message)
           void this.save().catch(() => {})
@@ -629,7 +734,7 @@ export class Roam {
         if (epoch === this.epoch && !ctrl.signal.aborted && this.alive) this.fail(e)
       })
   }
-  private async deliver(id: string, anchor: string, body: string, current: () => boolean) {
+  private async deliver(id: string, { anchor, media }: Batch, body: string, current: () => boolean) {
     const s = this.state
     const valid = () =>
       current() && this.active && s.friends.some((f) => f.id === id && f.enabled && f.until <= this.clock())
@@ -653,7 +758,7 @@ export class Roam {
       const text = formatReply(prefix, body)
       let ok: string | false
       try {
-        ok = await this.browser.send(id, s.account, anchor, text, valid, prepare)
+        ok = await this.browser.send(id, s.account, anchor, text, valid, prepare, media)
       } catch (e) {
         if (e instanceof SendUnconfirmed || (s.pending[id] && !(e instanceof Notice))) {
           s.pending[id] ??= digest(id, anchor)

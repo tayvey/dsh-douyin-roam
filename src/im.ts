@@ -1,4 +1,5 @@
 import type { Page, Response } from 'playwright-core'
+import type { MediaRef } from './media.js'
 import { Notice, profileId } from './state.js'
 
 const origin = 'https://www.douyin.com'
@@ -56,6 +57,7 @@ export function messageTime(stamp: string) {
 }
 
 type Message = {
+  clientId?: string
   conversationType: number
   conversationId: string
   serverId: string
@@ -139,7 +141,14 @@ export async function imSnapshot(
       if (!recipient?.uid || !recipient.sec_uid) return 'profile'
       const nodes = [...panel.querySelectorAll<HTMLElement>('[data-message-server-id]')].filter(visible)
       if (!nodes.length) return 'messages'
-      const rows: { raw: string; side: 'out' | 'in'; text: string; stamp: string; index: string }[] = []
+      const rows: {
+        raw: string
+        side: 'out' | 'in'
+        text: string
+        stamp: string
+        index: string
+        media?: MediaRef
+      }[] = []
       const seen = new Set<string>()
       const temporary = (value?: string) => value == null || value === '' || value === '0'
       let sending = false
@@ -177,26 +186,43 @@ export async function imSnapshot(
         if (!index || !/^\d{1,20}$/.test(index)) return null
         const stamp = msg.createdAt instanceof Date ? msg.createdAt.getTime() : NaN
         let text = ''
+        let media: MediaRef | undefined
         // A mutual friend's history can still contain stranger-marked messages.
         // Keep their verified position for deduplication and send checks, never their content.
-        if (
-          msg.isStrangerMessage === false &&
-          msg.type === 7 &&
-          msg.serverStatus === 0 &&
-          msg.isNormalMsg &&
-          !msg.isRecalled &&
-          typeof msg.content === 'string' &&
-          msg.content.length <= 65536
-        ) {
-          try {
-            const body = JSON.parse(msg.content)
-            if (typeof body?.text === 'string') text = body.text.trim()
-          } catch {}
+        if (msg.isStrangerMessage === false && msg.serverStatus === 0 && msg.isNormalMsg && !msg.isRecalled) {
+          const message = msg.serverId
+          if (!msg.isFromMe && msg.type === 17) media = { kind: 'audio', message }
+          else if (!msg.isFromMe && msg.type === 27) media = { kind: 'image', message }
+          else if (!msg.isFromMe && msg.type === 30)
+            media = {
+              kind: 'video',
+              message,
+              client: typeof msg.clientId === 'string' ? msg.clientId : undefined,
+            }
+          else if (
+            (msg.type === 7 || (!msg.isFromMe && (msg.type === 8 || msg.type === 150))) &&
+            typeof msg.content === 'string' &&
+            msg.content.length <= 65536
+          ) {
+            try {
+              const body = JSON.parse(msg.content)
+              if (msg.type === 7 && typeof body?.text === 'string') text = body.text.trim()
+              if (msg.type === 8 && typeof body?.itemId === 'string' && /^\d{6,22}$/.test(body.itemId))
+                media = { kind: 'share', message, item: body.itemId }
+              if (msg.type === 150 && typeof body?.name === 'string') {
+                if (/\.(?:mp3|wav|m4a|aac|flac|ogg|opus|amr)$/i.test(body.name))
+                  media = { kind: 'audio', message }
+                else if (/\.(?:jpe?g|png|webp|gif|avif|heic|mp4|webm|mov|m4v|mkv|avi)$/i.test(body.name))
+                  media = { kind: 'file', message }
+              }
+            } catch {}
+          }
         }
         rows.push({
           raw: msg.serverId,
           side: msg.isFromMe ? 'out' : 'in',
           text,
+          media,
           stamp:
             Number.isSafeInteger(stamp) && stamp >= 1e12 && stamp <= Date.now() + 60000
               ? String(stamp)
@@ -224,6 +250,12 @@ export async function imSnapshot(
   if (!result) return
   return {
     ...result,
-    rows: result.rows.map(({ raw, side, text, stamp }) => ({ raw, side, text, time: messageTime(stamp) })),
+    rows: result.rows.map(({ raw, side, text, stamp, media }) => ({
+      raw,
+      side,
+      text,
+      media,
+      time: messageTime(stamp),
+    })),
   }
 }

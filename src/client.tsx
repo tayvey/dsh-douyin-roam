@@ -351,7 +351,7 @@ export function Panel({ updates }: { updates: Updates }) {
                         {forget.friend
                           ? `将清空与「${forget.friend.name}」（尾号 ${forget.friend.id.slice(-6)}）的本机记忆`
                           : '将清空当前账号的全部本机记忆，包括已移除的好友'}
-                        ，并取消相应的待发回复。此操作无法撤销，不影响抖音聊天记录。
+                        ，并取消相应的待发回复。此操作无法撤销，不影响抖音聊天记录，也不会删除 DSH 附件。
                       </>
                     ) : (
                       '将关闭专用浏览器，清除本机登录、插件好友名单和账号设置。保留本机聊天记忆和浏览器选择。此操作无法撤销，不影响其他设备。'
@@ -514,6 +514,7 @@ export function Panel({ updates }: { updates: Updates }) {
                     {cat.models.map((m, i) => (
                       <option key={i} value={i}>
                         {m.providerName} / {m.name}
+                        {m.vision ? ' · 支持图片' : ''}
                       </option>
                     ))}
                   </select>
@@ -532,6 +533,9 @@ export function Panel({ updates }: { updates: Updates }) {
                   </label>
                 )}
               </div>
+              {cat.models[modelIndex]?.vision === false && (
+                <small>当前模型不支持图片输入。收到图片或视频时，会按设定的语气告诉好友看不到内容。</small>
+              )}
               <small>只使用模型聊天能力，不向好友开放工作区文件、命令、技能或其他会话。</small>
               <h3 className="row">角色与性格</h3>
               <div className="grid">
@@ -620,10 +624,12 @@ export function Panel({ updates }: { updates: Updates }) {
                 )}
               </div>
               <p className="muted">
-                打开「自动回复」后，AI
-                会回复名单中好友的新文字私信。移除好友会保留本机记忆，重新添加后可接着聊。
+                {running
+                  ? '自动回复已开启。新好友的单聊核对完成后，AI 只回复之后收到的新消息。'
+                  : '打开「自动回复」后，AI 会回复名单中好友的新私信。'}
+                移除好友会保留本机记忆，重新添加后可接着聊。
               </p>
-              {ready ? (
+              {ready || running ? (
                 <FriendPicker
                   key={v.account + ':' + v.revision}
                   friends={v.friends}
@@ -633,13 +639,7 @@ export function Panel({ updates }: { updates: Updates }) {
                   run={run}
                 />
               ) : (
-                <p className="guide">
-                  {running ? (
-                    <>添加好友前，请先关闭自动回复。 {goTo('reply', '前往自动回复')}</>
-                  ) : (
-                    connectionHint
-                  )}
-                </p>
+                <p className="guide">{connectionHint}</p>
               )}
               {v.friends.map((f) => {
                 const action = (action: 'resolve' | 'resolveResume' | 'resume' | 'remove') =>
@@ -694,7 +694,7 @@ export function Panel({ updates }: { updates: Updates }) {
                 <div className="bar">
                   <div className="grow">
                     <h3>好友私信</h3>
-                    <p className="muted">仅回复指定好友的新文字私信。</p>
+                    <p className="muted">仅回复指定好友的新私信。支持文字、图片和视频画面。</p>
                   </div>
                   <button
                     type="button"
@@ -745,8 +745,11 @@ export function Panel({ updates }: { updates: Updates }) {
                 </small>
                 <small id={memoryHint} className="row">
                   每位好友的聊天记忆相互独立。来信和记忆（含摘要及暂停期间的对话）会发送给所选模型提供方。
-                  接近上下文上限时，DSH 会将早期对话发给摘要模型提供方进行压缩，消耗模型额度。
-                  原文和摘要以明文保存在本机，可在「指定好友」中手动清空。
+                  识别图片和视频需要支持图片输入的模型。DSH
+                  会在本机保存并提交图片预览和视频抽帧，不传音频。播放可能留下观看记录。
+                  看不到画面、视频打不开或收到语音时，会按设定的语气告诉好友。接近上下文上限时，DSH
+                  会将早期对话发给摘要模型提供方进行压缩，消耗模型额度。
+                  原文和摘要以明文保存在本机，可在「指定好友」中手动清空。清空记忆不会删除 DSH 附件。
                 </small>
               </div>
               <div className="box">

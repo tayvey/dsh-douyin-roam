@@ -1,5 +1,6 @@
 import { summaryRequest, SummaryFailure } from './compaction.js'
 import type { ChatMemory } from './memory.js'
+import { mediaFeedback, unavailable, withoutFrames, type MediaPart } from './media.js'
 import {
   ContextOverflow,
   estimateTokens,
@@ -14,17 +15,40 @@ function overhead({ system, data }: { system: string; data: object }) {
   return estimateTokens(system) + estimateTokens(JSON.stringify(data)) + 64
 }
 
+// Keep one view per item before spending a small context window on extra video frames.
+function fitFrames(parts: MediaPart[], limit: number) {
+  const counts = parts.map(() => 0)
+  for (let round = 0; round < 3 && limit > 0; round++) {
+    for (const [i, part] of parts.entries()) {
+      if (part.frames.length <= round) continue
+      counts[i] = round + 1
+      if (!--limit) break
+    }
+  }
+  return parts.map((part, i) => {
+    const count = counts[i]!
+    if (!count) return withoutFrames(part)
+    if (part.kind !== 'video' || count === part.frames.length) return part
+    const frames = part.frames
+    return {
+      ...part,
+      frames: count === 1 ? [frames[Math.floor(frames.length / 2)]!] : [frames[0]!, frames.at(-1)!],
+    }
+  })
+}
+
 export async function replyWithMemory(
   models: Models,
   memory: ChatMemory,
   account: string,
   id: string,
-  batch: { firstKey: string; input: string },
+  batch: { firstKey: string; input: string; visuals?: MediaPart[] },
   settings: Settings,
   signal: AbortSignal,
   usage: Usage,
 ): Promise<Decision> {
   const { firstKey, input } = batch
+  let visuals = batch.visuals
   const capacity = await models.contextWindow(settings, signal)
   signal.throwIfAborted()
   const window = capacity && Number.isSafeInteger(capacity) && capacity > 0 ? capacity : 8192
@@ -32,7 +56,13 @@ export async function replyWithMemory(
   // Leave headroom for tokenization differences as well as the requested output.
   let budget = Math.floor(window * 0.88) - maxTokens
   const cursor = memory.start(account, id, firstKey)
-  const replyBase = (summary?: string) => overhead(replyRequest(settings, [], input, summary))
+  if (visuals?.some((v) => v.frames.length)) {
+    const base = overhead(replyRequest(settings, [], input, undefined, visuals))
+    visuals = fitFrames(visuals, Math.floor((budget - base - 512) / 900))
+  }
+  const imageBudget = visuals?.reduce((total, v) => total + 900 * v.frames.length, 0) ?? 0
+  const replyBase = (summary?: string) =>
+    overhead(replyRequest(settings, [], input, summary, visuals)) + imageBudget
   // A checkpoint from a much larger model may not fit. Rebuild from the retained
   // originals instead of losing those turns or permanently blocking this friend.
   if (cursor.summary && replyBase(cursor.summary) > budget) {
@@ -51,14 +81,17 @@ export async function replyWithMemory(
     const chunk = memory.range(account, id, through, before, Math.max(room, summaryRoom))
     if (!chunk.more && chunk.tokens <= room) {
       try {
-        return await models.reply(
+        const result = await models.reply(
           settings,
           chunk.lines.map(({ line }) => line),
           input,
           signal,
           usage,
-          { summary, maxTokens },
+          { summary, maxTokens, visuals },
         )
+        if (result.action === 'skip' && visuals?.some(unavailable))
+          return { action: 'reply', text: mediaFeedback(visuals) }
+        return result
       } catch (e) {
         if (!(e instanceof ContextOverflow) || retried || !chunk.tokens) throw e
         // The provider rejected the estimate. Replan once from the last saved summary.

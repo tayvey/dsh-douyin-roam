@@ -6,6 +6,7 @@ import { ChatLoading } from '../lib/im.js'
 import { ChatMemory } from '../lib/memory.js'
 import { freshStats, initial, Notice, schema, settings } from '../lib/state.js'
 import { SendSkipped, SendUnconfirmed } from '../lib/browser.js'
+import { MediaChanged, MediaFailure } from '../lib/media.js'
 import { assistantLabel, formatReply } from '../lib/shared.js'
 import { decode } from '../lib/model.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -50,6 +51,7 @@ async function harness(reply, send, restore, history, memory = new ChatMemory(':
   }
   const models = {
     async check() {},
+    async checkVision() {},
     async contextWindow() {
       return 8192
     },
@@ -547,11 +549,11 @@ test('mutual choices stay out of state, models and messages, and become invalid 
     count++
     return list
   }
-  await assert.rejects(h.engine.mutuals(revision), /回复已暂停/)
+  assert.deepEqual(await h.engine.mutuals(revision), list)
   await h.engine.control('pause')
   await assert.rejects(h.engine.mutuals(revision + 1), /状态已变化/)
   assert.deepEqual(await h.engine.mutuals(revision), list)
-  assert.equal(count, 1)
+  assert.equal(count, 2)
   assert.doesNotMatch(JSON.stringify([h.engine.view(), h.saved]), /候选人|peer-new/)
   const waiting = Promise.withResolvers()
   h.bridge.mutuals = () => waiting.promise
@@ -561,8 +563,125 @@ test('mutual choices stay out of state, models and messages, and become invalid 
   waiting.resolve(list)
   await assert.rejects(reading, /状态已变化/)
   await takeover
-  await assert.rejects(h.engine.mutuals(revision), /回复已暂停/)
+  await assert.rejects(h.engine.mutuals(revision), /连接后台/)
+  await assert.rejects(h.engine.addFriends(['peer-new'], revision), /连接后台/)
   assert.equal(h.calls.length + h.sends.length, 0)
+  await h.engine.dispose()
+})
+
+test('slow friend discovery and profile checks allow existing replies and only new messages from additions', async () => {
+  const h = await harness()
+  const { revision } = h.state
+  const ids = ['peer-1', 'peer-2']
+  const list = Promise.withResolvers()
+  h.bridge.mutuals = () => list.promise
+  const reading = h.engine.mutuals(revision)
+  h.rows[a].push(msg('1', '选择期间'))
+  await h.tick()
+  assert.equal(h.sends[0].id, a)
+  list.resolve({ items: ids.map((id) => ({ id, name: id })), partial: false })
+  await reading
+  const checking = Promise.withResolvers()
+  h.bridge.inspect = async (id) => (id === ids[0] ? id : checking.promise)
+  const adding = h.engine.addFriends(ids, revision)
+  await settle()
+  h.rows[b].push(msg('2', '核对期间'))
+  await h.tick()
+  assert.equal(h.sends[1].id, b)
+  assert.equal(h.saved.friends.length, 2)
+  checking.resolve(ids[1])
+  await adding
+  assert.equal(h.engine.view().phase, 'running')
+  assert.equal(h.saved.autoReply, true)
+  assert.deepEqual(
+    h.saved.friends.map((f) => f.id),
+    [a, b, ...ids],
+  )
+  for (const id of ids) h.rows[id] = [msg('old', '历史未读')]
+  await h.tick()
+  assert.equal(h.calls.length, 2)
+  h.rows[ids[0]].push(msg('new', '刚发的'))
+  await h.tick()
+  assert.deepEqual(h.calls[2], { input: '刚发的', context: [] })
+  assert.deepEqual(
+    h.sends.map((s) => s.id),
+    [a, b, ids[0]],
+  )
+  await h.engine.dispose()
+})
+
+test('adding friends preserves in-flight replies, held friends and pending deliveries', async () => {
+  const result = Promise.withResolvers()
+  const h = await harness(() => result.promise)
+  h.rows[a].push(msg('incoming'))
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  h.state.pending[b] = 'unconfirmed'
+  const held = { id: 'peer-held', name: '本人接管', enabled: true, until: h.now + 60000 }
+  h.state.friends.push({ ...held })
+  h.bridge.inspect = async (id) => {
+    if (id === 'bad-id') throw new Notice('未互关')
+    return '新好友'
+  }
+  await assert.rejects(h.engine.addFriends(['peer-1', 'bad-id'], h.state.revision), /未互关/)
+  assert.deepEqual(
+    h.state.friends.map((f) => f.id),
+    [a, b, held.id],
+  )
+  await h.engine.addFriends(['peer-1'], h.state.revision)
+  assert.deepEqual(h.engine.view().uncertain, [b])
+  assert.deepEqual(h.saved.friends[2], held)
+  result.resolve({ action: 'reply', text: '未被取消' })
+  await settle()
+  assert.deepEqual(h.sends, [{ id: a, account: 'owner', text: '未被取消' }])
+  await h.engine.dispose()
+})
+
+test('two windows cannot append the same friend twice while running', async () => {
+  const h = await harness()
+  const add = () => h.engine.addFriends(['peer-new'], h.state.revision)
+  const results = await Promise.allSettled([add(), add()])
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.match(results.find((r) => r.status === 'rejected').reason.message, /已添加/)
+  assert.deepEqual(
+    h.saved.friends.map((f) => f.id),
+    [a, b, 'peer-new'],
+  )
+  await h.engine.dispose()
+})
+
+test('taking over during a live addition invalidates it even after returning to the same account', async () => {
+  const h = await harness()
+  const waiting = Promise.withResolvers()
+  const inspected = []
+  h.bridge.inspect = async (id) => {
+    inspected.push(id)
+    return waiting.promise
+  }
+  const adding = h.engine.addFriends(['peer-1', 'peer-2'], h.state.revision)
+  await settle()
+  await h.engine.control('manual')
+  await h.engine.control('connect')
+  assert.equal(h.engine.view().phase, 'running')
+  waiting.resolve('已过期')
+  await assert.rejects(adding, /取消添加/)
+  assert.deepEqual(inspected, ['peer-1'])
+  assert.deepEqual(
+    h.saved.friends.map((f) => f.id),
+    [a, b],
+  )
+  await h.engine.dispose()
+})
+
+test('switching accounts during a single live addition prevents saving it', async () => {
+  const h = await harness()
+  h.bridge.inspect = async () => {
+    h.switch()
+    return '不应保存'
+  }
+  await assert.rejects(h.engine.addFriends(['peer-new'], h.state.revision), /取消添加/)
+  assert.equal(h.engine.view().phase, 'error')
+  assert.equal(h.saved.friends.length, 2)
   await h.engine.dispose()
 })
 
@@ -880,9 +999,8 @@ test('disk memory survives restart, removal and re-add without importing the gap
 
   h.rows[a].push(msg('5', '移除期间的内容'))
   const restored = await harness(undefined, undefined, schema.parse(next.saved), h.rows, new ChatMemory(file))
-  await restored.engine.control('pause')
   await restored.engine.addFriends([a], restored.engine.view().revision)
-  await restored.engine.control('start')
+  assert.equal(restored.engine.view().phase, 'running')
   await restored.tick()
   assert.equal(restored.calls.length, 0)
   restored.rows[a].push(msg('6', '接着聊'))
@@ -1088,6 +1206,291 @@ test('a filtered message advances only its chat cursor and cancels a queued repl
   }
 })
 
+const mediaMessage = (id, kind) => ({ ...msg(id, ''), media: { kind, message: 'secret-' + id } })
+test('merge a question, file card and visible media in order, without retaining images or crossing chats', async () => {
+  const memory = new ChatMemory(':memory:')
+  const h = await harness(undefined, undefined, undefined, undefined, memory)
+  h.state.settings.merge = 2
+  const captured = []
+  const requests = []
+  h.bridge.media = async (id, ref, anchor) => {
+    captured.push([id, ref.kind, anchor])
+    return { kind: ref.kind === 'share' ? 'cover' : ref.kind, frames: [Buffer.from('private-preview')] }
+  }
+  h.models.reply = async (_, history, input, signal, usage, opts) => {
+    requests.push({ input, history, visuals: opts.visuals })
+    return { action: 'reply', text: '是雪山' }
+  }
+  h.rows[a].push(msg('q', '认得这个吗'), mediaMessage('file', 'file'))
+  await h.tick()
+  h.rows[a].push(mediaMessage('photo', 'image'), mediaMessage('clip', 'video'), mediaMessage('shared', 'share'))
+  await h.tick(1000)
+  assert.equal(captured.length, 0)
+  await h.tick(2000)
+  assert.deepEqual(captured, [
+    [a, 'image', 'shared'],
+    [a, 'video', 'shared'],
+    [a, 'share', 'shared'],
+  ])
+  assert.equal(requests.length, 1)
+  assert.deepEqual(requests[0].history, [])
+  assert.deepEqual(
+    requests[0].visuals.map((v) => v.kind),
+    ['file', 'image', 'video', 'cover'],
+  )
+  assert.equal(requests[0].input, '认得这个吗\n【媒体文件】\n【图片】\n【视频】\n【分享的视频】')
+  assert.equal(h.sends.length, 1)
+  assert.match(JSON.stringify(h.engine.view().logs), /仅识别封面/)
+  assert.doesNotMatch(
+    JSON.stringify([h.saved, h.engine.view(), rawMessages(memory, 'owner', a)]),
+    /secret-|private-preview|base64|Buffer/,
+  )
+  h.rows[b].push(msg('other', '你好'))
+  await h.tick()
+  await h.tick(2000)
+  assert.deepEqual(requests[1], { input: '你好', history: [], visuals: [] })
+  assert.equal(captured.length, 3)
+  await h.engine.dispose()
+})
+test('media is never extracted on startup, while catching up, after opt-out or for stale messages', async () => {
+  const h = await harness(undefined, undefined, undefined, { [a]: [mediaMessage('old', 'video')], [b]: [] })
+  let captures = 0
+  h.bridge.media = async () => {
+    captures++
+  }
+  await h.engine.control('pause')
+  h.rows[a].push(mediaMessage('paused', 'image'))
+  await h.engine.control('start')
+  await h.tick()
+  h.rows[a].push({ ...mediaMessage('stale', 'image'), time: h.now - 301000 })
+  h.rows[b].push(mediaMessage('stop', 'video'), msg('out', '别自动回了'))
+  await h.tick()
+  assert.equal(captures, 0)
+  assert.equal(h.calls.length + h.sends.length, 0)
+  assert.equal(h.engine.view().phase, 'running')
+  await h.engine.dispose()
+})
+test('media extraction or model failure leaves other conversations and later text running', async () => {
+  const h = await harness()
+  h.bridge.media = async () => {
+    throw new Error('private-link')
+  }
+  h.rows[a].push(mediaMessage('image', 'image'))
+  h.rows[b].push(msg('b'))
+  await h.tick()
+  assert.deepEqual(h.sends.map((s) => s.id).sort(), [a, b])
+  assert.match(
+    h.engine
+      .view()
+      .logs.map((l) => l.message)
+      .join(''),
+    /读取图片画面/,
+  )
+  assert.doesNotMatch(JSON.stringify(h.engine.view()), /private-link/)
+  h.bridge.media = async () => ({ kind: 'video', frames: [Buffer.from('private')] })
+  const reply = h.models.reply
+  h.models.reply = async () => {
+    throw new MediaFailure('当前模型不支持图片输入')
+  }
+  h.rows[a].push(mediaMessage('clip', 'video'))
+  await h.tick()
+  assert.match(h.sends.at(-1).text, /看不了视频/)
+  assert.match(JSON.stringify(h.engine.view().logs), /改用文字/)
+  h.models.reply = reply
+  h.rows[a].push(msg('ok'))
+  await h.tick()
+  assert.deepEqual(
+    h.sends.slice(2).map((v) => v.id),
+    [a, a],
+  )
+  assert.equal(h.engine.view().phase, 'running')
+  await h.engine.dispose()
+})
+test('unavailable media gets one conversational reply using the persona, previous turns and available text', async () => {
+  const memory = new ChatMemory(':memory:')
+  const h = await harness(undefined, undefined, undefined, undefined, memory)
+  h.state.settings.persona = '熟人闲聊，语气简短'
+  h.state.settings.role = 'assistant'
+  let previews = 0
+  h.bridge.media = async () => {
+    previews++
+  }
+  h.models.checkVision = async () => {
+    throw new MediaFailure('模型不支持图片输入')
+  }
+  const requests = []
+  h.models.reply = async (s, history, input, signal, usage, opts) => {
+    requests.push({ persona: s.persona, history, input, parts: opts.visuals })
+    return { action: 'reply', text: '还是那座山吗？图我这儿看不到，给我讲讲呗' }
+  }
+  memory.append('owner', a, [{ key: 'yesterday', who: '好友', text: '周末去爬山了' }])
+  h.rows[a].push(
+    msg('q', '猜猜是哪儿'),
+    mediaMessage('1', 'image'),
+    mediaMessage('2', 'share'),
+    mediaMessage('3', 'audio'),
+    mediaMessage('4', 'file'),
+  )
+  await h.tick()
+  await h.tick()
+  assert.equal(previews, 0)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].persona, h.state.settings.persona)
+  assert.deepEqual(requests[0].history, [{ who: '好友', text: '周末去爬山了' }])
+  assert.equal(requests[0].input, '猜猜是哪儿\n【图片】\n【分享的视频】\n【语音】\n【媒体文件】')
+  assert.deepEqual(
+    requests[0].parts.map((p) => p.kind),
+    ['unseenImage', 'unseenVideo', 'audio', 'file'],
+  )
+  assert.ok(requests[0].parts.every((p) => !p.frames.length))
+  assert.equal(h.sends.length, 1)
+  assert.equal(h.sends[0].text, assistantLabel + '还是那座山吗？图我这儿看不到，给我讲讲呗')
+  assert.equal(rawMessages(memory, 'owner', a).at(-1).text, '还是那座山吗？图我这儿看不到，给我讲讲呗')
+  await h.engine.dispose()
+})
+test('rejected visual input retries only generation, never delivery, with no frames or stale visual claims', async () => {
+  const h = await harness()
+  h.bridge.media = async (_, ref) => ({
+    kind: ref.kind === 'share' ? 'cover' : 'image',
+    frames: [Buffer.from('hidden')],
+  })
+  const requests = []
+  h.models.reply = async (_, history, input, signal, usage, opts) => {
+    requests.push(opts.visuals)
+    if (requests.length === 1) throw new MediaFailure('unsupported image')
+    return { action: 'reply', text: '视频没打开，能再发下吗？' }
+  }
+  h.rows[a].push(mediaMessage('1', 'image'), mediaMessage('2', 'share'))
+  await h.tick()
+  await h.tick()
+  assert.equal(h.sends.length, 1)
+  assert.equal(h.sends[0].text, '视频没打开，能再发下吗？')
+  assert.deepEqual(
+    requests[0].map((p) => p.kind),
+    ['image', 'cover'],
+  )
+  assert.deepEqual(requests[1], [
+    { kind: 'unseenImage', frames: [] },
+    { kind: 'unplayable', frames: [] },
+  ])
+  assert.equal(requests.length, 2)
+  await h.engine.dispose()
+})
+test('a broken video and a usable photo in the same burst keep their positions', async () => {
+  const h = await harness()
+  h.bridge.media = async (_, ref) =>
+    ref.kind === 'image' ? { kind: 'image', frames: [Buffer.from('one')] } : undefined
+  let parts
+  h.models.reply = async (_, history, input, signal, usage, opts) => {
+    parts = opts.visuals
+    return { action: 'reply', text: '图里的雪山真好看！视频我这边没打开' }
+  }
+  h.rows[a].push(mediaMessage('1', 'video'), mediaMessage('2', 'image'))
+  await h.tick()
+  assert.deepEqual(
+    parts.map((p) => p.kind),
+    ['unplayable', 'image'],
+  )
+  assert.equal(h.sends.length, 1)
+  assert.match(h.sends[0].text, /雪山.*视频/)
+  await h.engine.dispose()
+})
+test('feedback still reaches the original friend if only unreadable media was sent and the model skips', async () => {
+  for (const [kind, expected] of [
+    ['audio', /听不了.*打字/],
+    ['file', /直接发图片/],
+    ['image', /图.*看不到/],
+    ['share', /视频.*再发/],
+    ['video', /封面.*播不出来/],
+  ]) {
+    const h = await harness(async () => ({ action: 'skip' }))
+    h.bridge.media = async () =>
+      kind === 'video' ? { kind: 'cover', frames: [Buffer.from('cover')] } : undefined
+    h.rows[a].push(mediaMessage('1', kind))
+    await h.tick()
+    await h.tick()
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.sends.length, 1)
+    assert.match(h.sends[0].text, expected)
+    assert.equal(h.sends[0].id, a)
+    assert.equal(h.engine.view().phase, 'running')
+    await h.engine.dispose()
+  }
+})
+test('text plus an unplayable clip gets feedback even when the model skips the question', async () => {
+  const h = await harness(async () => ({ action: 'skip' }))
+  h.bridge.media = async () => undefined
+  h.rows[a].push(msg('q', '这里面说啥了'), mediaMessage('film', 'video'))
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.sends.length, 1)
+  assert.match(h.sends[0].text, /视频.*播不了/)
+  await h.engine.dispose()
+})
+test('a long media burst limits player reads but still answers the latest message', async () => {
+  const h = await harness()
+  let previews = 0
+  h.bridge.media = async () => {
+    previews++
+    return { kind: 'image', frames: [Buffer.from('fixture')] }
+  }
+  let parts
+  h.models.reply = async (_, history, input, signal, usage, opts) => {
+    parts = opts.visuals
+    return { action: 'reply', text: '后面那张我没看到，能单独发下吗？' }
+  }
+  h.rows[a].push(
+    ...Array.from({ length: 7 }, (_, i) => mediaMessage(String(i), 'image')),
+    msg('q', '最后一张怎么样'),
+  )
+  await h.tick()
+  assert.equal(previews, 6)
+  assert.equal(parts.length, 7)
+  assert.equal(parts.at(-1).kind, 'unseenImage')
+  assert.equal(h.sends.length, 1)
+  await h.engine.dispose()
+})
+test('feedback respects withdrawal, opt-out, manual takeover, human review and cancellation', async () => {
+  const h = await harness(async () => ({ action: 'human' }))
+  h.bridge.media = async () => {
+    throw new MediaChanged()
+  }
+  h.rows[a].push(mediaMessage('1', 'video'))
+  await h.tick()
+  assert.equal(h.calls.length, 0)
+  h.rows[a].push(mediaMessage('2', 'audio'))
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  const pending = Promise.withResolvers()
+  h.models.reply = () => pending.promise
+  h.rows[a].push(mediaMessage('3', 'audio'))
+  h.rows[b].push(mediaMessage('4', 'file'), msg('5', '别自动回了'))
+  await h.tick()
+  h.rows[a].push(msg('6', '我来回', 'out'))
+  await h.tick()
+  pending.resolve({ action: 'skip' })
+  await h.tick()
+  assert.deepEqual(h.sends, [])
+  assert.equal(h.engine.view().phase, 'running')
+  await h.engine.dispose()
+})
+test('removing a friend aborts visual processing before a late frame can reach the model', async () => {
+  const h = await harness()
+  const job = Promise.withResolvers()
+  let signal
+  h.bridge.media = async (id, ref, anchor, abort) => {
+    signal = abort
+    return job.promise
+  }
+  h.rows[a].push(mediaMessage('clip', 'video'))
+  await h.tick()
+  await h.engine.friend(a, 'remove')
+  assert.ok(signal.aborted)
+  job.resolve({ kind: 'video', frames: [Buffer.from('late')] })
+  await h.tick()
+  assert.equal(h.calls.length + h.sends.length, 0)
+  await h.engine.dispose()
+})
 test('incoming opt-out disables friend, unsupported and sensitive content never reach model', async () => {
   const h = await harness()
   h.rows[a].push(msg('1', ''), msg('2', '转账'), msg('3', '别自动回了'))
