@@ -1,6 +1,7 @@
 import { summaryRequest, SummaryFailure } from './compaction.js'
+import type { VideoInfo } from './video.js'
 import type { ChatMemory } from './memory.js'
-import { MediaFailure, mediaFeedback, unavailable, withoutFrames, type MediaPart } from './media.js'
+import { isClip, MediaFailure, mediaFeedback, unavailable, withoutFrames, type MediaPart } from './media.js'
 import {
   ContextOverflow,
   estimateTokens,
@@ -23,9 +24,17 @@ function overhead({ system, data }: { system: string; data: object }) {
 }
 
 // Keep one view per item before spending a small context window on extra video frames.
+function evenly<T>(items: T[], count: number) {
+  if (items.length <= count) return items
+  if (count === 1) return [items[Math.floor(items.length / 2)]!]
+  return Array.from({ length: count }, (_, i) => items[Math.round((i * (items.length - 1)) / (count - 1))]!)
+}
+
 function fitFrames(parts: MediaPart[], limit: number) {
   const counts = parts.map(() => 0)
-  for (let round = 0; round < 3 && limit > 0; round++) {
+  limit = Math.min(24, limit)
+  const rounds = Math.max(0, ...parts.map((p) => p.frames.length))
+  for (let round = 0; round < rounds && limit > 0; round++) {
     for (const [i, part] of parts.entries()) {
       if (part.frames.length <= round) continue
       counts[i] = round + 1
@@ -34,14 +43,39 @@ function fitFrames(parts: MediaPart[], limit: number) {
   }
   return parts.map((part, i) => {
     const count = counts[i]!
-    if (!count) return withoutFrames(part)
+    if (!count) return part.frames.length ? withoutFrames(part) : part
     if (part.kind !== 'video' || count === part.frames.length) return part
-    const frames = part.frames
     return {
       ...part,
-      frames: count === 1 ? [frames[Math.floor(frames.length / 2)]!] : [frames[0]!, frames.at(-1)!],
+      frames: evenly(part.frames, count),
+      video: { ...part.video, times: part.video.times && evenly(part.video.times, count) },
     }
   })
+}
+
+// Reduce supplemental text across all clips together. Preserve the captions
+// and the order of time-coded material longer than spectator reactions.
+function fitVideoText(parts: MediaPart[], fits: (parts: MediaPart[]) => boolean) {
+  const trim = (fn: (v: VideoInfo) => VideoInfo) => {
+    parts = parts.map((p) => (isClip(p) ? { ...p, video: fn(p.video) } : p))
+  }
+  for (const count of [5, 2, 0]) {
+    if (fits(parts)) return parts
+    trim((v) => ({
+      ...v,
+      comments: count ? v.comments?.slice(0, count) : undefined,
+      danmaku: count && v.danmaku ? evenly(v.danmaku, count * 2) : undefined,
+    }))
+  }
+  for (const count of [12, 5, 2, 0]) {
+    if (fits(parts)) return parts
+    trim((v) => ({ ...v, subtitles: count && v.subtitles ? evenly(v.subtitles, count) : undefined }))
+  }
+  for (const length of [120, 48, 0]) {
+    if (fits(parts)) return parts
+    trim((v) => ({ ...v, caption: v.caption?.slice(0, length) || undefined }))
+  }
+  return parts
 }
 
 export async function replyWithMemory(
@@ -63,9 +97,31 @@ export async function replyWithMemory(
   // Leave headroom for tokenization differences as well as the requested output.
   let budget = Math.floor(window * 0.88) - maxTokens
   const cursor = memory.start(account, id, firstKey)
+  const historyRoom = Math.min(
+    Math.floor(budget / 5),
+    512 + (cursor.summary ? estimateTokens(cursor.summary) : 0),
+  )
+  if (visuals?.some(isClip)) {
+    const minFrames = visuals.filter((v) => v.frames.length).length
+    const textLimit = budget - historyRoom - Math.min(minFrames * 900, Math.floor(budget / 2))
+    visuals = fitVideoText(
+      visuals,
+      (parts) => overhead(replyRequest(settings, [], input, undefined, parts)) <= textLimit,
+    )
+  }
+  // A burst of long transcriptions can exceed a small model's window even
+  // with no history. Preserve the latest ones whole and keep every marker.
+  if (visuals?.some((part) => part.kind === 'audio' && part.transcript)) {
+    visuals = visuals.slice()
+    for (const [i, part] of visuals.entries()) {
+      if (part.kind !== 'audio' || !part.transcript) continue
+      if (overhead(replyRequest(settings, [], input, undefined, visuals)) <= budget) break
+      visuals[i] = { ...part, transcript: undefined }
+    }
+  }
   if (visuals?.some((v) => v.frames.length)) {
     const base = overhead(replyRequest(settings, [], input, undefined, visuals))
-    visuals = fitFrames(visuals, Math.floor((budget - base - 512) / 900))
+    visuals = fitFrames(visuals, Math.floor((budget - base - historyRoom) / 900))
   }
   const imageBudget = visuals?.reduce((total, v) => total + 900 * v.frames.length, 0) ?? 0
   const replyBase = (summary?: string) =>
@@ -96,8 +152,10 @@ export async function replyWithMemory(
           usage,
           { summary, maxTokens, visuals },
         )
-        if (result.action === 'skip' && visuals?.some(unavailable))
-          return { action: 'reply', text: mediaFeedback(visuals) }
+        if (result.action === 'skip' && visuals?.some(unavailable)) {
+          const text = mediaFeedback(visuals)
+          if (text) return { action: 'reply', text }
+        }
         return result
       } catch (e) {
         signal.throwIfAborted()

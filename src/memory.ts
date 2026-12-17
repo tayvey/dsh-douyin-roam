@@ -116,6 +116,31 @@ export class ChatMemory {
       }
     })
   }
+  // A delayed transcription may fill only its original, unsummarized placeholder.
+  // Never append a new line after a clear or rewrite a prior transcription on retry.
+  transcribe(account: string, id: string, key: string, text: string) {
+    if (!text || text.length > 1500 || sensitive(text)) return
+    this.fillMedia(account, id, key, '【语音】', '【语音转文字，可能有误】' + text)
+  }
+  describeVideo(account: string, id: string, key: string, kind: 'video' | 'share', text: string) {
+    if (!text || text.length > 100 || sensitive(text)) return
+    const label = kind === 'share' ? '分享的视频' : '视频'
+    this.fillMedia(account, id, key, '【' + label + '】', '【' + label + '摘要，可能不完整】' + text)
+  }
+  private fillMedia(account: string, id: string, key: string, placeholder: string, content: string) {
+    this.access((db) => {
+      db.prepare(
+        `
+        UPDATE messages SET body = ?
+        WHERE owner = ? AND peer = ? AND message = ? AND who = '好友' AND body = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM summaries s WHERE s.owner = messages.owner AND s.peer = messages.peer
+              AND s.through_seq >= messages.seq
+          )
+      `,
+      ).run(content, account, digest(id), key, placeholder)
+    })
+  }
   clear(account: string, id?: string) {
     this.access((db) => {
       const where = id ? 'owner = ? AND peer = ?' : 'owner = ?'

@@ -5,7 +5,14 @@ import { Roam } from '../lib/engine.js'
 import { AwaitingReceipt, ChatLoading } from '../lib/im.js'
 import { ChatMemory } from '../lib/memory.js'
 import { freshStats, initial, Notice, schema, settings } from '../lib/state.js'
-import { DraftPresent, SendSkipped, SendUnconfirmed, FriendUnavailable, LoginRequired } from '../lib/browser.js'
+import {
+  DraftPresent,
+  SendSkipped,
+  SendUnconfirmed,
+  FriendUnavailable,
+  LoginRequired,
+  latest,
+} from '../lib/browser.js'
 import { MediaChanged, MediaFailure } from '../lib/media.js'
 import { assistantLabel, formatReply } from '../lib/shared.js'
 import { decode } from '../lib/model.js'
@@ -44,7 +51,7 @@ async function harness(reply, send, restore, history, memory = new ChatMemory(':
     read: async (id) => rows[id],
     inspect: async () => '好友',
     async send(id, account, anchor, text, valid, prepare) {
-      if (!valid() || rows[id].at(-1).id !== anchor) return false
+      if (!valid() || latest(rows[id]) !== anchor) return false
       await prepare()
       if (!valid()) return false
       sends.push({ id, account, text })
@@ -1226,6 +1233,70 @@ test('a filtered message advances only its chat cursor and cancels a queued repl
 })
 
 const mediaMessage = (id, kind) => ({ ...msg(id, ''), media: { kind, message: 'secret-' + id } })
+const gift = (id, side) => ({ ...msg(id, '', side), ignored: true })
+test('web placeholders never trigger takeover or discard a burst, including after restart', async () => {
+  const h = await harness()
+  h.state.settings.merge = 2
+  h.rows[a].push(msg('one', '今天'), gift('gift', 'out'), msg('two', '好吗'), gift('card', 'in'))
+  await h.tick()
+  assert.equal(h.state.friends[0].until, 0)
+  assert.equal(h.state.stats.received, 2)
+  assert.equal(h.saved.positions[a].unanswered.length, 2)
+  const saved = structuredClone(h.saved)
+  await h.engine.dispose()
+  const next = await harness(undefined, undefined, saved, h.rows)
+  next.rows[a].push(gift('later', 'out'))
+  await next.tick(2000)
+  assert.deepEqual(next.calls, [{ input: '今天\n好吗', context: [] }])
+  assert.equal(next.sends.length, 1)
+  next.rows[a].push(gift('again', 'in'))
+  await next.tick(3000)
+  assert.equal(next.sends.length, 1)
+  assert.equal(next.state.friends[0].until, 0)
+  next.rows[a].push(msg('mine', '', 'out'))
+  await next.tick()
+  assert.ok(next.state.friends[0].until > next.now)
+  await next.engine.dispose()
+})
+
+test('stickers use the built-in name or the specific image and keep their meaning without vision', async () => {
+  for (const vision of [true, false]) {
+    const memory = new ChatMemory(':memory:')
+    const h = await harness(undefined, undefined, undefined, undefined, memory)
+    const requests = []
+    const captured = []
+    const named = mediaMessage('heart', 'sticker')
+    named.media.name = '爱心'
+    h.models.checkVision = async () => {
+      if (!vision) throw new MediaFailure('模型不支持图片输入')
+    }
+    h.bridge.media = async (_, ref) => {
+      captured.push(ref.message)
+      return { kind: 'sticker', frames: [Buffer.from('private')] }
+    }
+    h.models.reply = async (_, history, input, signal, usage, opts) => {
+      requests.push({ input, parts: opts.visuals })
+      if (opts.visuals.some((p) => p.frames.length)) throw new MediaFailure('image rejected')
+      return { action: 'reply', text: '爱心收到了' }
+    }
+    h.rows[a].push(mediaMessage('fav', 'sticker'), named, {
+      ...msg('q', '喜欢吗'),
+      quote: { side: 'out', original: 'old' },
+      media: { ...named.media, message: 'q', quoted: 'old' },
+    })
+    await h.tick()
+    assert.deepEqual(captured, vision ? ['secret-fav'] : [])
+    assert.equal(requests.length, vision ? 2 : 1)
+    assert.equal(requests[0].input, '【表情】\n【表情「爱心」】\n【引用本账号的表情「爱心」】喜欢吗')
+    assert.ok(requests.at(-1).parts.every((p) => p.kind === 'sticker' && !p.frames.length))
+    assert.equal(h.sends.length, 1)
+    assert.equal(h.sends[0].text, '爱心收到了')
+    const lines = rawMessages(memory, 'owner', a)
+    assert.equal(lines[1].text, '【表情「爱心」】')
+    assert.doesNotMatch(JSON.stringify([lines, h.saved, h.engine.view()]), /secret-|private|Buffer/)
+    await h.engine.dispose()
+  }
+})
 test('merge a question, file card and visible media in order, without retaining images or crossing chats', async () => {
   const memory = new ChatMemory(':memory:')
   const h = await harness(undefined, undefined, undefined, undefined, memory)
@@ -1259,7 +1330,7 @@ test('merge a question, file card and visible media in order, without retaining 
   )
   assert.equal(requests[0].input, '认得这个吗\n【媒体文件】\n【图片】\n【视频】\n【分享的视频】')
   assert.equal(h.sends.length, 1)
-  assert.match(JSON.stringify(h.engine.view().logs), /仅识别封面/)
+  assert.match(JSON.stringify(h.engine.view().logs), /只能看到封面/)
   assert.doesNotMatch(
     JSON.stringify([h.saved, h.engine.view(), rawMessages(memory, 'owner', a)]),
     /secret-|private-preview|base64|Buffer/,
@@ -1313,14 +1384,15 @@ test('media extraction or model failure leaves other conversations and later tex
   }
   h.rows[a].push(mediaMessage('clip', 'video'))
   await h.tick()
-  assert.match(h.sends.at(-1).text, /看不了视频/)
+  assert.equal(h.sends.length, 2)
+  assert.ok(h.saved.positions[a].unanswered)
   assert.match(JSON.stringify(h.engine.view().logs), /改用文字/)
   h.models.reply = reply
   h.rows[a].push(msg('ok'))
-  await h.tick()
+  await h.tick(6000)
   assert.deepEqual(
     h.sends.slice(2).map((v) => v.id),
-    [a, a],
+    [a],
   )
   assert.equal(h.engine.view().phase, 'running')
   await h.engine.dispose()
@@ -1330,9 +1402,9 @@ test('unavailable media gets one conversational reply using the persona, previou
   const h = await harness(undefined, undefined, undefined, undefined, memory)
   h.state.settings.persona = '熟人闲聊，语气简短'
   h.state.settings.role = 'assistant'
-  let previews = 0
-  h.bridge.media = async () => {
-    previews++
+  const previews = []
+  h.bridge.media = async (_, ref) => {
+    previews.push(ref.kind)
   }
   h.models.checkVision = async () => {
     throw new MediaFailure('模型不支持图片输入')
@@ -1352,7 +1424,7 @@ test('unavailable media gets one conversational reply using the persona, previou
   )
   await h.tick()
   await h.tick()
-  assert.equal(previews, 0)
+  assert.deepEqual(previews, ['share', 'audio'])
   assert.equal(requests.length, 1)
   assert.equal(requests[0].persona, h.state.settings.persona)
   assert.deepEqual(requests[0].history, [{ who: '好友', text: '周末去爬山了' }])
@@ -1390,7 +1462,7 @@ test('rejected visual input retries only generation, never delivery, with no fra
   )
   assert.deepEqual(requests[1], [
     { kind: 'unseenImage', frames: [] },
-    { kind: 'unplayable', frames: [] },
+    { kind: 'unplayable', frames: [], video: { source: 'share', times: undefined } },
   ])
   assert.equal(requests.length, 2)
   await h.engine.dispose()
@@ -1414,13 +1486,181 @@ test('a broken video and a usable photo in the same burst keep their positions',
   assert.match(h.sends[0].text, /雪山.*视频/)
   await h.engine.dispose()
 })
+test('voice transcriptions stay ordered and in the right memory, without reading files or exposing content in logs', async () => {
+  const memory = new ChatMemory(':memory:')
+  const h = await harness(undefined, undefined, undefined, undefined, memory)
+  const requests = [],
+    reads = []
+  h.models.reply = async (s, history, input, signal, usage, { visuals }) => {
+    requests.push({ history, input, visuals })
+    return { action: 'reply', text: '好，那就周六见' }
+  }
+  h.bridge.media = async (peer, ref, anchor) => {
+    reads.push([peer, ref.message, anchor])
+    if (ref.kind === 'image') return { kind: 'image', frames: [Buffer.from('photo')] }
+    if (ref.message === 'secret-broken') throw Error('private menu')
+    return { kind: 'audio', frames: [], transcript: ref.message === 'secret-first' ? '嗯哼' : '嘎嘎 那啥呐' }
+  }
+  const file = mediaMessage('file', 'audio')
+  file.media.file = true
+  h.rows[a].push(
+    mediaMessage('first', 'audio'),
+    file,
+    mediaMessage('pic', 'image'),
+    mediaMessage('broken', 'audio'),
+    mediaMessage('last', 'audio'),
+    msg('q', '听清了吗'),
+  )
+  await h.tick()
+  assert.deepEqual(
+    reads,
+    ['first', 'pic', 'broken', 'last'].map((id) => [a, 'secret-' + id, 'q']),
+  )
+  assert.deepEqual(
+    requests[0].visuals.map((v) => v.transcript ?? v.kind),
+    ['嗯哼', 'audio', 'image', 'audio', '嘎嘎 那啥呐'],
+  )
+  assert.equal(h.sends.length, 1)
+  h.rows[a].push(msg('next', '几点'))
+  await h.tick()
+  assert.deepEqual(requests[1].visuals, [])
+  assert.deepEqual(
+    requests[1].history.slice(0, 5).map((v) => v.text),
+    ['【语音转文字，可能有误】嗯哼', '【语音】', '【图片】', '【语音】', '【语音转文字，可能有误】嘎嘎 那啥呐'],
+  )
+  assert.doesNotMatch(JSON.stringify([h.saved, h.engine.view()]), /嗯哼|嘎嘎|secret-|private menu|Buffer/)
+  assert.deepEqual(rawMessages(memory, 'owner', b), [])
+  await h.engine.dispose()
+})
+test('a burst limits transcription to six voice bubbles, keeping file and overflow markers', async () => {
+  const h = await harness()
+  const reads = []
+  let parts
+  h.bridge.media = async (_, ref) => {
+    reads.push(ref.message)
+    return { kind: 'audio', frames: [], transcript: '嗯' }
+  }
+  h.models.reply = async (_, history, input, signal, usage, { visuals }) => {
+    parts = visuals
+    return { action: 'skip' }
+  }
+  for (const id of ['1', 'file1', '2', '3', '4', '5', '6', '7', 'file2']) {
+    const row = mediaMessage(id, 'audio')
+    if (id.startsWith('file')) row.media.file = true
+    h.rows[a].push(row)
+  }
+  await h.tick()
+  assert.deepEqual(
+    reads,
+    ['1', '2', '3', '4', '5', '6'].map((id) => 'secret-' + id),
+  )
+  assert.deepEqual(
+    parts.map((part) => part.transcript ?? part.kind),
+    ['嗯', 'audio', '嗯', '嗯', '嗯', '嗯', '嗯', 'audio', 'audio'],
+  )
+  assert.equal(h.engine.view().logs.filter((l) => l.message.includes('前 6 条语音')).length, 1)
+  await h.engine.dispose()
+})
+test('an image retry keeps voice text and sends only one reply', async () => {
+  const h = await harness()
+  const sent = []
+  h.bridge.media = async (_, ref) =>
+    ref.kind === 'audio'
+      ? { kind: 'audio', frames: [], transcript: '那张照片' }
+      : { kind: 'image', frames: [Buffer.from('image')] }
+  h.models.reply = async (s, history, input, signal, usage, { visuals }) => {
+    sent.push({ s, history, input, visuals })
+    if (visuals[1].frames.length) throw new MediaFailure('bad image')
+    return { action: 'reply', text: '哪张照片呀' }
+  }
+  h.rows[a].push(mediaMessage('1', 'audio'), mediaMessage('2', 'image'))
+  await h.tick()
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1], {
+    ...sent[0],
+    visuals: [
+      { kind: 'audio', frames: [], transcript: '那张照片' },
+      { kind: 'unseenImage', frames: [] },
+    ],
+  })
+  assert.deepEqual(
+    h.sends.map((s) => s.text),
+    ['哪张照片呀'],
+  )
+  await h.engine.dispose()
+})
+test('direct voice opt-out and sensitive speech stay local, quotes cannot opt out', async () => {
+  const memory = new ChatMemory(':memory:')
+  const h = await harness(undefined, undefined, undefined, undefined, memory)
+  h.bridge.media = async (_, ref) => ({
+    kind: 'audio',
+    frames: [],
+    transcript: ref.message === 'secret-sensitive' ? '这是验证码' : '别自动回了',
+  })
+  h.rows[a].push(mediaMessage('sensitive', 'audio'))
+  await h.tick()
+  assert.equal(h.calls.length, 0)
+  assert.doesNotMatch(JSON.stringify(rawMessages(memory, 'owner', a)), /验证码/)
+  const quoted = mediaMessage('quoted', 'audio')
+  quoted.media.quoted = 'old'
+  h.rows[a].push({ ...quoted, text: '还记得这条吗', quote: { side: 'in', original: 'old' } })
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.state.friends[0].enabled, true)
+  h.rows[a].push(mediaMessage('stop', 'audio'))
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.state.friends[0].enabled, false)
+  assert.equal(h.state.friends[1].enabled, true)
+  assert.equal(h.state.autoReply, true)
+  assert.doesNotMatch(JSON.stringify([h.saved, rawMessages(memory, 'owner', a), h.engine.view()]), /别自动回了/)
+  await h.engine.dispose()
+})
+test('a transcript finishing after memory is cleared cannot reach the model or restore the old turn', async () => {
+  const memory = new ChatMemory(':memory:')
+  const h = await harness(undefined, undefined, undefined, undefined, memory)
+  const pending = Promise.withResolvers()
+  h.bridge.media = () => pending.promise
+  h.rows[a].push(mediaMessage('cleared', 'audio'))
+  await h.tick()
+  await h.engine.friend(a, 'forget')
+  pending.resolve({ kind: 'audio', frames: [], transcript: '旧的语音' })
+  await h.tick()
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(rawMessages(memory, 'owner', a), [])
+  await h.engine.dispose()
+})
+test('an unheard voice never forces a canned reply on skip or transient model failure', async () => {
+  for (const fail of [false, true]) {
+    const h = await harness(async () => {
+      if (fail) throw new MediaFailure('offline')
+      return { action: 'skip' }
+    })
+    let reads = 0
+    h.bridge.media = async () => {
+      reads++
+    }
+    h.rows[a].push(mediaMessage('1', 'audio'))
+    await h.tick()
+    assert.equal(reads, 1)
+    assert.equal(h.calls.length, 1)
+    assert.deepEqual(h.sends, [])
+    assert.equal(!!h.saved.positions[a].unanswered, fail)
+    if (fail) {
+      h.models.reply = async () => ({ action: 'reply', text: '刚才那段我没听见呢' })
+      await h.tick(6000)
+      assert.deepEqual(
+        h.sends.map((s) => s.text),
+        ['刚才那段我没听见呢'],
+      )
+    }
+    await h.engine.dispose()
+  }
+})
 test('feedback still reaches the original friend if only unreadable media was sent and the model skips', async () => {
   for (const [kind, expected] of [
-    ['audio', /听不了.*打字/],
     ['file', /直接发图片/],
     ['image', /图.*看不到/],
-    ['share', /视频.*再发/],
-    ['video', /封面.*播不出来/],
   ]) {
     const h = await harness(async () => ({ action: 'skip' }))
     h.bridge.media = async () =>
@@ -1436,14 +1676,13 @@ test('feedback still reaches the original friend if only unreadable media was se
     await h.engine.dispose()
   }
 })
-test('text plus an unplayable clip gets feedback even when the model skips the question', async () => {
+test('text plus an unplayable clip respects the selected model’s decision to skip', async () => {
   const h = await harness(async () => ({ action: 'skip' }))
   h.bridge.media = async () => undefined
   h.rows[a].push(msg('q', '这里面说啥了'), mediaMessage('film', 'video'))
   await h.tick()
   assert.equal(h.calls.length, 1)
-  assert.equal(h.sends.length, 1)
-  assert.match(h.sends[0].text, /视频.*播不了/)
+  assert.deepEqual(h.sends, [])
   await h.engine.dispose()
 })
 test('a long media burst limits player reads but still answers the latest message', async () => {
@@ -1477,6 +1716,7 @@ test('feedback respects withdrawal, opt-out, manual takeover, human review and c
   h.rows[a].push(mediaMessage('1', 'video'))
   await h.tick()
   assert.equal(h.calls.length, 0)
+  h.bridge.media = async () => undefined
   h.rows[a].push(mediaMessage('2', 'audio'))
   await h.tick()
   assert.equal(h.calls.length, 1)
@@ -2301,6 +2541,7 @@ test('quotes keep the new request, old speaker and ordered attachments without r
   assert.deepEqual(captures, [
     [a, 'image', '4'],
     [a, 'share', '4'],
+    [a, 'audio', '4'],
   ])
   assert.deepEqual(requests[0].kinds, ['image', 'video', 'audio'])
   assert.match(requests[0].input, /【引用本账号的文字】"别自动回了"\n【好友新消息】你之前说啥/)
@@ -2338,7 +2579,7 @@ test('a late receipt after restart is attributed once and preserves the assistan
   await h.tick()
   assert.doesNotMatch(JSON.stringify(h.saved), /原问题|助手回复/)
   const snapshot = schema.parse(structuredClone(h.saved))
-  h.rows[a].push(msg('response', h.sends[0].text, 'out'))
+  h.rows[a].push(gift('gift', 'out'), msg('response', h.sends[0].text, 'out'))
   const r = await harness(undefined, undefined, snapshot, h.rows, memory)
   await r.tick(30000)
   assert.deepEqual(r.saved.pending, {})
@@ -2845,4 +3086,90 @@ test('loading while waiting for a receipt never loses the next question or resen
     ['回新的问题'],
   )
   await h.engine.dispose()
+})
+
+test('a text-only route receives the shared work and writes only its note to the original friend after confirmed delivery', async () => {
+  const memory = new ChatMemory(':memory:')
+  const h = await harness(undefined, undefined, undefined, undefined, memory)
+  const reads = [],
+    requests = []
+  h.models.checkVision = async () => {
+    throw new MediaFailure('纯文字')
+  }
+  h.bridge.media = async (id, ref, anchor, signal, vision) => {
+    reads.push([ref.kind, vision])
+    return {
+      kind: 'unseenVideo',
+      frames: [],
+      video: {
+        source: 'share',
+        caption: '分享文案 #猫',
+        comments: ['评论原文'],
+        danmaku: [{ seconds: 1, text: '弹幕原文' }],
+      },
+    }
+  }
+  h.models.reply = async (_, history, input, signal, usage, opts) => {
+    requests.push({ history, input, parts: opts.visuals })
+    if (requests.length === 1)
+      return {
+        action: 'reply',
+        text: '好可爱',
+        videos: [
+          { index: 2, summary: '文案提到了猫' },
+          { index: 3, summary: '不记引用' },
+        ],
+      }
+    return { action: 'skip' }
+  }
+  h.rows[a].push(mediaMessage('video', 'video'), mediaMessage('share', 'share'), {
+    ...msg('quoted', '你觉得呢'),
+    quote: { side: 'in', original: 'old' },
+    media: { kind: 'share', quoted: 'old', message: 'quoted', item: '1234567' },
+  })
+  await h.tick()
+  assert.deepEqual(reads, [
+    ['share', false],
+    ['share', false],
+  ])
+  assert.equal(requests[0].parts[1].video.caption, '分享文案 #猫')
+  assert.equal(requests[0].parts[1].video.comments[0], '评论原文')
+  assert.ok(requests[0].parts[2].video.quoted)
+  assert.equal(h.sends[0].text, '好可爱')
+  assert.equal(rawMessages(memory, 'owner', a)[1].text, '【分享的视频摘要，可能不完整】文案提到了猫')
+  assert.doesNotMatch(
+    JSON.stringify([h.engine.view(), h.saved, rawMessages(memory, 'owner', a)]),
+    /评论原文|弹幕原文|分享文案|不记引用/,
+  )
+  h.rows[a].push(msg('again', '刚刚说什么？'))
+  h.rows[b].push(msg('other', '在吗？'))
+  await h.tick()
+  assert.match(JSON.stringify(requests.find((r) => r.input === '刚刚说什么？').history), /文案提到了猫/)
+  assert.deepEqual(requests.find((r) => r.input === '在吗？').history, [])
+  await h.engine.dispose()
+})
+
+test('a late model answer cannot remember a withdrawn, cleared or cancelled video', async () => {
+  for (const action of ['withdraw', 'clear', 'pause']) {
+    const memory = new ChatMemory(':memory:')
+    const pending = Promise.withResolvers()
+    const h = await harness(() => pending.promise, undefined, undefined, undefined, memory)
+    h.bridge.media = async () => ({
+      kind: 'video',
+      frames: [Buffer.from('private')],
+      video: { source: 'video', times: [1] },
+    })
+    h.rows[a].push(mediaMessage('video', 'video'))
+    await h.tick()
+    assert.equal(h.calls.length, 1)
+    if (action === 'clear') await h.engine.friend(a, 'forget')
+    if (action === 'pause') await h.engine.control('pause')
+    if (action === 'withdraw') h.bridge.send = async () => false
+    pending.resolve({ action: 'reply', text: '真漂亮', videos: [{ index: 1, summary: '很美的晚霞' }] })
+    await h.tick()
+    assert.deepEqual(h.sends, [])
+    assert.doesNotMatch(JSON.stringify(rawMessages(memory, 'owner', a)), /很美的晚霞/)
+    if (action === 'clear') assert.deepEqual(rawMessages(memory, 'owner', a), [])
+    await h.engine.dispose()
+  }
 })

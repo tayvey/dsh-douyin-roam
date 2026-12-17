@@ -12,7 +12,8 @@ import {
   type Quote,
   type WebProfile,
 } from './im.js'
-import { MediaChanged, readVisual, type MediaRef, type Visual } from './media.js'
+import { MediaChanged, readVisual, type MediaRef, type Visual, type Voice } from './media.js'
+import { readVoice } from './voice.js'
 import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
 import { dataRoot, digest, Notice, profileId } from './state.js'
 
@@ -24,6 +25,7 @@ export type Bubble = {
   id: string
   side: 'in' | 'out' | 'unknown'
   text: string
+  ignored?: boolean
   time?: number
   media?: MediaRef
   quote?: Quote
@@ -39,7 +41,13 @@ export interface Channel {
   mutuals(account: string, valid: () => boolean): Promise<MutualList>
   inspect(id: string): Promise<string>
   read(id: string, catchUp?: boolean, refresh?: boolean): Promise<Bubble[]>
-  media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal): Promise<Visual | undefined>
+  media(
+    id: string,
+    ref: MediaRef,
+    anchor: string,
+    signal: AbortSignal,
+    vision?: boolean,
+  ): Promise<Visual | Voice | undefined>
   send(
     id: string,
     account: string,
@@ -71,7 +79,9 @@ const userInfo = '[data-e2e="user-info"], [data-e2e="user-detail"], [class*="use
 const sendButton =
   '.componentsRightPanelwrapper .messageMsgInputpublishBtn, button:text-is("发送"), [role="button"]:text-is("发送"), [class*="sendButton"]:text-is("发送"), [data-e2e="chat-send"]'
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
-export const latest = (messages: Bubble[]) => messages.at(-1)?.id ?? 'empty'
+const lastMessage = (messages: Bubble[]) => messages.findLast((m) => !m.ignored)
+export const latest = (messages: Bubble[]) => lastMessage(messages)?.id ?? 'empty'
+export const possibleOutgoing = (m: Bubble) => !m.ignored && m.side !== 'in'
 
 // The send action has not been attempted. The caller can safely release any reservation.
 export class SendSkipped extends Notice {}
@@ -98,7 +108,7 @@ export function receipt(before: Bubble[], after: Bubble[], text: string) {
   const anchor = latest(before)
   const i = after.findIndex((m) => m.id === anchor)
   if (i < 0 || after.findLastIndex((m) => m.id === anchor) !== i) return
-  const outgoing = after.slice(i + 1).filter((m) => m.side !== 'in')
+  const outgoing = after.slice(i + 1).filter(possibleOutgoing)
   const reply = outgoing[0]
   if (
     outgoing.length === 1 &&
@@ -238,7 +248,10 @@ function hasMedia(messages: Bubble[], ref: MediaRef) {
       media?.message === ref.message &&
       media.quoted === ref.quoted &&
       media.kind === ref.kind &&
-      (ref.kind !== 'share' || (media.kind === 'share' && media.item === ref.item)) &&
+      (ref.kind !== 'sticker' || (media.kind === 'sticker' && media.name === ref.name)) &&
+      (ref.kind !== 'audio' || (media.kind === 'audio' && media.file === ref.file)) &&
+      (ref.kind !== 'share' ||
+        (media.kind === 'share' && media.item === ref.item && media.title === ref.title)) &&
       (ref.kind !== 'video' || (media.kind === 'video' && media.client === ref.client)),
   )
 }
@@ -335,6 +348,7 @@ async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
     ...data,
     rows: data.rows.map(({ stamp, ...row }) => ({
       ...row,
+      ignored: false,
       media: undefined,
       quote: undefined,
       time: messageTime(stamp),
@@ -352,11 +366,12 @@ async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
       r.raw || JSON.stringify(result.rows.slice(Math.max(0, i - 3), i + 1).map((m) => [m.side, m.text, m.time]))
     const media = r.media
     // The reply is still the same incoming message if its quote loads or disappears later.
+    // Preserve the existing cursor for stickers that older versions read as empty rows.
     const id =
-      media && !media.quoted
+      media && !media.quoted && media.kind !== 'sticker'
         ? digest(peer.id, key, r.side, media.kind, media.kind === 'share' ? media.item : '')
         : digest(peer.id, key, r.side, r.text)
-    return { id, side: r.side, text: r.text, time: r.time, media, quote: r.quote }
+    return { id, side: r.side, text: r.text, time: r.time, media, quote: r.quote, ignored: r.ignored }
   })
   return { messages, draft: result.draft }
 }
@@ -693,7 +708,7 @@ export class DouyinBrowser implements Channel {
     let v = await (opening ? readySnapshot : snapshot)(page, peer, this.owner, catchUp)
     // The card can mount just after the question. Give it one more render
     // before advancing the cursor, without repeatedly waiting on withdrawn quotes.
-    const last = v.messages.at(-1)
+    const last = lastMessage(v.messages)
     if (!v.draft && last?.quote === 'unavailable' && chat.checkedQuote !== last.id) {
       chat.checkedQuote = last.id
       await wait(350)
@@ -702,7 +717,7 @@ export class DouyinBrowser implements Channel {
     if (v.draft) throw new DraftPresent('检测到未发送的输入内容，已暂停以便本人处理。')
     return v.messages
   }
-  async media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal) {
+  async media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal, vision = true) {
     const chat = this.chats.get(id)
     if (!chat) throw new MediaChanged()
     const matches = async () => {
@@ -714,10 +729,12 @@ export class DouyinBrowser implements Channel {
     // Serialize previews per chat. Other friends and the normal poll keep running.
     const job = (chat.reading ?? Promise.resolve()).then(async () => {
       if (!(await matches().catch(() => false))) throw new MediaChanged()
-      const visual = await readVisual(chat.page, ref, signal).catch(() => undefined)
+      const read =
+        ref.kind === 'audio' ? readVoice(chat.page, ref, signal) : readVisual(chat.page, ref, signal, vision)
+      const part = await read.catch(() => undefined)
       signal.throwIfAborted()
       if (!(await matches().catch(() => false))) throw new MediaChanged()
-      return visual
+      return part
     })
     chat.reading = job.then(
       () => {},

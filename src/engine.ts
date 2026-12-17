@@ -3,6 +3,7 @@ import {
   DraftPresent,
   FriendUnavailable,
   LoginRequired,
+  possibleOutgoing,
   quoteKey,
   SendSkipped,
   SendUnconfirmed,
@@ -14,6 +15,7 @@ import { ReplyFailure, replyWithMemory } from './context.js'
 import { SummaryFailure } from './compaction.js'
 import { AwaitingReceipt, ChatLoading } from './im.js'
 import {
+  isClip,
   MediaChanged,
   MediaFailure,
   mediaFeedback,
@@ -22,8 +24,16 @@ import {
   type MediaRef,
   type MediaPart,
 } from './media.js'
+import { videoInfo } from './video.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
-import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
+import {
+  ContextOverflow,
+  type Decision,
+  type Models,
+  restrictedAction,
+  sensitive,
+  type Usage,
+} from './model.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
   assistantLabel,
@@ -47,7 +57,7 @@ type Batch = {
   started: number
   due: number
   anchor: string
-  media: MediaRef[]
+  media: { ref: MediaRef; key: string }[]
   quotes: string[]
   controller?: AbortController
 }
@@ -60,11 +70,12 @@ const optOut = /别再?自动回|不要自动回|停止自动回|别回了|别�
 
 function incoming(row: Bubble) {
   const { text, quote, media } = row
-  if (!quote) return media ? '【' + mediaLabels[media.kind] + '】' : text
+  const label =
+    media?.kind === 'sticker' && media.name ? '表情「' + media.name + '」' : media && mediaLabels[media.kind]
+  if (!quote) return label ? '【' + label + '】' : text
   if (quote === 'unavailable') return '【引用内容不可见】' + text
   const author = quote.side === 'in' ? '好友' : '本账号'
-  if (media)
-    return '【引用' + author + (media.kind === 'share' ? '' : '的') + mediaLabels[media.kind] + '】' + text
+  if (media) return '【引用' + author + (media.kind === 'share' ? '' : '的') + label + '】' + text
   if (!quote.text || sensitive(quote.text) || quote.text.length > 1500) return '【引用内容不可见】' + text
   const combined = '【引用' + author + '的文字】' + JSON.stringify(quote.text) + '\n【好友新消息】' + text
   return combined.length <= 3000 ? combined : '【引用内容过长】' + text
@@ -595,6 +606,12 @@ export class Roam {
   private markSeen(keys: string[]) {
     this.state.seen = this.state.seen.concat(keys).slice(-1000)
   }
+  private optOut(f: Contact) {
+    this.cancel(f.id)
+    f.enabled = false
+    f.until = 0
+    this.log('好友要求停止自动回复，已停用。')
+  }
   private async observe(f: Contact, rows: Bubble[]) {
     const { id } = f
     if (!this.allowed(id)) return
@@ -619,6 +636,7 @@ export class Roam {
     let manualAt: number | undefined
     let latestDated = 0
     for (const [i, r] of rows.entries()) {
+      if (r.ignored) continue
       const after = gap ? previous && r.time !== undefined && r.time >= previous.at : i > index
       // Recheck dated outgoing messages even if the old position scrolled off the page,
       // or the user cleared memory. Only records after a known position can enter context.
@@ -654,11 +672,16 @@ export class Roam {
     const unanswered = recovering && !historyOnly ? previous?.unanswered : undefined
     const interrupted =
       unanswered?.length && index >= unanswered.length - 1
-        ? rows.slice(index + 1 - unanswered.length, index + 1).map((row) => ({ ...row, key: key(row) }))
+        ? rows
+            .slice(0, index + 1)
+            .filter((r) => !r.ignored)
+            .slice(-unanswered.length)
+            .map((row) => ({ ...row, key: key(row) }))
         : []
-    const lastOutgoing = rows.findLastIndex((r) => r.side !== 'in')
+    const lastOutgoing = rows.findLastIndex(possibleOutgoing)
     const retry =
       interrupted.length &&
+      interrupted.length === unanswered?.length &&
       lastOutgoing <= index &&
       interrupted.every((r, i) => r.side === 'in' && r.key === unanswered?.[i])
         ? interrupted
@@ -669,10 +692,7 @@ export class Roam {
     for (const r of [...retry, ...fresh]) {
       if (r.side === 'unknown') continue
       if (r.side === 'in' && optOut.test(r.text)) {
-        this.cancel(id)
-        f.enabled = false
-        f.until = 0
-        this.log('好友要求停止自动回复，已停用。')
+        this.optOut(f)
         break
       }
       if (
@@ -718,7 +738,7 @@ export class Roam {
         firstKey: prev?.firstKey ?? r.key,
         keys: [...(prev?.keys ?? []), r.key],
         input: prev ? prev.input + '\n' + text : text,
-        media: [...(prev?.media ?? []), ...(r.media ? [r.media] : [])],
+        media: [...(prev?.media ?? []), ...(r.media ? [{ ref: r.media, key: r.key }] : [])],
         quotes: [...(prev?.quotes ?? []), ...(quoted ? [quoted] : [])],
         started,
         due: Math.min(started + 12000, now + this.state.settings.merge * 1000),
@@ -736,7 +756,11 @@ export class Roam {
   private async visuals(id: string, batch: Batch, signal: AbortSignal) {
     const visuals: MediaPart[] = []
     let vision = true
-    if (batch.media.some((ref) => ref.kind !== 'file' && ref.kind !== 'audio')) {
+    if (
+      batch.media.some(
+        ({ ref }) => ref.kind !== 'file' && ref.kind !== 'audio' && !(ref.kind === 'sticker' && ref.name),
+      )
+    ) {
       try {
         await this.models.checkVision(this.state.settings, signal)
       } catch (e) {
@@ -746,33 +770,61 @@ export class Roam {
         this.log(e.message)
       }
     }
-    let previews = 0
-    for (const ref of batch.media) {
+    let previews = 0,
+      voices = 0
+    for (const { ref } of batch.media) {
       signal.throwIfAborted()
-      if (ref.kind === 'file' || ref.kind === 'audio') {
+      if (ref.kind === 'sticker' && ref.name) {
+        visuals.push({ kind: 'sticker', name: ref.name, frames: [] })
+        continue
+      }
+      if (ref.kind === 'file') {
         visuals.push({ kind: ref.kind, frames: [] })
-        this.log(
-          ref.kind === 'file' ? '文件卡片没有预览，按看不到内容回复。' : '语音不转写，按听不到内容回复。',
-        )
+        this.log('文件卡片没有预览，按看不到内容回复。')
         continue
       }
-      if (!vision || ++previews > 6) {
-        if (previews === 7) this.log('本轮仅提取前 6 项画面，其余按无法查看处理。')
-        visuals.push({ kind: ref.kind === 'image' ? 'unseenImage' : 'unseenVideo', frames: [] })
+      if (ref.kind === 'audio') {
+        if (ref.file || ++voices > 6) {
+          visuals.push({ kind: 'audio', frames: [], ...(ref.quoted && { quoted: true as const }) })
+          if (!ref.file && voices === 7) this.log('本轮仅尝试转写前 6 条语音。')
+          continue
+        }
+      } else if ((!vision && ref.kind !== 'share') || ++previews > 6) {
+        if (previews === 7) this.log('本轮仅打开前 6 项媒体预览，其余保留可用的文字信息。')
+        if (ref.kind === 'share' || ref.kind === 'video')
+          visuals.push({ kind: 'unseenVideo', frames: [], video: videoInfo(ref) })
+        else visuals.push({ kind: ref.kind === 'sticker' ? 'sticker' : 'unseenImage', frames: [] })
         continue
       }
-      const visual = await this.browser.media(id, ref, batch.anchor, signal).catch((e) => {
+      const visual = await this.browser.media(id, ref, batch.anchor, signal, vision).catch((e) => {
         signal.throwIfAborted()
         if (e instanceof MediaChanged) throw e
         return undefined
       })
       signal.throwIfAborted()
-      if (visual?.frames.length) {
-        if (visual.kind === 'cover') this.log('视频暂时无法播放，本轮仅识别封面。')
+      if (ref.kind === 'audio') {
+        const voice: MediaPart = { kind: 'audio', frames: [] }
+        if (ref.quoted) voice.quoted = true
+        const text = visual?.kind === 'audio' && visual.transcript?.trim()
+        if (text && text.length <= 1500 && !(ref.quoted && sensitive(text))) voice.transcript = text
+        else this.log('没有可用的语音转写，由所选模型结合上下文判断。')
+        visuals.push(voice)
+      } else if (ref.kind === 'video' || ref.kind === 'share') {
+        const base = videoInfo(ref)
+        const clip =
+          visual && isClip(visual)
+            ? { ...visual, video: { ...base, ...visual.video } }
+            : { kind: vision ? ('unplayable' as const) : ('unseenVideo' as const), frames: [], video: base }
+        if (clip.kind === 'cover') this.log('视频只能看到封面，由所选模型结合可用信息判断。')
+        if (clip.kind === 'unplayable') this.log('视频未能播放，由所选模型结合上下文判断。')
+        visuals.push(vision ? clip : withoutFrames(clip))
+      } else if (visual?.frames.length) {
         visuals.push(visual)
+      } else if (ref.kind === 'sticker') {
+        visuals.push({ kind: 'sticker', frames: [] })
       } else {
         this.log('未能读取' + mediaLabels[ref.kind] + '画面，将说明无法查看。')
-        visuals.push({ kind: ref.kind === 'image' ? 'unseenImage' : 'unplayable', frames: [] })
+        visuals.push({ kind: 'unseenImage', frames: [] })
       }
     }
     return visuals
@@ -788,6 +840,14 @@ export class Roam {
     const generate = async () => {
       let visuals = b.media.length ? await this.visuals(id, b, ctrl.signal) : []
       if (!valid() || !this.allowed(id)) return
+      // Treat direct transcripts like incoming text. A quoted voice is only
+      // context and must never disable replies or rewrite an older message.
+      for (const [i, part] of visuals.entries()) {
+        if (part.kind !== 'audio' || part.quoted || !part.transcript) continue
+        if (optOut.test(part.transcript)) return { action: 'optOut' as const }
+        if (sensitive(part.transcript)) return { action: restrictedAction(s.role) } as const
+        this.memory.transcribe(this.state.account, id, b.media[i]!.key, part.transcript)
+      }
       const reply = () =>
         replyWithMemory(
           this.models,
@@ -800,21 +860,23 @@ export class Roam {
           usage,
         )
       if (!visuals.length) return reply()
-      // A provider can reject images even if its catalog advertised them. Retry only
-      // generation, once, with this same friend's text and explicit visibility limits.
+      // Retry generation only, dropping the rejected modality before trying text.
       while (true) {
         try {
           return await reply()
         } catch (e) {
           if (!valid() || !this.allowed(id)) return
           if (!(e instanceof MediaFailure || e instanceof ContextOverflow)) throw e
-          if (!visuals.some((v) => v.frames.length)) break
+          if (!visuals.some((v) => v.frames.length)) {
+            const text = mediaFeedback(visuals)
+            if (!text) throw e instanceof ContextOverflow ? e : new ReplyFailure()
+            this.log('未生成可用的媒体回复，改用简短提示。')
+            return { action: 'reply' as const, text }
+          }
           this.log('本轮画面未能交给模型，改用文字接话。')
           visuals = visuals.map(withoutFrames)
         }
       }
-      this.log('未生成可用的媒体回复，改用简短提示。')
-      return { action: 'reply' as const, text: mediaFeedback(visuals) }
     }
     void generate()
       .then((result) =>
@@ -824,14 +886,15 @@ export class Roam {
             // Persist an intentional skip together with usage. A reload must not
             // mistake the model's decision for an interrupted generation.
             if (!result || result.action !== 'reply' || sensitive(result.text)) {
-              this.logNoReply(result?.action === 'human' ? restrictedAction(s.role) : 'skip')
+              if (result?.action === 'optOut') this.optOut(this.state.friends.find((f) => f.id === id)!)
+              else this.logNoReply(result?.action === 'human' ? restrictedAction(s.role) : 'skip')
               delete this.state.positions[id]?.unanswered
               await this.save()
               return
             }
             await this.save()
             if (!valid() || !this.allowed(id)) return
-            await this.deliver(id, b, result.text, valid)
+            await this.deliver(id, b, result, valid)
           } finally {
             if (this.batches.get(id) === b) {
               this.batches.delete(id)
@@ -862,7 +925,12 @@ export class Roam {
         if (epoch === this.epoch && !ctrl.signal.aborted && this.alive) this.fail(e)
       })
   }
-  private async deliver(id: string, { anchor, media, quotes }: Batch, body: string, current: () => boolean) {
+  private async deliver(
+    id: string,
+    { anchor, media, quotes }: Batch,
+    { text: body, videos }: Extract<Decision, { action: 'reply' }>,
+    current: () => boolean,
+  ) {
     const s = this.state
     const valid = () =>
       current() &&
@@ -906,7 +974,16 @@ export class Roam {
     try {
       let ok: string | false
       try {
-        ok = await this.browser.send(id, s.account, anchor, text, valid, prepare, media, quotes)
+        ok = await this.browser.send(
+          id,
+          s.account,
+          anchor,
+          text,
+          valid,
+          prepare,
+          media.map(({ ref }) => ref),
+          quotes,
+        )
       } catch (e) {
         if (e instanceof SendUnconfirmed || (s.pending[id] && !(e instanceof Notice))) {
           s.pending[id] ??= record()
@@ -941,7 +1018,16 @@ export class Roam {
         if (prefix) s.disclosed.push(id)
         this.today().sent++
         this.log('已在原会话确认回复。')
-        if (current()) this.memory.append(s.account, id, [{ key, who: '我', text: body }])
+        if (current()) {
+          this.memory.append(s.account, id, [{ key, who: '我', text: body }])
+          for (const { index, summary } of videos ?? []) {
+            const original = media[index - 1]
+            if (!original || original.ref.quoted) continue
+            const kind = original.ref.kind
+            if (kind === 'share' || kind === 'video')
+              this.memory.describeVideo(s.account, id, original.key, kind, summary)
+          }
+        }
       } else this.log('会话或状态发生变化，已取消旧回复。')
     } finally {
       this.submitting = undefined
@@ -957,7 +1043,7 @@ export class Roam {
     const legacy = typeof pending === 'string'
     const anchor = legacy ? pending : pending.anchor
     const index = rows.findIndex((r) => r.side === 'in' && digest(id, r.id) === anchor)
-    const outgoing = index < 0 ? [] : rows.slice(index + 1).filter((r) => r.side !== 'in')
+    const outgoing = index < 0 ? [] : rows.slice(index + 1).filter(possibleOutgoing)
     const age = legacy ? Infinity : this.clock() - pending.at
     // After the hold expires keep just the last fingerprint in memory, until
     // the next send or outgoing bubble. A slow echo needn't trigger takeover.

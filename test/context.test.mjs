@@ -37,7 +37,12 @@ async function setup(t, { compaction = true, capacity = 8192, output, overflow }
       return ['chat', 'summary'].map((id) => ({ provider, id, name: id }))
     }
     async resolveModel(provider, id) {
-      return { provider, id, name: id, context: capacity ? { contextWindow: capacity } : undefined }
+      return {
+        provider,
+        id,
+        name: id,
+        context: capacity ? { contextWindow: capacity } : undefined,
+      }
     }
     async *stream(opts) {
       const compact = opts.purpose === 'compaction'
@@ -84,6 +89,62 @@ async function setup(t, { compaction = true, capacity = 8192, output, overflow }
   return { ctx, calls, stats, reply }
 }
 
+test('transcripts fit the text request and earlier voice turns participate in per-friend compaction', async (t) => {
+  const { calls, reply } = await setup(t)
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [{ ...input('pastVoice'), text: '【语音】' }, ...history(30), input('voice')])
+  memory.transcribe(owner, peer, 'pastVoice', '上回的语音')
+  const transcript = '噢，我那个'.repeat(70)
+  await reply(memory, 'voice', settings, [{ kind: 'audio', frames: [], transcript }])
+  const current = calls.at(-1)
+  assert.equal(current.data.本轮媒体[0].抖音转文字, transcript)
+  assert.equal(current.opts.messages[0].content.length, 1)
+  const summaries = calls.filter((c) => c.compact)
+  assert.match(JSON.stringify(summaries[0].data), /语音转文字，可能有误.*上回的语音/)
+  assert.match(
+    summaries[0].opts.messages.find((m) => m.role === 'system').content[0].text,
+    /语音转文字可能有误/,
+  )
+  for (const call of summaries) assert.ok(!JSON.stringify(call.data).includes(transcript))
+})
+
+test('a small text window keeps the latest transcript whole and preserves all voice positions', async (t) => {
+  const { calls, reply } = await setup(t, { capacity: 4096 })
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [input('small')])
+  const voices = ['早'.repeat(1500), '晚'.repeat(1500), '嗯'].map((transcript) => ({
+    kind: 'audio',
+    frames: [],
+    transcript,
+  }))
+  await reply(memory, 'small', settings, voices)
+  const media = calls.at(-1).data.本轮媒体
+  assert.equal(media.length, 3)
+  assert.match(media[0], /听不到/)
+  assert.equal(media[2].抖音转文字, '嗯')
+  assert.equal(voices[0].transcript.length, 1500)
+})
+
+test('a late transcript cannot overwrite a different peer, existing history or a cleared conversation', () => {
+  const memory = new ChatMemory(':memory:')
+  const line = { ...input('original'), text: '【语音】' }
+  memory.append(owner, peer, [line])
+  const read = () => memory.range(owner, peer, 0, 100, 1000).lines.map((r) => r.line.text)
+  memory.transcribe(owner, 'other', 'original', '不属于这里')
+  memory.transcribe('other', peer, 'original', '另一个账号')
+  memory.transcribe(owner, peer, 'original', '验证码')
+  assert.deepEqual(read(), ['【语音】'])
+  memory.transcribe(owner, peer, 'original', '嗯')
+  memory.transcribe(owner, peer, 'original', '重试')
+  assert.deepEqual(read(), ['【语音转文字，可能有误】嗯'])
+  memory.clear(owner, peer)
+  memory.transcribe(owner, peer, 'original', '迟到的转写')
+  assert.deepEqual(read(), [])
+  memory.close()
+})
+
 test('multiple clips share a limited context window and only the live reply receives images', async (t) => {
   const { ctx, calls, reply } = await setup(t)
   const memory = new ChatMemory(':memory:')
@@ -105,6 +166,7 @@ test('multiple clips share a limited context window and only the live reply rece
   })
   const visuals = ['first', 'second'].map((key) => ({
     kind: 'video',
+    video: { source: 'video', times: [0, 1, 2] },
     frames: [0, 1, 2].map((i) => Buffer.from(key + i)),
   }))
   memory.append(owner, peer, [...history(22), input('movie')])
@@ -256,4 +318,98 @@ test('switching to a smaller context window rebuilds an oversized checkpoint fro
   assert.equal(calls[0].data.后续对话[0].text, original[0].text)
   assert.equal(calls.at(-1).data.本次会话.at(-1).text, original.at(-1).text)
   assert.equal(memory.start(owner, peer, 'smaller').summary, calls.at(-1).data.早期对话摘要)
+})
+
+test('video summaries can only fill the original unsummarized message, never a quote or cleared history', () => {
+  const memory = new ChatMemory(':memory:')
+  memory.append(owner, peer, [
+    { ...input('past'), text: '【视频】' },
+    { ...input('movie'), text: '【分享的视频】' },
+    { ...input('quoted'), text: '【引用好友的影片】看看' },
+    { ...input('self'), text: '【视频】', who: '我' },
+  ])
+  memory.saveSummary(owner, peer, 1, '先前的内容')
+  const read = () => memory.range(owner, peer, 0, 100, 1000).lines.map((r) => r.line.text)
+  const unmodified = read()
+  for (const key of ['past', 'quoted', 'self', 'movie'])
+    memory.describeVideo(owner, peer, key, 'video', '其他内容')
+  memory.describeVideo(owner, 'other', 'movie', 'share', '另一个人')
+  memory.describeVideo('other', peer, 'movie', 'share', '另一个账号')
+  memory.describeVideo(owner, peer, 'movie', 'share', '验证码')
+  memory.describeVideo(owner, peer, 'movie', 'share', '长'.repeat(101))
+  assert.deepEqual(read(), unmodified)
+  memory.describeVideo(owner, peer, 'movie', 'share', '山顶日出')
+  memory.describeVideo(owner, peer, 'movie', 'share', '重试')
+  assert.equal(read()[1], '【分享的视频摘要，可能不完整】山顶日出')
+  memory.clear(owner, peer)
+  memory.describeVideo(owner, peer, 'movie', 'share', '迟到')
+  assert.deepEqual(read(), [])
+  memory.close()
+})
+
+test('a large context shares at most 24 frames across clips, matching timestamps to each attached frame', async (t) => {
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [input('movie')])
+  const clips = ['a', 'b', 'c'].map((prefix) => ({
+    kind: 'video',
+    video: { source: 'share', times: Array.from({ length: 24 }, (_, i) => i * 2) },
+    frames: Array.from({ length: 24 }, (_, i) => Buffer.from(prefix + i * 2)),
+  }))
+  const models = {
+    contextWindow: async () => 131072,
+    async reply(s, context, text, signal, usage, { visuals }) {
+      assert.equal(visuals.length, 3)
+      for (const [i, { frames, video }] of visuals.entries()) {
+        assert.equal(frames.length, 8)
+        assert.equal(video.times[0], 0)
+        assert.equal(video.times.at(-1), 46)
+        assert.deepEqual(
+          frames.map((f) => f.toString()),
+          video.times.map((t) => 'abc'[i] + t),
+        )
+      }
+      return { action: 'skip' }
+    },
+  }
+  await replyWithMemory(
+    models,
+    memory,
+    owner,
+    peer,
+    { firstKey: 'movie', input: '【分享的视频】', visuals: clips },
+    settings,
+    new AbortController().signal,
+    () => {},
+  )
+  assert.equal(clips[0].frames.length, 24)
+  assert.equal(clips[0].video.times.length, 24)
+})
+
+test('small windows trim audience before subtitles and caption, without compacting audience into chat history', async (t) => {
+  const { calls, reply } = await setup(t, { capacity: 4096 })
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [{ ...input('old'), text: '【视频】' }, ...history(20), input('movie')])
+  memory.describeVideo(owner, peer, 'old', 'video', '一只橘猫')
+  const video = {
+    source: 'share',
+    caption: '飞过大海 #日出',
+    comments: Array.from({ length: 10 }, () => '观众评论'.repeat(30)),
+    danmaku: Array.from({ length: 20 }, (_, seconds) => ({ seconds, text: '观众弹幕'.repeat(15) })),
+    subtitles: Array.from({ length: 30 }, (_, seconds) => ({ seconds, text: '独立字幕'.repeat(20) })),
+  }
+  await reply(memory, 'movie', settings, [{ kind: 'unseenVideo', frames: [], video }])
+  assert.ok(calls[0].compact)
+  assert.match(JSON.stringify(calls[0].data), /视频摘要，可能不完整.*一只橘猫/)
+  for (const { data } of calls.filter((c) => c.compact))
+    assert.doesNotMatch(JSON.stringify(data), /观众评论|观众弹幕|飞过大海|独立字幕/)
+  const part = calls.at(-1).data.本轮媒体[0]
+  assert.equal(part.作品文案, video.caption)
+  assert.equal(part.观众评论, undefined)
+  assert.equal(part.观众弹幕, undefined)
+  assert.ok(part.字幕.length < 30)
+  assert.equal(part.字幕[0].seconds, 0)
+  assert.equal(part.字幕.at(-1).seconds, 29)
+  assert.equal(video.subtitles.length, 30)
 })

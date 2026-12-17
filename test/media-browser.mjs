@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { latest, quoteKey } from '../lib/browser.js'
+import { checkVoice } from './voice-browser.mjs'
 
 // Synthetic WebP and WebM, recorded and decoded entirely by the offline browser.
 export async function checkMedia(channel, page, uid, account) {
@@ -41,7 +42,7 @@ export async function checkMedia(channel, page, uid, account) {
         Object.assign(message, {
           type,
           clientId: client,
-          content: JSON.stringify({ itemId: '123456789123456789' }),
+          content: JSON.stringify({ itemId: '123456789123456789', content_title: '卡片里的文字 #风景' }),
         })
         node.innerHTML = '<img class="semi-avatar" src="data:,">'
         if (type === 27) {
@@ -56,7 +57,7 @@ export async function checkMedia(channel, page, uid, account) {
           box.className = 'MessageItemVideovideoBox'
           box.innerHTML =
             '<img class="commonMyImageimgReal MessageItemVideopostImage"><img class="commonMyImageimgReal MessageItemVideoplayIcon">'
-          if (client !== 'broken') box.firstChild.src = window.photo
+          if (client !== 'broken' && client !== 'fallback') box.firstChild.src = window.photo
           box.onclick = () => {
             const preview = document.createElement('div')
             preview.className = 'commonFavoriteMediaPreviewpreview'
@@ -65,6 +66,13 @@ export async function checkMedia(channel, page, uid, account) {
               '<video muted></video><button class="commonFavoriteMediaPreviewclose">关闭</button>'
             preview.querySelector('button').onclick = () => preview.remove()
             document.body.prepend(preview)
+            if (client === 'fallback') {
+              preview.querySelector('video').outerHTML =
+                '<div class="ErrorBoundaryFallbackfallback"><button>刷新重试</button></div>'
+              preview.querySelector('.ErrorBoundaryFallbackfallback button').onclick = () =>
+                (window.retried = true)
+              return
+            }
             const v = preview.querySelector('video')
             v.src = client === 'broken' ? 'data:video/webm;base64,AAAA' : window.movie
             v.onloadedmetadata = () => {
@@ -79,7 +87,8 @@ export async function checkMedia(channel, page, uid, account) {
     const rows = await channel.read(uid)
     const ref = rows.at(-1).media
     assert.ok(ref)
-    return (anchor = latest(rows)) => channel.media(uid, ref, anchor, new AbortController().signal)
+    return (anchor = latest(rows), vision = true, signal = new AbortController().signal) =>
+      channel.media(uid, ref, anchor, signal, vision)
   }
   const colors = (result) =>
     page.evaluate(
@@ -104,33 +113,122 @@ export async function checkMedia(channel, page, uid, account) {
   assert.deepEqual(await colors(picture), [0])
   const video = await (await prepare(30, 'video-client'))()
   assert.equal(video.kind, 'video')
+  assert.equal(video.video.source, 'video')
+  assert.equal(video.video.comments, undefined)
+  assert.equal(video.video.danmaku, undefined)
+  assert.equal(video.video.times.length, 3)
+  assert.ok(video.video.times[0] < video.video.times[1] && video.video.times[1] < video.video.times[2])
   assert.deepEqual(await colors(video), [0, 1, 2])
   assert.equal(await page.locator('.commonFavoriteMediaPreviewpreview').count(), 0)
   const wrong = await (await prepare(30, 'different-video'))()
   assert.equal(wrong.kind, 'cover')
   assert.deepEqual(await colors(wrong), [0])
   const broken = await prepare(30, 'broken')
-  assert.equal(await broken(), undefined)
+  assert.equal((await broken()).kind, 'unplayable')
+  assert.equal(await page.locator('.commonFavoriteMediaPreviewpreview').count(), 0)
+  const fallback = await prepare(30, 'fallback')
+  const before = Date.now()
+  assert.equal((await fallback()).kind, 'unplayable')
+  assert.ok(Date.now() - before < 6000)
+  assert.equal(await page.evaluate(() => window.retried), undefined)
   assert.equal(await page.locator('.commonFavoriteMediaPreviewpreview').count(), 0)
   const audio = await prepare(17)
   assert.equal((await channel.read(uid)).at(-1).media.kind, 'audio')
   assert.equal(await audio(), undefined)
+  await checkVoice(channel, page, uid)
   await assert.rejects(photo(), /原单聊或媒体消息/)
   const context = page.context()
   const count = context.pages().length
-  await context.route('https://www.douyin.com/video/123456789123456789', (route) =>
-    route.fulfill({
-      contentType: 'text/html',
-      body:
-        '<div data-e2e-vid="123456789123456789"><video muted src="' +
-        videoUrl +
-        '" onloadedmetadata="if(!isFinite(this.duration))this.currentTime=100"></video></div><div data-e2e-vid="9999999"><video></video></div>',
-    }),
+  const item = '123456789123456789'
+  const videoPath = 'https://www.douyin.com/video/' + item
+  const comments = '/aweme/v1/web/comment/list/?aweme_id=' + item
+  const reactions = '/aweme/v1/web/danmaku/get_v2/?group_id=' + item + '&item_id=' + item
+  await context.route(
+    (url) =>
+      url.origin === 'https://www.douyin.com' && [comments, reactions].includes(url.pathname + url.search),
+    (route) => {
+      const data = route.request().url().includes('comment/list')
+        ? { comments: [{ aweme_id: item, reply_id: '0', status: 1, text: '蓝色最好看', digg_count: 123 }] }
+        : { danmaku_list: [{ item_id: item, offset_time: 500, status: 1, text: '马上变绿了', digg_count: 42 }] }
+      return route.fulfill({ json: { status_code: 0, ...data } })
+    },
   )
-  const share = await (await prepare(8))()
+  let layout = 'feed'
+  const seeks = []
+  await context.exposeFunction('recordSample', (seconds) => seeks.push(seconds))
+  await context.route(videoPath, (route) => {
+    const attrs =
+      layout === 'feed' ? 'data-e2e-vid="' + item + '"' : 'class="video-detail-container video_' + item + '"'
+    return route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: `
+    <div ${attrs}><video muted src="${videoUrl}" onloadedmetadata="if(!isFinite(this.duration))this.currentTime=100"></video></div>
+    <div data-e2e-vid="9999999"><video></video></div>
+    <script>
+    const main=document.querySelector('video')
+    main.parentElement.__reactFiber$mock={memoizedProps:{awemeInfo:{awemeId:'${layout === 'foreign' ? '9999999' : item}',desc:'作品文案 @某某 #色彩'}}}
+    if ('${layout}'==='long') {
+      // Stretch the synthetic clip's time axis while still decoding real WebM pixels.
+      const media=HTMLMediaElement.prototype
+      const time=Object.getOwnPropertyDescriptor(media,'currentTime')
+      const duration=Object.getOwnPropertyDescriptor(media,'duration')
+      Object.defineProperties(main,{
+        duration:{get(){return Number.isFinite(duration.get.call(this)) ? 240 : Infinity}},
+        currentTime:{get(){return 240*time.get.call(this)/duration.get.call(this)},set(t){
+          const d=duration.get.call(this)
+          if(!Number.isFinite(d))return time.set.call(this,t)
+          window.recordSample(t)
+          time.set.call(this,t*d/240)
+        }}
+      })
+    }
+    const track=main.addTextTrack('subtitles','中文','zh')
+    track.addCue(new VTTCue(0.1,0.4,'开头是红色'))
+    fetch('${comments}')
+    setTimeout(()=>fetch('${reactions}'),250)
+    </script>`,
+    })
+  })
+  const inspectShare = await prepare(8)
+  const share = await inspectShare()
   assert.equal(share.kind, 'video')
   assert.deepEqual(await colors(share), [0, 1, 2])
   assert.equal(context.pages().length, count)
+  layout = 'detail'
+  const detail = await inspectShare()
+  assert.equal(detail.kind, 'video')
+  assert.deepEqual(await colors(detail), [0, 1, 2])
+  const text = await inspectShare(undefined, false)
+  assert.equal(text.kind, 'unseenVideo')
+  assert.equal(text.frames.length, 0)
+  for (const part of [share, detail, text]) {
+    assert.equal(part.video.caption, '作品文案 #色彩')
+    assert.deepEqual(part.video.comments, ['蓝色最好看'])
+    assert.deepEqual(part.video.danmaku, [{ seconds: 0.5, text: '马上变绿了' }])
+    assert.deepEqual(part.video.subtitles, [{ seconds: 0.1, text: '开头是红色' }])
+  }
+  layout = 'long'
+  const long = await inspectShare()
+  assert.equal(long.video.duration, 240)
+  assert.equal(seeks.length, 24)
+  assert.ok(seeks[0] < 1 && seeks[1] > 239 && seeks[2] > 110 && seeks[2] < 130)
+  assert.deepEqual(await colors(long), [0, 1, 2])
+  layout = 'foreign'
+  const foreign = await inspectShare()
+  assert.equal(foreign.kind, 'unplayable')
+  assert.equal(foreign.video.caption, '卡片里的文字 #风景')
+  assert.equal(foreign.video.subtitles, undefined)
+  layout = 'detail'
+  const ctrl = new AbortController()
+  const opening = context.waitForEvent('page')
+  const cancelled = inspectShare(undefined, true, ctrl.signal)
+  await opening
+  ctrl.abort()
+  await assert.rejects(cancelled)
+  assert.equal(context.pages().length, count)
+  console.log(
+    'Passed share detail, timed subtitles, comments, danmaku, text-only model, wrong player and cancellation checks.',
+  )
   // The virtual list need not contain the original. Use the quotation's own
   // player and thumbnail, never the avatar or the adjacent unquoted message.
   const quote = async (type) => {
@@ -243,8 +341,94 @@ export async function checkMedia(channel, page, uid, account) {
   assert.equal(poster.kind, 'cover')
   assert.deepEqual(await colors(poster), [0])
   assert.equal(context.pages().length, count)
+  await page.evaluate(async (url) => {
+    window.add(++window.i, '', false)
+    const row = document.querySelector('[data-message-server-id]')
+    const { message } = row.__reactFiber$mock.return.memoizedProps
+    message.type = 5
+    message.content = JSON.stringify({
+      resource_type: 0,
+      display_name: '',
+      is_card: false,
+      url: { url_list: [url] },
+    })
+    row.innerHTML =
+      '<img class="semi-avatar" src="data:,"><div class="MessageItemEmojiemojiBox"><img class="commonMyImageimgReal MessageItemEmojiimage"></div>'
+    const img = row.querySelector('.MessageItemEmojiimage')
+    img.src = url
+    await img.decode()
+  }, posterUrl)
+  const favorite = (await channel.read(uid)).at(-1)
+  assert.equal(favorite.media.kind, 'sticker')
+  assert.doesNotMatch(JSON.stringify(favorite), /douyinpic|webp/)
+  const sticker = () => channel.media(uid, favorite.media, favorite.id, new AbortController().signal)
+  const part = await sticker()
+  assert.equal(part.kind, 'sticker')
+  assert.deepEqual(await colors(part), [0])
+  await page.evaluate(() => {
+    const row = document.querySelector('[data-message-server-id]')
+    const { message } = row.__reactFiber$mock.return.memoizedProps
+    message.content = JSON.stringify({
+      resource_type: 0,
+      url: { url_list: ['https://offline.douyinpic.com/wrong.webp'] },
+    })
+  })
+  assert.equal(await sticker(), undefined)
+  const deniedUrl = 'https://offline.douyinpic.com/no-cors.webp'
+  // Playwright adds a permissive CORS header if the fixture omits it.
+  await context.route(deniedUrl, (route) =>
+    route.fulfill({
+      headers: { 'Access-Control-Allow-Origin': 'https://other.invalid' },
+      contentType: 'image/webp',
+      body: webp,
+    }),
+  )
+  await page.evaluate(async (url) => {
+    const row = document.querySelector('[data-message-server-id]')
+    const { message } = row.__reactFiber$mock.return.memoizedProps
+    message.content = JSON.stringify({ resource_type: 0, url: { url_list: [url] } })
+    const img = row.querySelector('.MessageItemEmojiimage')
+    img.src = url
+    await img.decode()
+  }, deniedUrl)
+  assert.equal(await sticker(), undefined)
+  await page.evaluate(() => {
+    const row = document.querySelector('[data-message-server-id]')
+    row.__reactFiber$mock.return.memoizedProps.message.isRecalled = true
+  })
+  await assert.rejects(sticker(), /原单聊或媒体消息/)
+  const cited = await quote(5)
+  await page.evaluate(async (url) => {
+    const card = document.querySelector('[data-message-server-id] .MessageBoxRefContainerrefContainer')
+    const { refMessage } = card.__reactFiber$mock.return.memoizedProps
+    refMessage.parsedContent = { resource_type: 0, url: { url_list: [url] } }
+    card.innerHTML = '<div class="MessageItemEmojiemojiBox"><img class="MessageItemEmojiimage"></div>'
+    const img = card.querySelector('img')
+    img.src = url
+    await img.decode()
+  }, posterUrl)
+  const citedPart = await channel.media(uid, cited.media, cited.id, new AbortController().signal)
+  assert.equal(citedPart.kind, 'sticker')
+  assert.deepEqual(await colors(citedPart), [0])
+  await page.evaluate(() => {
+    window.add(++window.i, '', false)
+    const row = document.querySelector('[data-message-server-id]')
+    const { message } = row.__reactFiber$mock.return.memoizedProps
+    message.type = 5
+    message.content = JSON.stringify({ resource_type: 1, display_name: '爱心', is_card: false })
+    window.add(++window.i, '', true)
+    const gift = document.querySelector('[data-message-server-id]')
+    gift.__reactFiber$mock.return.memoizedProps.message.type = 110
+    gift.innerHTML =
+      '<div class="MessageItemUnsuportunsupport"><div class="MessageItemUnsuporttips">暂不支持该消息类型展示</div></div>'
+  })
+  const burst = await channel.read(uid)
+  assert.equal(burst.at(-1).ignored, true)
+  assert.equal(burst.at(-2).media.name, '爱心')
+  assert.equal(latest(burst), burst.at(-2).id)
+  console.log('Passed offline favorite, built-in sticker, mismatched image, recall and spark gift checks.')
   // A recalled earlier item must invalidate a reply even if the trailing question is unchanged.
-  const original = (await channel.read(uid)).at(-1).media
+  const original = burst.at(-2).media
   await page.evaluate(() => window.add(++window.i, '看过吗', false))
   const anchor = latest(await channel.read(uid))
   const clicks = await page.evaluate(() => window.clicks)

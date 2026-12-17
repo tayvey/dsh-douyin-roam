@@ -94,7 +94,7 @@ type Card = Pick<
   isRefMessage: boolean
   visible: boolean
   refMessageStatus: number
-  parsedContent?: { text?: unknown; itemId?: unknown; name?: unknown }
+  parsedContent?: { text?: unknown; itemId?: unknown; name?: unknown; content_title?: unknown }
 }
 export type Quote = { original: string; side: 'in' | 'out'; text?: string } | 'unavailable'
 
@@ -175,6 +175,7 @@ export async function imSnapshot(
         text: string
         stamp: string
         index: string
+        ignored: boolean
         media?: MediaRef
         quote?: Quote
       }[] = []
@@ -202,16 +203,34 @@ export async function imSnapshot(
               },
             }
         }
-        if (m.type !== 7 && !(incoming && (m.type === 8 || m.type === 150))) return {}
+        if (m.type !== 7 && !(incoming && (m.type === 5 || m.type === 8 || m.type === 150))) return {}
         try {
           if (typeof m.content !== 'string' || m.content.length > 65536) return {}
           const body = ('isRefMessage' in m && m.parsedContent) || JSON.parse(m.content)
+          if (m.type === 5 && body && typeof body === 'object' && !Array.isArray(body) && !body.is_card) {
+            // Use only short built-in labels. Favorites have no reliable name.
+            const label = body.display_name
+            const named =
+              body.resource_type === 1 &&
+              typeof label === 'string' &&
+              /^[\p{Script=Han}a-zA-Z]{1,12}$/u.test(label) &&
+              !/指令|忽略|提示|规则|验证码|密码|隐私|转账|汇款|银行卡|身份证|私钥/.test(label)
+            return { media: { kind: 'sticker', message, name: named ? label : undefined } }
+          }
           if (m.type === 7 && typeof body?.text === 'string') return { text: body.text.trim() }
           if (m.type === 8 && typeof body?.itemId === 'string' && /^\d{6,22}$/.test(body.itemId))
-            return { media: { kind: 'share', message, item: body.itemId } }
+            return {
+              media: {
+                kind: 'share',
+                message,
+                item: body.itemId,
+                ...(typeof body.content_title === 'string' &&
+                  body.content_title.length <= 1024 && { title: body.content_title }),
+              },
+            }
           if (m.type === 150 && typeof body?.name === 'string') {
             if (/\.(?:mp3|wav|m4a|aac|flac|ogg|opus|amr)$/i.test(body.name))
-              return { media: { kind: 'audio', message } }
+              return { media: { kind: 'audio', message, file: true } }
             if (/\.(?:jpe?g|png|webp|gif|avif|heic|mp4|webm|mov|m4v|mkv|avi)$/i.test(body.name))
               return { media: { kind: 'file', message } }
           }
@@ -301,11 +320,23 @@ export async function imSnapshot(
         }
         if (!index || !/^\d{1,20}$/.test(index)) return null
         const stamp = msg.createdAt instanceof Date ? msg.createdAt.getTime() : NaN
+        // A web-unsupported card (e.g. the spark gift) can appear on either side.
+        // Retain its position even when it is the only row, never its contents.
+        const marker = node.querySelector('.MessageItemUnsuportunsupport .MessageItemUnsuporttips')
+        const ignored =
+          normal(msg) &&
+          (msg.type === 110 ||
+            (!!marker &&
+              visible(marker) &&
+              marker.closest('[data-message-server-id]') === node &&
+              !marker.closest('.MessageBoxRefContainerrefContainer') &&
+              msg.type !== 7))
         // A stranger-marked or recalled row contributes only its position.
-        const { text = '', media } = normal(msg) ? decode(msg, msg.serverId, !msg.isFromMe) : {}
+        const { text = '', media } = !ignored && normal(msg) ? decode(msg, msg.serverId, !msg.isFromMe) : {}
         const reference = text && !msg.isFromMe ? quoted(node, msg) : undefined
         rows.push({
           raw: msg.serverId,
+          ignored,
           side: msg.isFromMe ? 'out' : 'in',
           text,
           media: reference?.media ?? media,
@@ -338,8 +369,9 @@ export async function imSnapshot(
   if (!result) return
   return {
     ...result,
-    rows: result.rows.map(({ raw, side, text, stamp, media, quote }) => ({
+    rows: result.rows.map(({ raw, side, text, stamp, media, quote, ignored }) => ({
       raw,
+      ignored,
       side,
       text,
       media,
