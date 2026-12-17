@@ -100,6 +100,7 @@ export type Quote = { original: string; side: 'in' | 'out'; text?: string } | 'u
 
 // A partially rendered IM panel must never be mistaken for a legacy or empty conversation.
 export class ChatLoading extends Notice {}
+export class FriendUnavailable extends Notice {}
 // The IM client has not assigned an outgoing ID yet and the editor is empty.
 export class AwaitingReceipt extends ChatLoading {}
 
@@ -333,7 +334,7 @@ export async function imSnapshot(
   if (result === 'messages') throw new ChatLoading('单聊消息列表尚未显示')
   if (result === 'sending') throw new AwaitingReceipt('单聊消息正在等待服务器确认')
   if (result === 'sendingWithDraft') throw new ChatLoading('单聊消息正在等待服务器确认，已保留输入内容')
-  if (result === null) throw new Notice('无法可靠确认单聊对象或消息列表，已暂停。请打开浏览器核对页面。')
+  if (result === null) throw new FriendUnavailable('无法可靠确认单聊对象或消息列表')
   if (!result) return
   return {
     ...result,

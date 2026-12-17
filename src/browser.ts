@@ -3,10 +3,20 @@ import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
 import { readMutuals } from './friends.js'
-import { ChatLoading, imSnapshot, messageTime, webProfile, type Quote, type WebProfile } from './im.js'
+import {
+  ChatLoading,
+  FriendUnavailable,
+  imSnapshot,
+  messageTime,
+  webProfile,
+  type Quote,
+  type WebProfile,
+} from './im.js'
 import { MediaChanged, readVisual, type MediaRef, type Visual } from './media.js'
 import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
 import { dataRoot, digest, Notice, profileId } from './state.js'
+
+export { FriendUnavailable }
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
@@ -28,7 +38,7 @@ export interface Channel {
   loginComplete(): Promise<boolean>
   mutuals(account: string, valid: () => boolean): Promise<MutualList>
   inspect(id: string): Promise<string>
-  read(id: string, catchUp?: boolean): Promise<Bubble[]>
+  read(id: string, catchUp?: boolean, refresh?: boolean): Promise<Bubble[]>
   media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal): Promise<Visual | undefined>
   send(
     id: string,
@@ -41,6 +51,7 @@ export interface Channel {
     quotes?: string[],
   ): Promise<string | false>
   release(id?: string): Promise<void>
+  reopenIfEmpty(id: string): Promise<boolean>
   alive(): boolean
 }
 export function browserPath(choice?: BrowserChoice) {
@@ -66,6 +77,12 @@ export const latest = (messages: Bubble[]) => messages.at(-1)?.id ?? 'empty'
 export class SendSkipped extends Notice {}
 export class SendUnconfirmed extends Notice {}
 export class DraftPresent extends Notice {}
+export class LoginRequired extends Notice {
+  constructor(readonly kind: 'login' | 'verify') {
+    super(kind === 'verify' ? '抖音需要安全验证，请在专用浏览器中完成验证。' : '登录已失效，请重新登录。')
+  }
+}
+export class AccountUnavailable extends Notice {}
 
 async function sendCheck<T>(stage: string, check: () => Promise<T>) {
   try {
@@ -94,13 +111,22 @@ export function receipt(before: Bubble[], after: Bubble[], text: string) {
 }
 
 async function blocked(p: Page) {
-  if (new URL(p.url()).origin !== base || verifyText.test(await p.title())) return true
+  if (new URL(p.url()).origin !== base) throw new AccountUnavailable('抖音页面加载异常。')
+  if (verifyText.test(await p.title())) return true
   return (
     (await p
       .locator('iframe[src*="captcha"], #captcha_container, [id*="captcha-verify"]')
       .filter({ visible: true })
       .first()
-      .isVisible()) || (await p.getByText(verifyText).filter({ visible: true }).first().isVisible())
+      .isVisible()) ||
+    (await p
+      .getByText(verifyText)
+      .filter({ visible: true })
+      .evaluateAll((els) =>
+        els.some(
+          (el) => !el.closest('.imContainer, [data-message-id], [data-message-server-id], [contenteditable]'),
+        ),
+      ))
   )
 }
 
@@ -319,7 +345,7 @@ async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
 async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
   const result = (await imSnapshot(p, peer, owner, catchUp)) ?? (await renderedSnapshot(p, peer, catchUp))
   if (!result || (!result.rows.length && !result.empty))
-    throw new Notice('无法可靠确认单聊对象或消息列表，已暂停。请打开浏览器核对页面。')
+    throw new FriendUnavailable('无法可靠确认单聊对象或消息列表')
   const messages = result.rows.map((r, i) => {
     // With no exposed message ID, require overlapping history on the next read.
     const key =
@@ -425,7 +451,8 @@ export class DouyinBrowser implements Channel {
     const response = this.selfData.get(p)
     const api =
       dom.self && !this.owner ? await Promise.race([response, wait(500).then(() => undefined)]) : await response
-    if (api && this.owner && this.owner !== api.uid) throw new Notice('账号身份变化，请重新连接。')
+    if (api && this.owner && this.owner !== api.uid)
+      throw new AccountUnavailable('账号身份变化，等待核对原账号。')
     if (api && (await blocked(p))) return { kind: 'verify' }
     if (api?.number && dom.self && dom.number && dom.number !== api.number) return { kind: 'unconfirmed' }
     const self = api?.number ? api : dom
@@ -495,7 +522,7 @@ export class DouyinBrowser implements Channel {
   }
   async identity(refresh = false): Promise<Identity> {
     const p = this.home
-    if (!p || p.isClosed()) throw new Notice('浏览器已关闭，请重新连接。')
+    if (!p || p.isClosed()) throw new AccountUnavailable('浏览器已关闭。')
     // Check before navigating and again before trusting the result. A redirect
     // can revoke the cookie, and a cached profile can outlive a session.
     if (!(await this.hasSession())) return { kind: 'login' }
@@ -529,16 +556,20 @@ export class DouyinBrowser implements Channel {
             .then(() => wait(400))
             .then(() => undefined),
         ])
-    if (await blocked(p)) throw new Notice('抖音要求安全验证，请在专用浏览器中完成验证。')
-    if (new URL(p.url()).pathname.split('/')[2] !== id) throw new Notice('好友主页发生跳转，请核对账号。')
+    if (await blocked(p)) throw new LoginRequired('verify')
+    if (new URL(p.url()).pathname.replace(/\/$/, '') !== '/user/' + id)
+      throw new FriendUnavailable('好友主页发生跳转')
     if (api) {
-      if (!api.mutual || api.uid === this.owner)
-        throw new Notice('未能从好友主页确认互相关注，请核对账号、好友关系和页面。')
+      if (api.uid === this.owner) throw new FriendUnavailable('好友主页与本人账号相同')
+      if (!api.mutual) throw new FriendUnavailable('好友主页返回的关注状态未能确认互相关注')
       return { uid: api.uid, name: api.name, id, mutual: true, self: false, avatar: '', number: '' }
     }
     const data = await profile(p)
-    if (!data.mutual || !data.name || data.self)
-      throw new Notice('未能从好友主页确认互相关注，请核对账号、好友关系和页面。')
+    if (this.owner || !data.mutual || !data.name || data.self) {
+      const step = await loginStep(p.mainFrame())
+      if (step) throw new LoginRequired(step.kind)
+      throw new FriendUnavailable('好友主页资料不完整，未能确认互相关注')
+    }
     return { ...data, id }
   }
   private async temporary<T>(use: (page: Page) => Promise<T>) {
@@ -580,13 +611,42 @@ export class DouyinBrowser implements Channel {
         await chat.page.close().catch(() => {})
       }
   }
-  private async chat(id: string): Promise<Chat> {
+  async reopenIfEmpty(id: string) {
+    const chat = this.chats.get(id)
+    if (!chat) return false
+    // A missing header can be transient. Never discard a draft to repair it.
+    if (!chat.page.isClosed()) {
+      if (await blocked(chat.page)) throw new LoginRequired('verify')
+      const empty = await chat.page
+        .locator(editor)
+        .evaluateAll((boxes) =>
+          boxes.every(
+            (el) =>
+              !el.querySelector('img,video,audio') &&
+              !(
+                el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+                  ? el.value
+                  : (el.textContent ?? '')
+              )
+                .replace(/[\u200b\ufeff]/g, '')
+                .trim(),
+          ),
+        )
+      if (!empty) return false
+    }
+    await this.release(id)
+    return true
+  }
+  private async chat(id: string, refresh = false, verified?: Peer): Promise<Chat> {
     const existing = this.chats.get(id)
     if (existing) {
-      if (existing.page.isClosed() || (await blocked(existing.page)))
-        throw new Notice('会话断开或需要验证，请重新登录。')
-      if (Date.now() - existing.opened > 180000) {
-        existing.peer = await this.temporary((p) => this.verified(p, id))
+      if (existing.page.isClosed()) throw new FriendUnavailable('单聊页面已关闭')
+      if (await blocked(existing.page)) throw new LoginRequired('verify')
+      if (verified || refresh || Date.now() - existing.opened > 180000) {
+        const peer = verified ?? (await this.temporary((p) => this.verified(p, id)))
+        if (existing.peer.uid && peer.uid !== existing.peer.uid)
+          throw new FriendUnavailable('未能重新核对原好友身份')
+        existing.peer = peer
         existing.opened = Date.now()
       }
       return existing
@@ -601,25 +661,32 @@ export class DouyinBrowser implements Channel {
         .first()
         .waitFor({ timeout: 5000 })
         .catch(() => {})
-      if ((await action.count()) !== 1) throw new Notice('未找到唯一的私信入口，已暂停。')
+      if ((await action.count()) !== 1) throw new FriendUnavailable('未找到唯一的私信入口')
       const popup = p.waitForEvent('popup', { timeout: 1800 }).catch(() => null)
       await action.click()
       page = (await popup) ?? p
       if (page !== p) await p.close()
       await page.locator(editor).filter({ visible: true }).first().waitFor({ timeout: 9000 })
-      if (await blocked(page)) throw new Notice('需要验证后才能查看私信。')
+      if (await blocked(page)) throw new LoginRequired('verify')
       if (!peer.uid) await wait(700)
       const chat = { page, peer, opened: Date.now() }
       this.chats.set(id, chat)
       return chat
     } catch (e) {
-      await page.close().catch(() => {})
+      try {
+        if (!page.isClosed() && !(e instanceof LoginRequired) && new URL(page.url()).origin === base) {
+          if (await blocked(page)) throw new LoginRequired('verify')
+          if (!(await this.hasSession())) throw new LoginRequired('login')
+        }
+      } finally {
+        await page.close().catch(() => {})
+      }
       throw e
     }
   }
-  async read(id: string, catchUp = false) {
+  async read(id: string, catchUp = false, refresh = false) {
     const opening = !this.chats.has(id)
-    const chat = await this.chat(id)
+    const chat = await this.chat(id, refresh)
     const { page, peer } = chat
     // On first open, wait briefly for the entire verified snapshot. A visible
     // message alone says nothing about whether the header has finished loading.
@@ -669,14 +736,13 @@ export class DouyinBrowser implements Channel {
     quotes: string[] = [],
   ) {
     const who = await sendCheck('核对登录账号', () => this.identity(true))
-    if (who.kind === 'login') return false
-    if (who.kind === 'verify') throw new Notice('抖音需要验证，请打开专用浏览器完成验证。')
+    if (who.kind === 'login' || who.kind === 'verify') throw new LoginRequired(who.kind)
     if (who.kind !== 'ready' || who.id !== account)
-      throw new Notice('无法核对原账号身份，停止发送。请重新连接。')
+      throw new AccountUnavailable('无法核对原账号身份，停止发送。')
     if (!valid()) return false
     const peer = await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
     if (!valid()) return false
-    const chat = await sendCheck('打开单聊', () => this.chat(id))
+    const chat = await sendCheck('打开单聊', () => this.chat(id, false, peer))
     if (chat.peer.uid && !peer.uid) throw new SendSkipped('未能重新取得好友身份信息')
     await chat.reading
     if (!valid() || chat !== this.chats.get(id)) return false
@@ -706,7 +772,8 @@ export class DouyinBrowser implements Channel {
       if (count === 1) await sendCheck('等待发送按钮可用', () => send.click({ trial: true, timeout: 3500 }))
       // Persist the intent late, then recheck the page after the asynchronous write.
       await prepare()
-      if (!valid() || !(await sendCheck('复核登录状态', () => this.hasSession()))) return false
+      if (!valid()) return false
+      if (!(await sendCheck('复核登录状态', () => this.hasSession()))) throw new LoginRequired('login')
       const final = await sendCheck('复核单聊', read)
       if (!current(final.messages) || final.draft !== text) return false
       let clickFailed = false

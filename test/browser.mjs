@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { chromium } from 'playwright-core'
-import { DouyinBrowser, latest, browserPath, SendSkipped, SendUnconfirmed } from '../lib/browser.js'
+import {
+  DouyinBrowser,
+  latest,
+  browserPath,
+  SendSkipped,
+  SendUnconfirmed,
+  FriendUnavailable,
+  LoginRequired,
+} from '../lib/browser.js'
 import { Roam } from '../lib/engine.js'
 import { ChatMemory } from '../lib/memory.js'
 import { initial } from '../lib/state.js'
@@ -125,8 +133,8 @@ try {
     if ((await editor.innerText()) === '取消这条') await context.clearCookies()
     return hasSession()
   }
-  assert.equal(
-    await channel.send(
+  await assert.rejects(
+    channel.send(
       uid,
       me.id,
       receipt,
@@ -134,7 +142,7 @@ try {
       () => true,
       async () => {},
     ),
-    false,
+    (e) => e instanceof LoginRequired && e.kind === 'login',
   )
   delete channel.hasSession
   assert.equal(await channel.hasSession(), false)
@@ -639,6 +647,28 @@ try {
   assert.equal(latest(await channel.read(uid)), confirmed)
   // Even a filtered message must invalidate a reply prepared against an earlier position.
   const modern = context.pages().find((p) => p.url().endsWith(uid))
+  // The stale chat still has a cached mutual button. It cannot authorize a read or a send.
+  mutual = false
+  channel.chats.get(uid).opened = Date.now() - 181000
+  await assert.rejects(channel.read(uid), FriendUnavailable)
+  await assert.rejects(channel.read(uid, true, true), FriendUnavailable)
+  assert.equal(context.pages().length, 2)
+  mutual = true
+  assert.equal(latest(await channel.read(uid, true, true)), confirmed)
+  const messageNode = modern.locator('[data-message-server-id]').first()
+  await messageNode.evaluate((node) => {
+    node.innerText = '请完成安全验证'
+  })
+  assert.equal(latest(await channel.read(uid)), confirmed)
+  await modern.evaluate(() =>
+    document.body.insertAdjacentHTML('beforeend', '<div id="captcha_container">请完成安全验证</div>'),
+  )
+  await assert.rejects(channel.read(uid), (e) => e instanceof LoginRequired && e.kind === 'verify')
+  await modern.locator('#captcha_container').evaluate((el) => el.remove())
+  await modern.locator('[contenteditable]').fill('自己的草稿')
+  assert.equal(await channel.reopenIfEmpty(uid), false)
+  assert.equal(await modern.locator('[contenteditable]').innerText(), '自己的草稿')
+  await modern.locator('[contenteditable]').fill('')
   await modern.evaluate(() => window.add(4, '不能触发回复', false, true))
   const skipped = await channel.read(uid)
   assert.equal(skipped.at(-1).text, '')

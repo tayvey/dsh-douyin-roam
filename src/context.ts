@@ -14,7 +14,7 @@ import { Notice } from './state.js'
 
 export class ReplyFailure extends Notice {
   constructor() {
-    super('本轮模型调用失败，已跳过这条回复。收到新消息后会继续尝试。')
+    super('本轮模型调用失败')
   }
 }
 

@@ -20,6 +20,7 @@ async function renderSettings(
     vision,
     friends = [],
     waiting = [],
+    retrying = [],
     withDraft = [],
     uncertain = [],
     logs = [],
@@ -54,6 +55,7 @@ async function renderSettings(
     account,
     friends,
     waiting,
+    retrying,
     withDraft,
     logs,
     stats: initial().stats,
@@ -227,6 +229,25 @@ test('a slow chat keeps the reply switch on and identifies the waiting friend wi
     ops.some((op) => ['pause', 'stop', 'start', 'connect'].includes(op.op)),
     false,
   )
+})
+
+test('a failed friend check explains automatic recovery and distinguishes uncertain deliveries', async (t) => {
+  const { tab, click } = await renderSettings(t, {
+    phase: 'running',
+    account: '示例账号',
+    friends: ['friend-a', 'friend-b', 'friend-c'].map((id) => ({ id, name: id, enabled: true, until: 0 })),
+    retrying: ['friend-a', 'friend-b'],
+    uncertain: ['friend-b'],
+  })
+  const reply = await tab('自动回复')
+  assert.match(reply.textContent, /2 位好友正在自动复查/)
+  assert.match(reply.textContent, /合并回复漏掉的来信.*手动暂停和接管期间的消息不补发/)
+  assert.doesNotMatch(reply.textContent, /发送结果待核对/)
+  await click('查看指定好友')
+  const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
+  assert.match(rows[0].textContent, /确认互关和单聊/)
+  assert.match(rows[1].textContent, /核对发送结果，不会重发/)
+  assert.doesNotMatch(rows[2].textContent, /自动复查|自动恢复/)
 })
 
 test('pending receipts are checked automatically without a manual confirmation button', async (t) => {

@@ -90,6 +90,7 @@ export type View = {
   checked: number
   uncertain: string[]
   waiting: string[]
+  retrying: string[]
   withDraft: string[]
 }
 export const states: Record<Phase, string> = {

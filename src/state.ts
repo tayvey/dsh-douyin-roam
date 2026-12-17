@@ -84,7 +84,18 @@ export const schema = z
         restore: z.boolean().optional(),
       })
       .transform(migrateSettings),
-    positions: z.record(id, z.object({ last: id, at: z.number().nonnegative() })).default({}),
+    positions: z
+      .record(
+        id,
+        z.object({
+          last: id,
+          at: z.number().nonnegative(),
+          // Only hashes. A pre-submit interruption can be reconstructed from the verified chat.
+          catchUp: z.boolean().optional(),
+          unanswered: z.array(id).optional(),
+        }),
+      )
+      .default({}),
     friends: z.array(friend),
     seen: z.array(id),
     // Older versions only recorded a hash of the triggering message. New entries

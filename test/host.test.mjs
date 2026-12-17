@@ -436,6 +436,10 @@ test('DSH storage keeps roaming and reply choices across plugin reloads', async 
     rows.push({ id: 'one', side: 'in', text: '只写入本机记忆' })
     await tick()
     await t.waitFor(() => replies.length === 1)
+    // A provider call can start before the decision is committed. Restart after
+    // the skip was recorded, then verify that it is never retried as unfinished.
+    await t.waitFor(async () => (await h.call()).logs.some((entry) => entry.message === '本轮未回复。'))
+    await tick()
     const resumed = await reload()
     assert.equal(resumed.phase, 'running')
     assert.deepEqual(resumed.friends, result.friends)

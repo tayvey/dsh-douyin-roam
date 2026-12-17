@@ -292,7 +292,9 @@ export function Panel({ updates }: { updates: Updates }) {
     setTab(next)
   }
   const hasReplyTarget = v.friends.some((f) => f.enabled)
-  const pendingCount = v.uncertain.filter((id) => !v.withDraft?.includes(id) && !v.waiting?.includes(id)).length
+  const pendingCount = v.uncertain.filter(
+    (id) => !v.withDraft?.includes(id) && !v.waiting?.includes(id) && !v.retrying?.includes(id),
+  ).length
   const goTo = (target: Tab, label: string) => (
     <button type="button" className="jump" onClick={() => selectTab(target)}>
       {label}
@@ -303,7 +305,7 @@ export function Panel({ updates }: { updates: Updates }) {
       {active
         ? '接管期间，AI 回复已暂停。关闭专用窗口后自动恢复后台连接。'
         : connecting
-          ? '正在连接后台，请稍候。'
+          ? v.note || '正在连接后台，请稍候。'
           : stopped
             ? '漫游已停止。请先开始抖音漫游。'
             : v.phase === 'error' && v.note
@@ -649,21 +651,25 @@ export function Panel({ updates }: { updates: Updates }) {
                 const action = (action: 'resume' | 'remove') => run({ op: 'friend', id: f.id, action })
                 const pending = v.uncertain.includes(f.id)
                 const held = f.enabled && f.until > 0
-                const status = v.withDraft?.includes(f.id)
-                  ? '输入框有未发送的草稿，请先处理。草稿清空后自动复查。'
-                  : pending
-                    ? running
-                      ? '正在自动复查发送结果，随后继续回复新消息，不会重发。'
-                      : '恢复运行后自动复查发送结果，不会重发。'
-                    : !f.enabled
-                      ? '已停止回复。经对方同意后，可移除并重新添加。'
-                      : held
-                        ? f.until > Date.now()
-                          ? '本人接管，' + time(f.until) + ' 复查'
-                          : '本人接管，等待复查'
-                        : v.waiting?.includes(f.id)
-                          ? '正在等待单聊加载，核对完成前不会回复。'
-                          : ''
+                const status = v.retrying?.includes(f.id)
+                  ? pending
+                    ? '正在自动恢复单聊，随后核对发送结果，不会重发。'
+                    : '正在自动复查，确认互关和单聊后会检查漏回的消息。'
+                  : v.withDraft?.includes(f.id)
+                    ? '输入框有未发送的草稿，请先处理。草稿清空后自动复查。'
+                    : pending
+                      ? running
+                        ? '正在自动复查发送结果，随后继续回复新消息，不会重发。'
+                        : '恢复运行后自动复查发送结果，不会重发。'
+                      : !f.enabled
+                        ? '已停止回复。经对方同意后，可移除并重新添加。'
+                        : held
+                          ? f.until > Date.now()
+                            ? '本人接管，' + time(f.until) + ' 复查'
+                            : '本人接管，等待复查'
+                          : v.waiting?.includes(f.id)
+                            ? '正在等待单聊加载，核对完成前不会回复。'
+                            : ''
                 return (
                   <div className="bar row" key={f.id}>
                     <div className="grow">
@@ -710,6 +716,12 @@ export function Panel({ updates }: { updates: Updates }) {
                     自动回复
                   </button>
                 </div>
+                {running && !!v.retrying?.length && (
+                  <p className="guide" role="status">
+                    有 {v.retrying.length} 位好友正在自动复查，其他会话照常运行。
+                    {goTo('friends', '查看指定好友')}
+                  </p>
+                )}
                 {running && !!v.waiting?.length && (
                   <p className="guide" role="status">
                     有 {v.waiting.length} 位好友的单聊正在加载，核对完成后自动恢复。
@@ -754,7 +766,7 @@ export function Panel({ updates }: { updates: Updates }) {
                   ) : null)}
                 <small id={replyHint}>
                   开启后，AI 会直接发送回复。当前账号的开关只由你手动更改。临时中断或重启 DSH
-                  后，恢复运行时只回复新消息。 打开会话可能改变已读状态，请遵守平台规则并确保已获授权。
+                  后会自动核对并合并回复漏掉的来信。手动暂停和接管期间的消息不补发。打开会话可能改变已读状态，请遵守平台规则并确保已获授权。
                 </small>
                 <small id={memoryHint} className="row">
                   每位好友的聊天记忆相互独立。来信和记忆（含摘要及暂停期间的对话）会发送给所选模型提供方。
