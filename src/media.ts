@@ -11,10 +11,16 @@ export type MediaRef = { quoted?: string } & (
   | { kind: 'video'; message: string; client?: string }
   | { kind: 'share'; message: string; item: string; title?: string }
 )
-export type Visual =
-  VideoPart | { kind: 'image'; frames: Buffer[] } | { kind: 'sticker'; name?: string; frames: Buffer[] }
+export type Picture = { frames: Buffer[]; animated?: true; quoted?: true } & (
+  { kind: 'image' } | { kind: 'sticker'; name?: string }
+)
+export type Visual = VideoPart | Picture
 export type Voice = { kind: 'audio'; frames: []; transcript?: string; quoted?: true }
-export type MediaPart = Visual | Voice | { kind: 'file' | 'unseenImage'; frames: [] }
+export type MediaPart =
+  | Visual
+  | Voice
+  | { kind: 'file'; frames: [] }
+  | { kind: 'unseenImage'; frames: []; animated?: true; quoted?: true }
 export class MediaFailure extends Notice {}
 export class MediaChanged extends Notice {
   constructor() {
@@ -41,9 +47,9 @@ export function describeMedia(part: MediaPart, index = 0) {
     const info = part.video
     const view = {
       video: '按时间顺序附 ' + part.frames.length + ' 帧，无音频',
-      cover: '视频无法播放，仅有封面',
+      cover: '仅附封面，未取得视频帧',
       unseenVideo: '看不到画面也听不到声音',
-      unplayable: '视频打不开，没有画面或声音',
+      unplayable: '未取得视频帧或封面，无音频',
     }[part.kind]
     return {
       媒体序号: index + 1,
@@ -55,6 +61,19 @@ export function describeMedia(part: MediaPart, index = 0) {
       字幕: info.subtitles,
       观众弹幕: info.source === 'share' ? info.danmaku : undefined,
       观众评论: info.source === 'share' ? info.comments : undefined,
+    }
+  }
+  if ((part.kind === 'image' || part.kind === 'sticker' || part.kind === 'unseenImage') && part.animated) {
+    const count = part.frames.length
+    return {
+      媒体序号: index + 1,
+      类型: (part.quoted ? '引用的' : '') + (part.kind === 'sticker' ? '动态表情' : '动图'),
+      画面:
+        count > 1
+          ? '同一张动图，按播放顺序附 ' + count + ' 帧'
+          : count
+            ? '仅有一帧，无法判断动作'
+            : '没有画面，无法判断动作',
     }
   }
   if (part.kind === 'sticker') {
@@ -72,16 +91,48 @@ export function describeMedia(part: MediaPart, index = 0) {
   }[part.kind]
 }
 
+export type MediaRecord = {
+  index: number
+  kind: 'share' | 'video' | 'image' | 'sticker'
+  label: string
+  sources: string
+  summary?: string
+}
+
+// Construct provenance from the final request, never from the model's claims.
+// Keep the original media index even when other items have no memory entry.
+export function mediaRecord(part: MediaPart, index: number): MediaRecord | undefined {
+  const count = part.frames.length
+  if (isClip(part)) {
+    const { source, caption, subtitles, danmaku, comments } = part.video
+    const view = part.kind === 'cover' && count ? '仅封面' : count ? count + ' 帧视频画面' : '无画面'
+    const sources = [view]
+    if (source === 'share' && caption) sources.push('文案')
+    if (subtitles?.length) sources.push('字幕')
+    if (source === 'share' && danmaku?.length) sources.push('弹幕')
+    if (source === 'share' && comments?.length) sources.push('评论')
+    return { index, kind: source, label: mediaLabels[source], sources: sources.join('、') }
+  }
+  if (
+    (part.kind === 'sticker' && !part.name) ||
+    ((part.kind === 'image' || part.kind === 'unseenImage') && part.animated)
+  ) {
+    const kind = part.kind === 'sticker' ? 'sticker' : 'image'
+    const label = part.animated ? (kind === 'sticker' ? '动态表情' : '动图') : mediaLabels[kind]
+    return { index, kind, label, sources: count ? count + ' 帧画面' : '无画面' }
+  }
+}
+
 export function withoutFrames(part: MediaPart): MediaPart {
   if (part.kind === 'sticker') return { ...part, frames: [] }
   if (isClip(part))
     return {
       ...part,
-      kind: part.kind === 'cover' ? 'unplayable' : part.kind === 'video' ? 'unseenVideo' : part.kind,
+      kind: part.frames.length ? 'unseenVideo' : part.kind,
       frames: [],
       video: { ...part.video, times: undefined },
     }
-  if (part.kind === 'image') return { kind: 'unseenImage', frames: [] }
+  if (part.kind === 'image') return { ...part, kind: 'unseenImage', frames: [] }
   return part
 }
 
@@ -100,19 +151,30 @@ export function mediaFeedback(parts: MediaPart[]) {
   return '图我这边看不到，里面是什么呀？'
 }
 
-type PixelSource = { sticker?: Extract<MediaRef, { kind: 'sticker' }> }
+type PixelSource = { sticker?: Extract<MediaRef, { kind: 'sticker' }>; picture?: true }
 // Runs inside the page. Encode only the decoded raster, without URLs, EXIF, surrounding UI or audio.
 async function pixels(element: Element, options: PixelSource) {
-  const image = element instanceof HTMLImageElement ? element : undefined
-  const source = image
-  if (!source || location.origin !== 'https://www.douyin.com') return []
+  if (!(element instanceof HTMLImageElement) || location.origin !== 'https://www.douyin.com') return
+  const image = element
+  const src = image.currentSrc
+  const w = image.naturalWidth
+  const h = image.naturalHeight
+  if (!src || !image.complete || !w || !h || w * h > 40_000_000) return
+  const url = new URL(src)
+  const cdn =
+    url.protocol === 'https:' &&
+    url.hostname.endsWith('.douyinpic.com') &&
+    !url.username &&
+    !url.password &&
+    !url.port
   const bound = () => {
-    if (!source.isConnected) return false
+    if (!image.isConnected || image.currentSrc !== src || image.naturalWidth !== w || image.naturalHeight !== h)
+      return false
     if (options.sticker) {
       const { message, quoted } = options.sticker
-      const row = image?.closest<HTMLElement>('[data-message-server-id]')
-      const card = image?.closest('.MessageBoxRefContainerrefContainer')
-      if (!image || row?.dataset.messageServerId !== message || !!card !== !!quoted) return false
+      const row = image.closest<HTMLElement>('[data-message-server-id]')
+      const card = image.closest('.MessageBoxRefContainerrefContainer')
+      if (!cdn || row?.dataset.messageServerId !== message || !!card !== !!quoted) return false
       const node = card || row
       const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$'))
       if (!key) return false
@@ -131,28 +193,17 @@ async function pixels(element: Element, options: PixelSource) {
           (quoted && m.parsedContent) ||
           (typeof m.content === 'string' && m.content.length <= 65536 && JSON.parse(m.content))
         const urls = body?.url?.url_list
-        const url = new URL(image.currentSrc)
-        return (
-          Array.isArray(urls) &&
-          urls.includes(image.currentSrc) &&
-          url.protocol === 'https:' &&
-          url.hostname.endsWith('.douyinpic.com') &&
-          !url.username &&
-          !url.password &&
-          !url.port
-        )
+        return Array.isArray(urls) && urls.includes(src)
       } catch {
         return false
       }
     }
     return true
   }
-  const render = (raster: HTMLImageElement = source) => {
+  if (!bound()) return
+  const render = (raster: HTMLImageElement | VideoFrame) => {
     if (!bound()) return
-    const w = source.naturalWidth
-    const h = source.naturalHeight
-    if (!w || !h || w * h > 40_000_000) return
-    const ratio = Math.min(1, 1280 / Math.max(w, h))
+    const ratio = Math.min(1, (animated ? 768 : 1280) / Math.max(w, h))
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(1, Math.round(w * ratio))
     canvas.height = Math.max(1, Math.round(h * ratio))
@@ -163,48 +214,113 @@ async function pixels(element: Element, options: PixelSource) {
     ctx.drawImage(raster, 0, 0, canvas.width, canvas.height)
     return canvas.toDataURL('image/jpeg', 0.86).split(',')[1]
   }
-  const frames: string[] = []
-  if (image.complete) {
-    let frame
+  // drawImage(<img>) exposes a single still. Decode the exact displayed resource
+  // in the page, without credentials or redirects. Never return source bytes.
+  let animated: true | undefined
+  const local =
+    (url.protocol === 'blob:' && url.origin === location.origin) ||
+    (src.length <= 12_000_000 && /^data:image\/(gif|png|webp|avif|apng)[;,]/i.test(src))
+  if (
+    (options.sticker || options.picture) &&
+    (cdn || local) &&
+    typeof ImageDecoder !== 'undefined' &&
+    w * h <= 4_000_000
+  ) {
+    const controller = new AbortController()
+    let decoder: ImageDecoder | undefined
+    const timeout = setTimeout(() => {
+      controller.abort()
+      decoder?.close()
+    }, 2800)
     try {
-      frame = render()
-    } catch (error) {
-      // A share poster can be displayed cross-origin but unavailable to canvas.
-      // Only retry the exact rendered CDN image when the server permits anonymous CORS.
-      if (!(error instanceof DOMException) || error.name !== 'SecurityError') return []
-      const url = new URL(image.currentSrc)
-      if (
-        url.protocol !== 'https:' ||
-        !url.hostname.endsWith('.douyinpic.com') ||
-        url.port ||
-        url.username ||
-        url.password
-      )
-        return []
-      const poster = new Image()
-      poster.crossOrigin = 'anonymous'
-      poster.referrerPolicy = 'no-referrer'
-      poster.src = url.href
-      const decoded = await Promise.race([
-        poster.decode().then(
-          () => true,
-          () => false,
-        ),
-        new Promise<boolean>((done) => setTimeout(() => done(false), 2000)),
-      ])
-      if (
-        !decoded ||
-        !bound() ||
-        image.currentSrc !== url.href ||
-        image.naturalWidth !== poster.naturalWidth ||
-        image.naturalHeight !== poster.naturalHeight
-      )
-        return []
-      frame = render(poster)
+      const response = await fetch(src, {
+        credentials: 'omit',
+        mode: 'cors',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal,
+      })
+      const limit = 8 * 1024 * 1024
+      if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit || !bound())
+        throw new Error()
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        size += value.byteLength
+        if (size > limit) throw new Error()
+        chunks.push(value)
+      }
+      if (!bound()) return
+      const data = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of chunks) {
+        data.set(chunk, offset)
+        offset += chunk.length
+      }
+      const magic = String.fromCharCode(...data.subarray(0, 12))
+      const type = magic.startsWith('GIF8')
+        ? 'image/gif'
+        : magic.slice(8) === 'WEBP'
+          ? 'image/webp'
+          : magic.startsWith('\x89PNG')
+            ? 'image/png'
+            : response.headers.get('content-type')?.split(';')[0]
+      if (!type || !['image/gif', 'image/webp', 'image/png', 'image/avif'].includes(type)) throw new Error()
+      decoder = new ImageDecoder({ data, type, preferAnimation: true })
+      await decoder.tracks.ready
+      const track = decoder.tracks.selectedTrack
+      if (!track || !bound()) throw new Error()
+      const count = track.frameCount
+      if (track.animated && count > 1) animated = true
+      if (!count || count > 1000 || w * h * count > 200_000_000) throw new Error()
+      const samples = animated ? Math.min(8, count) : 1
+      const frames: string[] = []
+      for (let i = 0; i < samples; i++) {
+        const frameIndex = Math.round((i * (count - 1)) / Math.max(1, samples - 1))
+        const { image: frame, complete } = await decoder.decode({ frameIndex })
+        try {
+          if (!bound()) return
+          if (!complete || frame.displayWidth !== w || frame.displayHeight !== h) throw new Error()
+          const encoded = render(frame)
+          // Preserve a return to the initial pose, only drop consecutive repeats.
+          if (encoded && encoded !== frames.at(-1)) frames.push(encoded)
+        } finally {
+          frame.close()
+        }
+      }
+      if (frames.length) return { frames, animated }
+    } catch {
+      // A static preview is still useful if decoding or anonymous fetch failed.
+    } finally {
+      clearTimeout(timeout)
+      controller.abort()
+      decoder?.close()
     }
-    if (frame) frames.push(frame)
   }
-  return frames
+  if (!bound()) return
+  let frame
+  try {
+    frame = render(image)
+  } catch (error) {
+    if (!cdn || !(error instanceof DOMException) || error.name !== 'SecurityError') return
+    const poster = new Image()
+    poster.crossOrigin = 'anonymous'
+    poster.referrerPolicy = 'no-referrer'
+    poster.src = src
+    const decoded = await Promise.race([
+      poster.decode().then(
+        () => true,
+        () => false,
+      ),
+      new Promise<boolean>((done) => setTimeout(() => done(false), 2000)),
+    ])
+    if (!decoded || !bound() || w !== poster.naturalWidth || h !== poster.naturalHeight) return
+    frame = render(poster)
+  }
+  if (frame) return { frames: [frame], animated }
 }
 
 async function extract(target: Locator, options: PixelSource, signal: AbortSignal) {
@@ -218,11 +334,15 @@ async function extract(target: Locator, options: PixelSource, signal: AbortSigna
     if (ready) {
       const encoded = await target.evaluate(pixels, options, { timeout: 6500 })
       signal.throwIfAborted()
-      return encoded.map((v) => Buffer.from(v, 'base64')).filter((b) => b.length > 0 && b.length <= 2_000_000)
+      if (!encoded) return
+      const frames = encoded.frames
+        .map((v) => Buffer.from(v, 'base64'))
+        .filter((b) => b.length > 0 && b.length <= 2_000_000)
+      if (frames.length) return { frames, ...(encoded.animated && { animated: true as const }) }
+      return
     }
     await new Promise((resolve) => setTimeout(resolve, 160))
   } while (Date.now() < end)
-  return []
 }
 
 export async function readVisual(
@@ -237,21 +357,23 @@ export async function readVisual(
   const row = ref.quoted ? bubble.locator('.MessageBoxRefContainerrefContainer') : bubble
   if ((await row.count()) !== 1) return
   if (ref.kind === 'file' || ref.kind === 'audio') return
+  if (!vision && ref.kind !== 'share' && ref.kind !== 'video') return
+  const quote = ref.quoted ? { quoted: true as const } : {}
   if (ref.kind === 'sticker') {
     if (ref.name) return
     const selector = ref.quoted
       ? '.MessageItemEmojirefPreview img.MessageItemEmojirefImage, .MessageItemEmojiemojiBox img.MessageItemEmojiimage'
       : '.MessageItemEmojiemojiBox img.MessageItemEmojiimage'
-    const frames = await extract(row.locator(selector), { sticker: ref }, signal)
-    if (frames.length) return { kind: 'sticker', frames }
+    const picture = await extract(row.locator(selector), { sticker: ref }, signal)
+    if (picture) return { kind: 'sticker', ...picture, ...quote }
     return
   }
   if (ref.kind === 'image') {
     const selector = ref.quoted
       ? '.MessageItemImagerefPreview img.MessageItemImagerefImage'
       : '.MessageItemImageImageBox img.commonMyImageimgReal'
-    const frames = await extract(row.locator(selector), {}, signal)
-    if (frames.length) return { kind: 'image', frames }
+    const picture = await extract(row.locator(selector), { picture: true }, signal)
+    if (picture) return { kind: 'image', ...picture, ...quote }
     return
   }
   const clip = await readClip(page, row, ref, signal, vision)
@@ -263,8 +385,8 @@ export async function readVisual(
     : ref.kind === 'share'
       ? '.MessageItemShareAwemecontainer > img.commonMyImageimgReal'
       : '.MessageItemVideovideoBox img.MessageItemVideopostImage'
-  const cover = await extract(row.locator(poster), {}, signal).catch(() => [])
+  const cover = await extract(row.locator(poster), {}, signal).catch(() => undefined)
   signal.throwIfAborted()
-  if (cover.length) return { ...clip, kind: 'cover', frames: cover }
+  if (cover) return { ...clip, kind: 'cover', frames: cover.frames }
   return clip
 }

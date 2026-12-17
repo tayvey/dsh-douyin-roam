@@ -16,6 +16,7 @@ export type VideoPart = {
   kind: 'video' | 'cover' | 'unseenVideo' | 'unplayable'
   frames: Buffer[]
   video: VideoInfo
+  captureIssue?: 'pixels' | 'player'
 }
 
 export function videoInfo(ref: Clip): VideoInfo {
@@ -57,16 +58,8 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
   const v = player()
   if (!v) return 'loading'
   if (v.error) return
-  const duration = v.duration
-  if (!Number.isFinite(duration) || duration <= 0 || v.readyState < 2 || !v.videoWidth || v.seeking)
-    return 'loading'
-  v.muted = true
-  const src = v.currentSrc
-  const current = () => v.isConnected && player() === v && v.currentSrc === src && v.duration === duration
-  const samples: Sample[] = [],
-    subtitles: TimedText[] = []
-  let caption: string | undefined
-  if (item) {
+  // Recheck the work even when the site reuses the same player and URL.
+  const work = () => {
     const root = v.closest('.video-detail-container,[data-e2e-vid]')
     type Fiber = {
       return?: Fiber
@@ -76,18 +69,41 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
     let f = key && (root as unknown as Record<string, Fiber>)[key]
     for (let i = 0; f && i < 14; f = f.return, i++) {
       const a = f.memoizedProps?.awemeInfo
-      if (!a) continue
-      if (a.awemeId !== item) return
-      const text = a.desc || a.caption
-      if (typeof text === 'string') caption = text.slice(0, 1024)
-      break
+      if (a) return a
     }
   }
+  const info = item ? work() : undefined
+  if (info && info.awemeId !== item) return
+  const text = info?.desc || info?.caption
+  const caption = typeof text === 'string' ? text.slice(0, 1024) : undefined
+  v.muted = true
+  const duration = v.duration
+  if (
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    v.readyState < 2 ||
+    !v.videoWidth ||
+    !v.videoHeight ||
+    v.seeking
+  ) {
+    // A lazy shared player may be waiting for play() even with a source attached.
+    if (item && vision && v.paused && !v.seeking && v.readyState < 2) void v.play().catch(() => {})
+    return 'loading'
+  }
+  const src = v.currentSrc
+  const current = () => {
+    if (!v.isConnected || player() !== v || v.currentSrc !== src || !(Math.abs(v.duration - duration) < 0.1))
+      return false
+    const next = item && work()
+    return next ? next.awemeId === item : !info
+  }
+  const samples: Sample[] = [],
+    subtitles: TimedText[] = []
   if (vision) {
     // Let the shared player initialize its normal audience overlays before seeking.
     if (item && !v.paused) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(450, duration * 100)))
-      if (!current()) return
+      if (!current()) return 'loading'
     }
     v.pause()
     const count = duration <= 10 ? 6 : duration <= 30 ? 10 : duration <= 60 ? 14 : duration <= 180 ? 18 : 24
@@ -102,22 +118,10 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
       small = thumb.getContext('2d', { willReadFrequently: true })
     const signatures: Uint8ClampedArray[] = []
     const stop = Date.now() + 6200
-    // Sample both ends early so slow scrubbing still covers the ending.
-    const order = new Set([0, count - 1, Math.floor(count / 2), ...Array.from({ length: count }, (_, i) => i)])
-    for (const index of order) {
-      if (!ctx || !small || Date.now() >= stop) break
-      if (!current()) return
-      const margin = Math.min(0.4, duration * 0.07)
-      const target = margin + ((duration - 2 * margin) * index) / (count - 1)
+    let unreadable = false
+    const snapshot = () => {
+      if (!ctx || !small || v.seeking || v.readyState < 2 || !Number.isFinite(v.currentTime)) return
       try {
-        v.currentTime = target
-        const end = Math.min(stop, Date.now() + 1200)
-        while ((v.seeking || v.readyState < 2) && Date.now() < end) {
-          await new Promise((r) => setTimeout(r, 45))
-          if (!current()) return
-        }
-        if (!current()) return
-        if (v.seeking || v.readyState < 2 || Math.abs(v.currentTime - target) > 0.25) continue
         small.drawImage(v, 0, 0, 64, 48)
         const pixels = small.getImageData(0, 0, 64, 48).data
         const duplicate = signatures.some((prev) => {
@@ -133,26 +137,78 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
           }
           return diff < 64 * 48 * 12 && changed < 16
         })
-        if (duplicate) continue
+        if (duplicate) return
         ctx.drawImage(v, 0, 0, canvas.width, canvas.height)
         const jpeg = canvas.toDataURL('image/jpeg', 0.84).split(',')[1]
         if (jpeg && jpeg.length < 2_600_000) {
           signatures.push(pixels)
           samples.push({ seconds: Math.round(v.currentTime * 1000) / 1000, jpeg })
         }
-      } catch {
-        break
+      } catch (error) {
+        // Respect browser pixel-read restrictions. Other decode failures may be transient.
+        if (error instanceof DOMException && error.name === 'SecurityError') unreadable = true
       }
     }
+    // Seeking a partially buffered stream can make the only decoded picture
+    // disappear. Keep it before attempting the first jump.
+    if (item && !v.ended && v.currentTime < duration) snapshot()
+    const initial = samples.pop()
+    const firstPixels = signatures.pop()
+    const order = new Set([0, count - 1, Math.floor(count / 2), ...Array.from({ length: count }, (_, i) => i)])
+    let misses = 0
+    for (const index of order) {
+      if (unreadable || samples.length >= count || Date.now() >= stop || misses >= 2) break
+      if (!current()) return 'loading'
+      const margin = Math.min(0.4, duration * 0.07)
+      const target = margin + ((duration - 2 * margin) * index) / (count - 1)
+      try {
+        v.currentTime = target
+      } catch {
+        misses++
+        continue
+      }
+      const end = Math.min(stop, Date.now() + 1200)
+      while ((v.seeking || v.readyState < 2) && Date.now() < end) {
+        await new Promise((r) => setTimeout(r, 45))
+        if (!current()) return 'loading'
+      }
+      if (!current()) return 'loading'
+      if (v.seeking || v.readyState < 2 || Math.abs(v.currentTime - target) > 0.25) {
+        misses++
+        continue
+      }
+      misses = 0
+      snapshot()
+    }
+    if (initial && firstPixels && !samples.length) {
+      samples.push(initial)
+      signatures.push(firstPixels)
+    }
+    // On a non-seekable share, sample normal muted playback within the same
+    // time budget. Only record timestamps actually observed on this player.
+    if (item && misses >= 2 && !unreadable && Date.now() < stop && current()) {
+      v.muted = true
+      void v.play().catch(() => {})
+      const interval = Math.min(600, Math.max(100, (duration * 1000) / count))
+      while (samples.length < count && !unreadable && Date.now() < stop && !v.ended) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(stop - Date.now(), samples.length ? interval : 80)),
+        )
+        if (!current()) return 'loading'
+        snapshot()
+        if (v.paused || v.error) break
+      }
+      v.pause()
+    }
   }
-  if (!current()) return
+  if (!current()) return 'loading'
   for (const track of Array.from(v.textTracks).slice(0, 3)) {
     if (track.kind !== 'captions' && track.kind !== 'subtitles') continue
     if (track.mode === 'disabled') {
       track.mode = 'hidden'
       const end = Date.now() + 500
       while (!track.cues?.length && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50))
-      if (!current()) return
+      if (!current()) return 'loading'
     }
     if (!track.cues) continue
     const count = Math.min(300, track.cues.length)
@@ -259,5 +315,7 @@ export async function readClip(
       return { kind: 'video', video, frames: result.samples.map((s) => Buffer.from(s.jpeg, 'base64')) }
     }
   }
-  return { kind: vision ? 'unplayable' : 'unseenVideo', video, frames: [] }
+  return vision
+    ? { kind: 'unplayable', video, frames: [], captureIssue: result ? 'pixels' : 'player' }
+    : { kind: 'unseenVideo', video, frames: [] }
 }

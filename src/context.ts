@@ -1,7 +1,16 @@
 import { summaryRequest, SummaryFailure } from './compaction.js'
 import type { VideoInfo } from './video.js'
 import type { ChatMemory } from './memory.js'
-import { isClip, MediaFailure, mediaFeedback, unavailable, withoutFrames, type MediaPart } from './media.js'
+import {
+  isClip,
+  MediaFailure,
+  mediaFeedback,
+  mediaRecord,
+  type MediaRecord,
+  unavailable,
+  withoutFrames,
+  type MediaPart,
+} from './media.js'
 import {
   ContextOverflow,
   estimateTokens,
@@ -44,7 +53,16 @@ function fitFrames(parts: MediaPart[], limit: number) {
   return parts.map((part, i) => {
     const count = counts[i]!
     if (!count) return part.frames.length ? withoutFrames(part) : part
-    if (part.kind !== 'video' || count === part.frames.length) return part
+    if (count === part.frames.length) return part
+    if (part.kind === 'image' || part.kind === 'sticker') {
+      const frames = evenly(part.frames, count)
+      // Loops often end in the starting pose. With room for just two
+      // samples, keep the motion rather than sending that pose twice.
+      if (count === 2 && frames[0]!.equals(frames[1]!))
+        frames[1] = part.frames.find((frame) => !frame.equals(frames[0]!)) ?? frames[1]!
+      return { ...part, frames }
+    }
+    if (part.kind !== 'video') return part
     return {
       ...part,
       frames: evenly(part.frames, count),
@@ -78,6 +96,8 @@ function fitVideoText(parts: MediaPart[], fits: (parts: MediaPart[]) => boolean)
   return parts
 }
 
+export type Generated = Decision & { records?: MediaRecord[] }
+
 export async function replyWithMemory(
   models: Models,
   memory: ChatMemory,
@@ -87,7 +107,7 @@ export async function replyWithMemory(
   settings: Settings,
   signal: AbortSignal,
   usage: Usage,
-): Promise<Decision> {
+): Promise<Generated> {
   const { firstKey, input } = batch
   let visuals = batch.visuals
   const capacity = await models.contextWindow(settings, signal)
@@ -97,17 +117,33 @@ export async function replyWithMemory(
   // Leave headroom for tokenization differences as well as the requested output.
   let budget = Math.floor(window * 0.88) - maxTokens
   const cursor = memory.start(account, id, firstKey)
-  const historyRoom = Math.min(
+  let historyRoom = Math.min(
     Math.floor(budget / 5),
     512 + (cursor.summary ? estimateTokens(cursor.summary) : 0),
   )
+  // A short conversation may need far less than the normal history reserve.
+  // Don't lose the only usable frame to an empty 512-token allowance.
+  if (visuals?.some((v) => v.frames.length) && !cursor.summary) {
+    const history = memory.range(account, id, cursor.through, cursor.before, historyRoom)
+    if (!history.more) historyRoom = history.tokens
+  }
+  const fits = (parts: MediaPart[], frames: number) =>
+    overhead(replyRequest(settings, [], input, undefined, fitFrames(parts, frames))) + frames * 900 <=
+    budget - historyRoom
+  const frameLimit = (parts: MediaPart[], target: number) => {
+    let count = Math.min(24, target, Math.floor(budget / 900))
+    while (count > 0 && !fits(parts, count)) count--
+    return count
+  }
   if (visuals?.some(isClip)) {
-    const minFrames = visuals.filter((v) => v.frames.length).length
-    const textLimit = budget - historyRoom - Math.min(minFrames * 900, Math.floor(budget / 2))
-    visuals = fitVideoText(
-      visuals,
-      (parts) => overhead(replyRequest(settings, [], input, undefined, parts)) <= textLimit,
+    // Aim for two views per moving item, but don't discard all the useful
+    // text for an extra frame that cannot fit even with an empty caption.
+    const target = visuals.reduce((n, v) => n + Math.min(v.frames.length, 2), 0)
+    const reserve = frameLimit(
+      fitVideoText(visuals, () => false),
+      target,
     )
+    visuals = fitVideoText(visuals, (parts) => fits(parts, reserve))
   }
   // A burst of long transcriptions can exceed a small model's window even
   // with no history. Preserve the latest ones whole and keep every marker.
@@ -120,8 +156,8 @@ export async function replyWithMemory(
     }
   }
   if (visuals?.some((v) => v.frames.length)) {
-    const base = overhead(replyRequest(settings, [], input, undefined, visuals))
-    visuals = fitFrames(visuals, Math.floor((budget - base - historyRoom) / 900))
+    const total = visuals.reduce((n, v) => n + v.frames.length, 0)
+    visuals = fitFrames(visuals, frameLimit(visuals, total))
   }
   const imageBudget = visuals?.reduce((total, v) => total + 900 * v.frames.length, 0) ?? 0
   const replyBase = (summary?: string) =>
@@ -155,6 +191,16 @@ export async function replyWithMemory(
         if (result.action === 'skip' && visuals?.some(unavailable)) {
           const text = mediaFeedback(visuals)
           if (text) return { action: 'reply', text }
+        }
+        if (result.action === 'reply' && visuals?.length) {
+          const records = visuals.flatMap((part, i) => {
+            const note = mediaRecord(part, i + 1)
+            if (!note) return []
+            const summaries = isClip(part) ? result.videos : result.animations
+            note.summary = summaries?.find((s) => s.index === note.index)?.summary
+            return [note]
+          })
+          if (records.length) return { ...result, records }
         }
         return result
       } catch (e) {

@@ -535,7 +535,7 @@ test('DSH sends visual attachments in order with the question, using only the co
   assert.deepEqual(JSON.parse(text.text).本轮媒体, [
     '图片',
     { 媒体序号: 2, 类型: '直发视频', 画面: '按时间顺序附 3 帧，无音频', 各帧秒数: [0.2, 1, 1.8] },
-    { 媒体序号: 3, 类型: '分享作品', 画面: '视频无法播放，仅有封面' },
+    { 媒体序号: 3, 类型: '分享作品', 画面: '仅附封面，未取得视频帧' },
     '抖音表情「爱心」',
     '表情，附图',
     '表情，无名称和画面',
@@ -627,7 +627,7 @@ test('a text-only model can answer unavailable media in character without saving
   const data = JSON.parse(request.messages[0].content[0].text)
   assert.equal(data.性格, s.persona)
   assert.match(data.本轮媒体[0], /听不到/)
-  assert.match(data.本轮媒体[1].画面, /视频打不开/)
+  assert.match(data.本轮媒体[1].画面, /未取得视频帧或封面/)
   assert.equal(data.本轮媒体[3].作品文案, '山里的清晨 #日出')
   assert.match(data.本轮媒体[2], /看不到/)
   assert.match(request.system, /自然接话.*能回答的先答.*不编造故障原因/)

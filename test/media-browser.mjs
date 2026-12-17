@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert'
 import { latest, quoteKey } from '../lib/browser.js'
 import { checkVoice } from './voice-browser.mjs'
+import { checkAnimations } from './animation-browser.mjs'
 
 // Synthetic WebP and WebM, recorded and decoded entirely by the offline browser.
 export async function checkMedia(channel, page, uid, account) {
+  await checkAnimations(page.context())
   const videoUrl = await page.evaluate(async () => {
     const canvas = document.createElement('canvas')
     canvas.width = 160
@@ -167,6 +169,41 @@ export async function checkMedia(channel, page, uid, account) {
     <script>
     const main=document.querySelector('video')
     main.parentElement.__reactFiber$mock={memoizedProps:{awemeInfo:{awemeId:'${layout === 'foreign' ? '9999999' : item}',desc:'作品文案 @某某 #色彩'}}}
+    const mode='${layout}'
+    if (mode==='restricted') {
+      CanvasRenderingContext2D.prototype.getImageData = () => {throw new DOMException('not readable','SecurityError')}
+    }
+    if (mode==='lazy') {
+      // Some players do not load their first frame until muted playback starts.
+      main.removeAttribute('src')
+      main.muted=false
+      main.play=async function(){
+        if (!this.muted) throw new Error('must start muted')
+        if (!this.src) this.src='${videoUrl}'
+      }
+    }
+    if (['noseek','drift','changed','rebind'].includes(mode)) {
+      const proto=HTMLMediaElement.prototype
+      const time=Object.getOwnPropertyDescriptor(proto,'currentTime')
+      const duration=Object.getOwnPropertyDescriptor(proto,'duration')
+      // WebM recordings first seek to the end to discover their duration.
+      // Put a non-seekable fixture at the beginning before freezing its controls.
+      if (mode==='noseek') main.addEventListener('durationchange',()=>{
+        if (Number.isFinite(duration.get.call(main))) time.set.call(main,0)
+      })
+      let sought=false
+      Object.defineProperties(main,{
+        duration:{get(){return duration.get.call(this)+(mode==='drift' && sought ? 0.01 : 0)}},
+        currentTime:{get(){return time.get.call(this)},set(t){
+          if(!Number.isFinite(duration.get.call(this))) return time.set.call(this,t)
+          sought=true
+          if(mode==='noseek') throw new DOMException('cannot seek','InvalidStateError')
+          if(mode==='changed') this.parentElement.__reactFiber$mock.memoizedProps.awemeInfo.awemeId='9999999'
+          if(mode==='rebind') this.replaceWith(this.cloneNode(true))
+          time.set.call(this,t)
+        }}
+      })
+    }
     if ('${layout}'==='long') {
       // Stretch the synthetic clip's time axis while still decoding real WebM pixels.
       const media=HTMLMediaElement.prototype
@@ -213,9 +250,31 @@ export async function checkMedia(channel, page, uid, account) {
   assert.equal(seeks.length, 24)
   assert.ok(seeks[0] < 1 && seeks[1] > 239 && seeks[2] > 110 && seeks[2] < 130)
   assert.deepEqual(await colors(long), [0, 1, 2])
+  for (layout of ['noseek', 'drift', 'rebind', 'lazy']) {
+    const result = await inspectShare()
+    assert.equal(result.kind, 'video', layout)
+    assert.deepEqual(await colors(result), [0, 1, 2], layout)
+    assert.equal(result.frames.length, result.video.times.length)
+    assert.deepEqual(
+      result.video.times,
+      [...result.video.times].sort((a, b) => a - b),
+    )
+  }
+  layout = 'restricted'
+  const blocked = await inspectShare()
+  assert.equal(blocked.captureIssue, 'pixels')
+  assert.deepEqual(blocked.frames, [])
+  assert.equal(blocked.video.times, undefined)
+  assert.deepEqual(blocked.video.comments, ['蓝色最好看'])
+  assert.equal(blocked.video.caption, '作品文案 #色彩')
+  layout = 'changed'
+  const changed = await inspectShare()
+  assert.equal(changed.frames.length, 0)
+  assert.equal(changed.video.subtitles, undefined)
   layout = 'foreign'
   const foreign = await inspectShare()
   assert.equal(foreign.kind, 'unplayable')
+  assert.equal(foreign.captureIssue, 'player')
   assert.equal(foreign.video.caption, '卡片里的文字 #风景')
   assert.equal(foreign.video.subtitles, undefined)
   layout = 'detail'

@@ -2,6 +2,7 @@ import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { estimateTokens, sensitive, type Line } from './model.js'
+import { mediaLabels, type MediaRecord } from './media.js'
 import { dataRoot, digest, Notice } from './state.js'
 
 export type MemoryLine = Line & { key: string }
@@ -122,10 +123,15 @@ export class ChatMemory {
     if (!text || text.length > 1500 || sensitive(text)) return
     this.fillMedia(account, id, key, '【语音】', '【语音转文字，可能有误】' + text)
   }
-  describeVideo(account: string, id: string, key: string, kind: 'video' | 'share', text: string) {
-    if (!text || text.length > 100 || sensitive(text)) return
-    const label = kind === 'share' ? '分享的视频' : '视频'
-    this.fillMedia(account, id, key, '【' + label + '】', '【' + label + '摘要，可能不完整】' + text)
+  describeVisual(account: string, id: string, key: string, { kind, label, sources, summary }: MediaRecord) {
+    const description = summary && summary.length <= 100 && !sensitive(summary) ? summary : ''
+    this.fillMedia(
+      account,
+      id,
+      key,
+      '【' + mediaLabels[kind] + '】',
+      '【' + label + '，当时模型输入为' + sources + (description ? '，摘要可能有误' : '') + '】' + description,
+    )
   }
   private fillMedia(account: string, id: string, key: string, placeholder: string, content: string) {
     this.access((db) => {

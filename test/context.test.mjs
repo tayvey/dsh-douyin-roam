@@ -11,6 +11,7 @@ import BasicCompaction from '@deepseek-ai/dsh-compaction-basic'
 import { replyWithMemory } from '../lib/context.js'
 import { SummaryFailure } from '../lib/compaction.js'
 import { ChatMemory } from '../lib/memory.js'
+import { mediaRecord } from '../lib/media.js'
 import { DshModels } from '../lib/model.js'
 import { defaults } from '../lib/shared.js'
 
@@ -320,6 +321,11 @@ test('switching to a smaller context window rebuilds an oversized checkpoint fro
   assert.equal(memory.start(owner, peer, 'smaller').summary, calls.at(-1).data.早期对话摘要)
 })
 
+const movieNote = (source, summary) => ({
+  ...mediaRecord({ kind: 'video', frames: [Buffer.from('unused')], video: { source } }, 1),
+  summary,
+})
+
 test('video summaries can only fill the original unsummarized message, never a quote or cleared history', () => {
   const memory = new ChatMemory(':memory:')
   memory.append(owner, peer, [
@@ -332,17 +338,15 @@ test('video summaries can only fill the original unsummarized message, never a q
   const read = () => memory.range(owner, peer, 0, 100, 1000).lines.map((r) => r.line.text)
   const unmodified = read()
   for (const key of ['past', 'quoted', 'self', 'movie'])
-    memory.describeVideo(owner, peer, key, 'video', '其他内容')
-  memory.describeVideo(owner, 'other', 'movie', 'share', '另一个人')
-  memory.describeVideo('other', peer, 'movie', 'share', '另一个账号')
-  memory.describeVideo(owner, peer, 'movie', 'share', '验证码')
-  memory.describeVideo(owner, peer, 'movie', 'share', '长'.repeat(101))
+    memory.describeVisual(owner, peer, key, movieNote('video', '其他内容'))
+  memory.describeVisual(owner, 'other', 'movie', movieNote('share', '另一个人'))
+  memory.describeVisual('other', peer, 'movie', movieNote('share', '另一个账号'))
   assert.deepEqual(read(), unmodified)
-  memory.describeVideo(owner, peer, 'movie', 'share', '山顶日出')
-  memory.describeVideo(owner, peer, 'movie', 'share', '重试')
-  assert.equal(read()[1], '【分享的视频摘要，可能不完整】山顶日出')
+  memory.describeVisual(owner, peer, 'movie', movieNote('share', '山顶日出'))
+  memory.describeVisual(owner, peer, 'movie', movieNote('share', '重试'))
+  assert.equal(read()[1], '【分享的视频，当时模型输入为1 帧视频画面，摘要可能有误】山顶日出')
   memory.clear(owner, peer)
-  memory.describeVideo(owner, peer, 'movie', 'share', '迟到')
+  memory.describeVisual(owner, peer, 'movie', movieNote('share', '迟到'))
   assert.deepEqual(read(), [])
   memory.close()
 })
@@ -391,7 +395,7 @@ test('small windows trim audience before subtitles and caption, without compacti
   const memory = new ChatMemory(':memory:')
   t.after(() => memory.close())
   memory.append(owner, peer, [{ ...input('old'), text: '【视频】' }, ...history(20), input('movie')])
-  memory.describeVideo(owner, peer, 'old', 'video', '一只橘猫')
+  memory.describeVisual(owner, peer, 'old', movieNote('video', '一只橘猫'))
   const video = {
     source: 'share',
     caption: '飞过大海 #日出',
@@ -401,7 +405,7 @@ test('small windows trim audience before subtitles and caption, without compacti
   }
   await reply(memory, 'movie', settings, [{ kind: 'unseenVideo', frames: [], video }])
   assert.ok(calls[0].compact)
-  assert.match(JSON.stringify(calls[0].data), /视频摘要，可能不完整.*一只橘猫/)
+  assert.match(JSON.stringify(calls[0].data), /视频，当时模型输入为1 帧视频画面，摘要可能有误.*一只橘猫/)
   for (const { data } of calls.filter((c) => c.compact))
     assert.doesNotMatch(JSON.stringify(data), /观众评论|观众弹幕|飞过大海|独立字幕/)
   const part = calls.at(-1).data.本轮媒体[0]
@@ -412,4 +416,116 @@ test('small windows trim audience before subtitles and caption, without compacti
   assert.equal(part.字幕[0].seconds, 0)
   assert.equal(part.字幕.at(-1).seconds, 29)
   assert.equal(video.subtitles.length, 30)
+})
+
+test('a short history keeps motion in two frames even when the loop ends on the starting pose', async (t) => {
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [input('first')])
+  const animation = {
+    kind: 'sticker',
+    animated: true,
+    frames: ['first', 'next', 'first'].map((s) => Buffer.from(s)),
+  }
+  let actual
+  const run = (capacity) =>
+    replyWithMemory(
+      {
+        contextWindow: async () => capacity,
+        async reply(s, ctx, text, signal, usage, { visuals }) {
+          actual = visuals[0].frames.map((f) => f.toString())
+          return { action: 'reply', text: '好可爱' }
+        },
+      },
+      memory,
+      owner,
+      peer,
+      { firstKey: 'first', input: '【表情】', visuals: [animation] },
+      settings,
+      new AbortController().signal,
+      () => {},
+    )
+  assert.equal((await run(5500)).records[0].sources, '2 帧画面')
+  assert.deepEqual(actual, ['first', 'next'])
+  assert.equal((await run(4096)).records[0].sources, '1 帧画面')
+  assert.deepEqual(actual, ['next'])
+  assert.equal((await run(3100)).records[0].sources, '无画面')
+  assert.deepEqual(actual, [])
+  assert.equal(animation.frames.length, 3)
+})
+
+test('a small window records the actual shared frame and text sources after trimming', async (t) => {
+  const { ctx, calls, reply } = await setup(t, { capacity: 4096 })
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [input('short')])
+  const saved = []
+  ctx.provide('attachments', {
+    async saveImages(inputs) {
+      return inputs.map(({ data, mediaType }) => {
+        saved.push(data.toString())
+        return {
+          attachmentId: 'sha256:' + '1'.repeat(64),
+          width: 32,
+          height: 32,
+          bytes: data.length,
+          mediaType,
+        }
+      })
+    },
+  })
+  const clip = {
+    kind: 'video',
+    frames: ['first', 'middle', 'last'].map((s) => Buffer.from(s)),
+    video: {
+      source: 'share',
+      times: [1, 2, 3],
+      caption: '海边',
+      comments: Array.from({ length: 10 }, () => '观众原话'.repeat(30)),
+      danmaku: Array.from({ length: 20 }, (_, seconds) => ({ seconds, text: '弹幕原话'.repeat(15) })),
+    },
+  }
+  const result = await reply(memory, 'short', settings, [clip])
+  assert.deepEqual(saved, ['middle'])
+  const part = calls.at(-1).data.本轮媒体[0]
+  assert.deepEqual(part.各帧秒数, [2])
+  assert.equal(part.作品文案, '海边')
+  assert.equal(part.观众弹幕, undefined)
+  assert.equal(part.观众评论, undefined)
+  assert.equal(result.records[0].sources, '1 帧视频画面、文案')
+})
+
+test('animation notes respect isolation, checkpoints and clearing, and reach DSH compaction without images', async (t) => {
+  const { calls, reply } = await setup(t)
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [
+    { ...input('old'), text: '【表情】' },
+    { ...input('other'), text: '【表情】' },
+    ...history(30),
+    input('now'),
+  ])
+  const note = {
+    ...mediaRecord(
+      { kind: 'sticker', animated: true, frames: [Buffer.from('private'), Buffer.from('raw')] },
+      1,
+    ),
+    summary: '一个人躺下',
+  }
+  memory.describeVisual('other', peer, 'old', note)
+  memory.describeVisual(owner, 'other', 'old', note)
+  assert.equal(memory.range(owner, peer, 0, 10, 1000).lines[0].line.text, '【表情】')
+  memory.describeVisual(owner, peer, 'old', note)
+  memory.describeVisual(owner, peer, 'old', { ...note, summary: '重复摘要' })
+  await reply(memory, 'now')
+  const first = calls[0]
+  assert.ok(first.compact)
+  assert.match(first.data.后续对话[0].text, /动态表情.*2 帧.*一个人躺下/)
+  assert.doesNotMatch(JSON.stringify(first.data), /private|重复摘要|Buffer/)
+  assert.match(first.opts.messages.find((m) => m.role === 'system').content[0].text, /保留好友的更正/)
+  memory.describeVisual(owner, peer, 'other', note)
+  assert.equal(memory.range(owner, peer, 0, 10, 1000).lines[1].line.text, '【表情】')
+  memory.clear(owner, peer)
+  memory.describeVisual(owner, peer, 'old', note)
+  assert.deepEqual(memory.range(owner, peer, 0, 10, 1000).lines, [])
 })

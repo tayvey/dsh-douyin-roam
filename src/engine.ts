@@ -11,7 +11,7 @@ import {
   type Channel,
 } from './browser.js'
 import { cleanBrowserChoice, resolveBrowser } from './browser-choice.js'
-import { ReplyFailure, replyWithMemory } from './context.js'
+import { ReplyFailure, replyWithMemory, type Generated } from './context.js'
 import { SummaryFailure } from './compaction.js'
 import { AwaitingReceipt, ChatLoading } from './im.js'
 import {
@@ -26,14 +26,7 @@ import {
 } from './media.js'
 import { videoInfo } from './video.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
-import {
-  ContextOverflow,
-  type Decision,
-  type Models,
-  restrictedAction,
-  sensitive,
-  type Usage,
-} from './model.js'
+import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
   assistantLabel,
@@ -815,8 +808,13 @@ export class Roam {
           visual && isClip(visual)
             ? { ...visual, video: { ...base, ...visual.video } }
             : { kind: vision ? ('unplayable' as const) : ('unseenVideo' as const), frames: [], video: base }
-        if (clip.kind === 'cover') this.log('视频只能看到封面，由所选模型结合可用信息判断。')
-        if (clip.kind === 'unplayable') this.log('视频未能播放，由所选模型结合上下文判断。')
+        if (clip.kind === 'cover' || clip.kind === 'unplayable') {
+          const reason =
+            'captureIssue' in clip && clip.captureIssue === 'pixels'
+              ? '播放器已加载，未读到视频帧'
+              : '未找到可用的对应播放器'
+          this.log(reason + (clip.kind === 'cover' ? '，只能看到封面。' : '，没有可用画面。'))
+        }
         visuals.push(vision ? clip : withoutFrames(clip))
       } else if (visual?.frames.length) {
         visuals.push(visual)
@@ -928,10 +926,12 @@ export class Roam {
   private async deliver(
     id: string,
     { anchor, media, quotes }: Batch,
-    { text: body, videos }: Extract<Decision, { action: 'reply' }>,
+    { text: body, records }: Extract<Generated, { action: 'reply' }>,
     current: () => boolean,
   ) {
     const s = this.state
+    for (const { index, label, sources } of records ?? [])
+      this.log('本轮模型输入（第 ' + index + ' 项，' + label + '）为' + sources + '。')
     const valid = () =>
       current() &&
       s.autoReply &&
@@ -1020,12 +1020,10 @@ export class Roam {
         this.log('已在原会话确认回复。')
         if (current()) {
           this.memory.append(s.account, id, [{ key, who: '我', text: body }])
-          for (const { index, summary } of videos ?? []) {
-            const original = media[index - 1]
-            if (!original || original.ref.quoted) continue
-            const kind = original.ref.kind
-            if (kind === 'share' || kind === 'video')
-              this.memory.describeVideo(s.account, id, original.key, kind, summary)
+          for (const note of records ?? []) {
+            const original = media[note.index - 1]
+            if (original && !original.ref.quoted && original.ref.kind === note.kind)
+              this.memory.describeVisual(s.account, id, original.key, note)
           }
         }
       } else this.log('会话或状态发生变化，已取消旧回复。')

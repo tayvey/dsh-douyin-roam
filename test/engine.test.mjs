@@ -1462,7 +1462,7 @@ test('rejected visual input retries only generation, never delivery, with no fra
   )
   assert.deepEqual(requests[1], [
     { kind: 'unseenImage', frames: [] },
-    { kind: 'unplayable', frames: [], video: { source: 'share', times: undefined } },
+    { kind: 'unseenVideo', frames: [], video: { source: 'share', times: undefined } },
   ])
   assert.equal(requests.length, 2)
   await h.engine.dispose()
@@ -3136,7 +3136,10 @@ test('a text-only route receives the shared work and writes only its note to the
   assert.equal(requests[0].parts[1].video.comments[0], '评论原文')
   assert.ok(requests[0].parts[2].video.quoted)
   assert.equal(h.sends[0].text, '好可爱')
-  assert.equal(rawMessages(memory, 'owner', a)[1].text, '【分享的视频摘要，可能不完整】文案提到了猫')
+  assert.equal(
+    rawMessages(memory, 'owner', a)[1].text,
+    '【分享的视频，当时模型输入为无画面、文案、弹幕、评论，摘要可能有误】文案提到了猫',
+  )
   assert.doesNotMatch(
     JSON.stringify([h.engine.view(), h.saved, rawMessages(memory, 'owner', a)]),
     /评论原文|弹幕原文|分享文案|不记引用/,
@@ -3149,7 +3152,7 @@ test('a text-only route receives the shared work and writes only its note to the
   await h.engine.dispose()
 })
 
-test('a late model answer cannot remember a withdrawn, cleared or cancelled video', async () => {
+test('a late model answer cannot remember a withdrawn, cleared or cancelled video or animation', async () => {
   for (const action of ['withdraw', 'clear', 'pause']) {
     const memory = new ChatMemory(':memory:')
     const pending = Promise.withResolvers()
@@ -3159,17 +3162,90 @@ test('a late model answer cannot remember a withdrawn, cleared or cancelled vide
       frames: [Buffer.from('private')],
       video: { source: 'video', times: [1] },
     })
-    h.rows[a].push(mediaMessage('video', 'video'))
+    h.rows[a].push(mediaMessage('video', 'video'), mediaMessage('moving', 'sticker'))
+    const original = h.bridge.media
+    h.bridge.media = async (_, ref) =>
+      ref.kind === 'sticker'
+        ? { kind: 'sticker', animated: true, frames: [Buffer.from('one'), Buffer.from('two')] }
+        : original()
     await h.tick()
     assert.equal(h.calls.length, 1)
     if (action === 'clear') await h.engine.friend(a, 'forget')
     if (action === 'pause') await h.engine.control('pause')
     if (action === 'withdraw') h.bridge.send = async () => false
-    pending.resolve({ action: 'reply', text: '真漂亮', videos: [{ index: 1, summary: '很美的晚霞' }] })
+    pending.resolve({
+      action: 'reply',
+      text: '真漂亮',
+      videos: [{ index: 1, summary: '很美的晚霞' }],
+      animations: [{ index: 2, summary: '旋转了一圈' }],
+    })
     await h.tick()
     assert.deepEqual(h.sends, [])
-    assert.doesNotMatch(JSON.stringify(rawMessages(memory, 'owner', a)), /很美的晚霞/)
+    assert.doesNotMatch(JSON.stringify(rawMessages(memory, 'owner', a)), /很美的晚霞|旋转了一圈|当时模型输入/)
     if (action === 'clear') assert.deepEqual(rawMessages(memory, 'owner', a), [])
+    await h.engine.dispose()
+  }
+})
+
+test('follow-ups remember the final attachment counts and audience sources even without a video summary', async () => {
+  for (const mode of ['frames', 'cover', 'rejected']) {
+    const memory = new ChatMemory(':memory:')
+    const h = await harness(undefined, undefined, undefined, undefined, memory)
+    h.models.contextWindow = async () => 64000
+    h.bridge.media = async (_, ref) => {
+      if (ref.kind === 'sticker')
+        return { kind: 'sticker', animated: true, frames: [1, 2, 3].map((n) => Buffer.from('private' + n)) }
+      const cover = mode === 'cover'
+      return {
+        kind: cover ? 'cover' : 'video',
+        frames: Array.from({ length: cover ? 1 : 5 }, () => Buffer.from('privateVideo')),
+        video: {
+          source: 'share',
+          caption: '文案原文',
+          times: cover ? undefined : [1, 2, 3, 4, 5],
+          comments: ['观众原文216块'],
+          danmaku: [{ seconds: 1, text: '弹幕原文' }],
+          subtitles: [{ seconds: 0, text: '字幕原文' }],
+        },
+      }
+    }
+    const requests = []
+    h.models.reply = async (s, history, input, signal, usage, { visuals }) => {
+      requests.push({ history, input, visuals })
+      if (mode === 'rejected' && requests.length === 1) throw new MediaFailure('image rejected')
+      return visuals.length
+        ? decode(
+            JSON.stringify({
+              action: 'reply',
+              text: '我看到了',
+              animations: [{ index: 1, summary: '人躺了下来' }],
+            }),
+            visuals,
+          )
+        : { action: 'skip' }
+    }
+    h.rows[a].push(mediaMessage('fav', 'sticker'), mediaMessage('short', 'share'))
+    await h.tick()
+    assert.equal(h.sends.length, 1)
+    const expected = mode === 'frames' ? '5 帧视频画面' : mode === 'cover' ? '仅封面' : '无画面'
+    const sources = expected + '、文案、字幕、弹幕、评论'
+    const logs = JSON.stringify(h.engine.view().logs)
+    assert.ok(logs.includes(sources))
+    assert.doesNotMatch(logs, /原文|216|private|人躺了下来/)
+    h.rows[a].push(msg('ask', '之前发的是什么？'))
+    h.rows[b].push(msg('other', '你在吗？'))
+    await h.tick()
+    const history = requests.find((x) => x.input === '之前发的是什么？').history
+    assert.deepEqual(requests.find((x) => x.input === '你在吗？').history, [])
+    assert.ok(history[1].text.includes(sources))
+    if (mode === 'rejected') {
+      assert.match(history[0].text, /动态表情.*无画面/)
+      assert.doesNotMatch(JSON.stringify(history), /帧画面|人躺了下来|仅封面/)
+    } else assert.match(history[0].text, /动态表情.*3 帧画面.*人躺了下来/)
+    assert.doesNotMatch(
+      JSON.stringify([history, h.saved]),
+      /文案原文|观众原文|字幕原文|弹幕原文|216|privateVideo/,
+    )
     await h.engine.dispose()
   }
 })

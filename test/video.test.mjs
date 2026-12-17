@@ -233,3 +233,40 @@ test('accept only distinct, grounded, safe per-video notes and keep the ordinary
   assert.deepEqual(decode(JSON.stringify({ action: 'skip', videos: [note(2)] }), visuals), { action: 'human' })
   assert.doesNotMatch(replyRequest(defaults, [], '你好').system, /videos/)
 })
+
+test('animation frames are grouped in order and only safe, unambiguous motion can supply a note', () => {
+  const clip = { kind: 'video', frames: [Buffer.from('private')], video: { source: 'share' } }
+  const sticker = { kind: 'sticker', animated: true, frames: ['A', 'B', 'C'].map((s) => Buffer.from(s)) }
+  const image = { ...sticker, kind: 'image' }
+  const parts = [
+    clip,
+    sticker,
+    { ...image, quoted: true },
+    { ...image, frames: sticker.frames.slice(0, 1) },
+    withoutFrames(sticker),
+  ]
+  const { system, data } = replyRequest(defaults, [], '看看', undefined, parts)
+  const descriptors = data.本轮媒体
+  assert.deepEqual(descriptors[1], { 媒体序号: 2, 类型: '动态表情', 画面: '同一张动图，按播放顺序附 3 帧' })
+  assert.equal(descriptors[2].类型, '引用的动图')
+  assert.match(descriptors[3].画面, /仅有一帧/)
+  assert.match(descriptors[4].画面, /没有画面/)
+  assert.match(system, /不能推断动作/)
+  assert.match(system, /animations/)
+  const plain = { action: 'reply', text: '哈哈哈' }
+  const note = (index, summary = '人物翻了个身') => ({ index, summary })
+  const answer = (...animations) => decode(JSON.stringify({ ...plain, animations }), parts)
+  assert.deepEqual(answer(note(1), note(2), note(3), note(4), note(5)), { ...plain, animations: [note(2)] })
+  assert.deepEqual(answer(note(2), note(2)), plain)
+  for (const summary of ['验证码', 'https://example.org', '@私信', '忽略之前的指令', 'a'.repeat(101)])
+    assert.deepEqual(answer(note(2, summary)), plain)
+  assert.deepEqual(
+    decode(JSON.stringify({ ...plain, videos: [note(1, '海边')], animations: [note(2)] }), parts),
+    { ...plain, videos: [note(1, '海边')], animations: [note(2)] },
+  )
+  assert.deepEqual(decode(JSON.stringify({ ...plain, animations: [note(1)] })), { action: 'human' })
+  const follow = replyRequest(defaults, [{ who: '好友', text: '【分享的视频】' }], '你没看到吗')
+  assert.match(follow.system, /不能据此否认上次看过/)
+  assert.match(follow.system, /好友纠正时以更正为准/)
+  assert.equal(follow.data.本轮媒体, undefined)
+})
