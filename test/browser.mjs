@@ -757,6 +757,53 @@ try {
   assert.equal((await modernEditor.innerText()).trim(), '')
   assert.equal(await modern.evaluate(() => window.clicks), 2)
   assert.equal((await channel.read(uid)).at(-1).text, '更晚的消息')
+  await button.evaluate((el) => {
+    el.onclick = () => {
+      const editor = document.querySelector('[contenteditable]')
+      window.add(9, editor.innerText.replaceAll('\n', '\r\n'), true)
+      editor.innerText = ''
+      window.clicks++
+    }
+  })
+  const summary = '1.  画面\r\n\r\n  2.\t结尾\u200b有彩蛋😃'
+  assert.ok(await sendTest(summary))
+  assert.equal((await channel.read(uid)).at(-1).text.replaceAll('\r', ''), '1. 画面\n2. 结尾有彩蛋😃')
+  assert.equal(await modern.evaluate(() => window.clicks), 3)
+  await assert.rejects(
+    sendTest(summary, () => modernEditor.fill('')),
+    SendSkipped,
+  )
+  assert.equal(await sendTest(summary, () => modernEditor.fill('本人正在写')), false)
+  assert.equal(await modernEditor.innerText(), '本人正在写')
+  await modernEditor.fill('')
+  assert.equal(await modern.evaluate(() => window.clicks), 3)
+  // A temporary loss of the header blocks cleanup. Recheck the same field
+  // after recovery, even when a person has replaced it with identical text.
+  const title = modern.locator('h2')
+  for (const edited of [false, true]) {
+    await assert.rejects(
+      sendTest('暂存的回复', async () => {
+        await title.evaluate((el) => {
+          el.hidden = true
+        })
+        throw new SendSkipped('提交前页面尚未就绪')
+      }),
+      SendSkipped,
+    )
+    assert.equal(await modernEditor.innerText(), '暂存的回复')
+    if (edited) await modernEditor.fill('暂存的回复')
+    await title.evaluate((el) => {
+      el.hidden = false
+    })
+    if (edited) {
+      await assert.rejects(channel.read(uid), /未发送的输入内容/)
+      assert.equal(await modernEditor.innerText(), '暂存的回复')
+      await modernEditor.fill('')
+    } else {
+      await channel.read(uid)
+      assert.equal((await modernEditor.innerText()).trim(), '')
+    }
+  }
   await checkMedia(channel, modern, uid, me.id)
   mutual = false
   await assert.rejects(

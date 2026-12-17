@@ -157,6 +157,35 @@ export async function checkMedia(channel, page, uid, account) {
   )
   let layout = 'feed'
   const seeks = []
+  const modal = 'https://www.douyin.com/?modal_id=' + item
+  await context.route(modal, (route) => {
+    if (!layout.startsWith('ai')) return route.abort()
+    return route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: `
+    <div data-e2e="feed-active-video" data-e2e-vid="${item}">
+      <video muted src="${videoUrl}" onloadedmetadata="if(!isFinite(this.duration))this.currentTime=100"></video>
+      <button data-e2e="feed-comment-icon" onclick="fetch('${comments}')">评论</button>
+    </div>
+    <div data-e2e-vid="9999999"><button class="ai-douyin-entry">错误入口</button></div>
+    <script>
+    const root=document.querySelector('div')
+    const work={awemeId:'${item}',stats:{diggCount:32000,commentCount:1359,collectCount:4452,shareCount:52000}}
+    root.__reactFiber$mock={memoizedProps:{item:work}}
+    fetch('${reactions}')
+    setTimeout(()=>{
+      const entry=document.createElement('button')
+      entry.className='ai-douyin-entry'
+      entry.__reactFiber$mock={return:{memoizedProps:{awemeInfo:work}}}
+      entry.onclick=()=>{
+        root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer"><p class="summary-paragraph">${layout === 'ai' ? '这是作品的有效内容总结' : '生成失败，请稍后再试'}</p><p>推荐提问</p><span class="a2ui-reference-notice">以上内容由AI生成</span></div></div>')
+        if('${layout}'==='ai-switch') work.awemeId='9999999'
+      }
+      root.append(entry)
+    },300)
+    </script>`,
+    })
+  })
   await context.exposeFunction('recordSample', (seconds) => seeks.push(seconds))
   await context.route(videoPath, (route) => {
     const attrs =
@@ -204,7 +233,29 @@ export async function checkMedia(channel, page, uid, account) {
         }}
       })
     }
-    if ('${layout}'==='long') {
+    if (mode==='slow') {
+      // The first seek resets a segmented stream. Two later seeks take
+      // longer than the old 1.2 second limit. Each timestamp has its own color.
+      let src='blob:initial', current=0, ready=0, jumps=0
+      const draw=CanvasRenderingContext2D.prototype.drawImage
+      CanvasRenderingContext2D.prototype.drawImage=function(image,...args){
+        if(image!==main)return draw.call(this,image,...args)
+        this.fillStyle='hsl('+current*0.72+' 95% 50%)'
+        this.fillRect(...args)
+      }
+      main.play=async()=>{}
+      Object.defineProperties(main,{
+        duration:{get:()=>455},currentSrc:{get:()=>src},videoWidth:{get:()=>160},videoHeight:{get:()=>96},
+        seeking:{get:()=>Date.now()<ready},readyState:{get:()=>Date.now()<ready?1:4},
+        currentTime:{get:()=>current,set(t){
+          current=t
+          jumps++
+          if(jumps===1){src='blob:reloaded';ready=Date.now()+250}
+          if(jumps===3||jumps===4)ready=Date.now()+1450
+        }}
+      })
+    }
+    if (mode==='long') {
       // Stretch the synthetic clip's time axis while still decoding real WebM pixels.
       const media=HTMLMediaElement.prototype
       const time=Object.getOwnPropertyDescriptor(media,'currentTime')
@@ -248,8 +299,34 @@ export async function checkMedia(channel, page, uid, account) {
   const long = await inspectShare()
   assert.equal(long.video.duration, 240)
   assert.equal(seeks.length, 24)
-  assert.ok(seeks[0] < 1 && seeks[1] > 239 && seeks[2] > 110 && seeks[2] < 130)
+  assert.ok(seeks[0] < 1 && seeks.at(-1) > 239 && seeks[1] > 110 && seeks[1] < 130)
   assert.deepEqual(await colors(long), [0, 1, 2])
+  assert.equal(long.video.sampling.duplicate, 21)
+  assert.ok(
+    seeks.slice(0, 5).some((t) => t > 45 && t < 80) && seeks.slice(0, 5).some((t) => t > 160 && t < 200),
+  )
+  layout = 'slow'
+  const slow = await inspectShare()
+  assert.equal(slow.video.duration, 455)
+  assert.equal(slow.frames.length, 24)
+  assert.equal(slow.video.sampling.missed, 0)
+  assert.ok(slow.video.times[0] < 1 && slow.video.times.at(-1) > 454)
+  assert.ok(slow.video.times.slice(1).every((t, i) => t - slow.video.times[i] < 21))
+  layout = 'ai'
+  for (const vision of [true, false]) {
+    const ai = await inspectShare(undefined, vision)
+    assert.equal(ai.video.aiSummary, '这是作品的有效内容总结')
+    assert.deepEqual(ai.video.stats, { 点赞: 32000, 评论: 1359, 收藏: 4452, 分享: 52000 })
+    assert.deepEqual(ai.video.comments, ['蓝色最好看'])
+    assert.equal(ai.video.danmaku.length, 1)
+    assert.equal(ai.video.sampling, undefined)
+    assert.deepEqual(ai.frames, [])
+  }
+  for (layout of ['ai-failed', 'ai-switch']) {
+    const fallback = await inspectShare()
+    assert.equal(fallback.video.aiSummary, undefined)
+    assert.deepEqual(await colors(fallback), [0, 1, 2])
+  }
   for (layout of ['noseek', 'drift', 'rebind', 'lazy']) {
     const result = await inspectShare()
     assert.equal(result.kind, 'video', layout)

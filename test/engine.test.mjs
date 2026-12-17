@@ -3249,3 +3249,32 @@ test('follow-ups remember the final attachment counts and audience sources even 
     await h.engine.dispose()
   }
 })
+
+test('a reset editor keeps the unsent burst and a late formatted echo confirms only one delivery', async () => {
+  const h = await harness(() => ({ action: 'reply', text: '第一段\r\n\r\n  第二段\t内容' }))
+  const send = h.bridge.send
+  h.bridge.send = async (id, owner, anchor, text, valid, prepare) => {
+    await prepare()
+    throw new SendSkipped('输入框在提交前已重置')
+  }
+  h.rows[a].push(msg('summary', '汇总一下'))
+  await h.tick()
+  assert.equal(h.saved.positions[a].unanswered.length, 1)
+  assert.deepEqual(h.saved.pending, {})
+  h.bridge.send = async function (...args) {
+    await send.apply(this, args)
+    h.rows[a].pop()
+    throw new SendUnconfirmed('等待原单聊发送回执超时')
+  }
+  await h.tick(5500)
+  assert.equal(h.sends[0].text, '第一段\n第二段 内容')
+  h.rows[a].push(msg('echo', '第一段\r\n第二段\u00a0内容', 'out'))
+  await h.tick(1500)
+  assert.equal(h.sends.length, 1)
+  assert.equal(h.saved.stats.sent, 1)
+  assert.deepEqual(h.saved.pending, {})
+  assert.equal(h.saved.positions[a].unanswered, undefined)
+  assert.deepEqual(h.engine.view().withDraft, [])
+  assert.equal(h.saved.autoReply, true)
+  await h.engine.dispose()
+})

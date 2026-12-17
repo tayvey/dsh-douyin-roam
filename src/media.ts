@@ -58,6 +58,8 @@ export function describeMedia(part: MediaPart, index = 0) {
       时长秒: info.duration,
       各帧秒数: info.times,
       作品文案: info.source === 'share' ? info.caption : undefined,
+      抖音AI总结: info.source === 'share' ? info.aiSummary : undefined,
+      互动数据: info.source === 'share' ? info.stats : undefined,
       字幕: info.subtitles,
       观众弹幕: info.source === 'share' ? info.danmaku : undefined,
       观众评论: info.source === 'share' ? info.comments : undefined,
@@ -96,6 +98,7 @@ export type MediaRecord = {
   kind: 'share' | 'video' | 'image' | 'sticker'
   label: string
   sources: string
+  detail?: string
   summary?: string
 }
 
@@ -107,11 +110,27 @@ export function mediaRecord(part: MediaPart, index: number): MediaRecord | undef
     const { source, caption, subtitles, danmaku, comments } = part.video
     const view = part.kind === 'cover' && count ? '仅封面' : count ? count + ' 帧视频画面' : '无画面'
     const sources = [view]
+    const { aiSummary, stats, sampling, duration } = part.video
+    if (source === 'share' && aiSummary) sources.push('抖音 AI 总结')
+    if (source === 'share' && stats) sources.push('互动数据')
     if (source === 'share' && caption) sources.push('文案')
     if (subtitles?.length) sources.push('字幕')
     if (source === 'share' && danmaku?.length) sources.push('弹幕')
     if (source === 'share' && comments?.length) sources.push('评论')
-    return { index, kind: source, label: mediaLabels[source], sources: sources.join('、') }
+    const note: MediaRecord = { index, kind: source, label: mediaLabels[source], sources: sources.join('、') }
+    if (sampling && duration) {
+      const fields = [
+        Math.round(duration) + ' 秒',
+        '计划 ' + sampling.planned + ' 帧',
+        '取得 ' + sampling.captured + ' 帧',
+      ]
+      if (sampling.missed) fields.push('跳转失败 ' + sampling.missed + ' 次')
+      if (sampling.duplicate) fields.push('去重 ' + sampling.duplicate + ' 帧')
+      if (sampling.timedOut) fields.push('达到抽帧时限')
+      if (sampling.captured > count && count) fields.push('按本轮画面和上下文预算缩减')
+      note.detail = fields.join('，') + '。'
+    }
+    return note
   }
   if (
     (part.kind === 'sticker' && !part.name) ||
@@ -377,7 +396,7 @@ export async function readVisual(
     return
   }
   const clip = await readClip(page, row, ref, signal, vision)
-  if (clip.frames.length || !vision) return clip
+  if (clip.frames.length || !vision || clip.video.aiSummary) return clip
   const poster = ref.quoted
     ? ref.kind === 'share'
       ? '.MessageItemShareAwemerefPreview img.MessageItemShareAwemerefImage'

@@ -5,6 +5,7 @@ import {
   LoginRequired,
   possibleOutgoing,
   quoteKey,
+  replyText,
   SendSkipped,
   SendUnconfirmed,
   type Bubble,
@@ -930,8 +931,8 @@ export class Roam {
     current: () => boolean,
   ) {
     const s = this.state
-    for (const { index, label, sources } of records ?? [])
-      this.log('本轮模型输入（第 ' + index + ' 项，' + label + '）为' + sources + '。')
+    for (const { index, label, sources, detail } of records ?? [])
+      this.log('本轮模型输入（第 ' + index + ' 项，' + label + '）为' + sources + '。' + (detail ?? ''))
     const valid = () =>
       current() &&
       s.autoReply &&
@@ -948,6 +949,13 @@ export class Roam {
     if (!valid()) return
     if (!session) return this.awaitLogin('login')
     const prefix = s.disclosed.includes(id) ? '' : firstReplyPrefix(s.settings)
+    body = replyText(body)
+    if (!body || sensitive(body)) {
+      delete s.positions[id]?.unanswered
+      this.logNoReply('skip')
+      await this.save()
+      return
+    }
     const text = formatReply(prefix, body)
     const record = () => ({
       anchor: digest(id, anchor),
@@ -1059,7 +1067,8 @@ export class Roam {
       outgoing.length === 1 &&
       sent?.side === 'out' &&
       !rows.slice(0, index + 1).some((r) => r.id === sent.id) &&
-      digest(s.account, id, sent.text) === pending.reply
+      (digest(s.account, id, sent.text) === pending.reply ||
+        digest(s.account, id, replyText(sent.text)) === pending.reply)
     ) {
       const key = digest(s.account, id, sent.id)
       if (!s.seen.includes(key)) {

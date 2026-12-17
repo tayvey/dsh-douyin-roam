@@ -103,6 +103,16 @@ async function sendCheck<T>(stage: string, check: () => Promise<T>) {
   }
 }
 
+// Empty contenteditable paragraphs can round-trip as extra line breaks.
+// Write a stable layout and use the same representation for server echoes.
+export function replyText(text: string) {
+  return text
+    .replace(/[\u200b\ufeff]/g, '')
+    .replace(/[\t \u00a0]+/g, ' ')
+    .replace(/(?: *[\r\n]+ *)+/g, '\n')
+    .trim()
+}
+
 export function receipt(before: Bubble[], after: Bubble[], text: string) {
   if (!before.length) return
   const anchor = latest(before)
@@ -113,7 +123,7 @@ export function receipt(before: Bubble[], after: Bubble[], text: string) {
   if (
     outgoing.length === 1 &&
     reply?.side === 'out' &&
-    reply.text === text &&
+    replyText(reply.text) === replyText(text) &&
     !before.some((m) => m.id === reply.id) &&
     !after.slice(0, i).some((m) => m.id === reply.id)
   )
@@ -239,7 +249,14 @@ async function accountPath(p: Page) {
 }
 
 type Peer = Awaited<ReturnType<typeof profile>> & { id: string; uid?: string }
-type Chat = { page: Page; peer: Peer; opened: number; reading?: Promise<void>; checkedQuote?: string }
+type Chat = {
+  page: Page
+  peer: Peer
+  opened: number
+  reading?: Promise<void>
+  checkedQuote?: string
+  cleanup?: () => Promise<boolean>
+}
 
 function hasMedia(messages: Bubble[], ref: MediaRef) {
   return messages.some(
@@ -706,6 +723,11 @@ export class DouyinBrowser implements Channel {
     // On first open, wait briefly for the entire verified snapshot. A visible
     // message alone says nothing about whether the header has finished loading.
     let v = await (opening ? readySnapshot : snapshot)(page, peer, this.owner, catchUp)
+    if (chat.cleanup) {
+      if (!(await chat.cleanup())) throw new ChatLoading('正在复查上次未清理的回复')
+      delete chat.cleanup
+      v = await snapshot(page, peer, this.owner, catchUp)
+    }
     // The card can mount just after the question. Give it one more render
     // before advancing the cursor, without repeatedly waiting on withdrawn quotes.
     const last = lastMessage(v.messages)
@@ -777,12 +799,53 @@ export class DouyinBrowser implements Channel {
     const input = page.locator(editor).filter({ visible: true })
     const send = page.locator(sendButton).filter({ visible: true })
     if ((await sendCheck('查找输入框', () => input.count())) !== 1) throw new SendSkipped('未找到唯一的输入框')
-    if (!valid()) return false
+    text = replyText(text)
+    if (!text) return false
+    const field = await sendCheck('核对输入框', () => input.elementHandle({ timeout: 1500 }))
+    // Bind cleanup to the exact editor and unmodified content. An intervening
+    // input event, even one that changes only whitespace, revokes ownership.
+    const guard = await sendCheck('核对草稿', () =>
+      field.evaluateHandle((el) => {
+        let changed = false
+        const onInput = () => {
+          changed = true
+        }
+        return {
+          watch: () => el.addEventListener('input', onInput, true),
+          untouched: () => el.isConnected && !changed && !el.querySelector('img,video,audio'),
+          release: () => el.removeEventListener('input', onInput, true),
+        }
+      }),
+    )
+    const untouched = () => guard.evaluate((g) => g.untouched()).catch(() => false)
+    const release = async () => {
+      await guard.evaluate((g) => g.release()).catch(() => {})
+      await guard.dispose().catch(() => {})
+      await field.dispose().catch(() => {})
+    }
+    const cleanup = async () => {
+      const current = await read().catch(() => undefined)
+      if (!current) return false
+      if (replyText(current.draft) === text && (await untouched())) {
+        try {
+          await field.fill('', { timeout: 1500 })
+        } catch {
+          return false
+        }
+      }
+      await release()
+      return true
+    }
     let confirmed = false
     try {
-      await sendCheck('填写回复', () => input.fill(text))
+      if (!valid()) return false
+      await sendCheck('填写回复', () => field.fill(text))
+      // One fill can emit several input events for a multiline message.
+      await sendCheck('核对输入框', () => guard.evaluate((g) => g.watch()))
       const check = await sendCheck('核对输入内容', read)
-      if (!current(check.messages) || check.draft !== text) return false
+      if (!current(check.messages)) return false
+      if (!check.draft) throw new SendSkipped('输入框未保留回复')
+      if (replyText(check.draft) !== text || !(await untouched())) return false
       const count = await sendCheck('查找发送按钮', () => send.count())
       if (count > 1) throw new SendSkipped('发送按钮不唯一')
       // Wait out transient overlays or disabled buttons before recording an attempt.
@@ -792,7 +855,9 @@ export class DouyinBrowser implements Channel {
       if (!valid()) return false
       if (!(await sendCheck('复核登录状态', () => this.hasSession()))) throw new LoginRequired('login')
       const final = await sendCheck('复核单聊', read)
-      if (!current(final.messages) || final.draft !== text) return false
+      if (!current(final.messages)) return false
+      if (!final.draft) throw new SendSkipped('输入框在提交前已重置')
+      if (final.draft !== check.draft || !(await untouched())) return false
       let clickFailed = false
       try {
         if (count === 1) await send.click({ timeout: 1500 })
@@ -821,11 +886,8 @@ export class DouyinBrowser implements Channel {
       if (clickFailed) throw new SendUnconfirmed('提交发送操作时未收到确认')
       throw new SendUnconfirmed(valid() ? '等待原单聊发送回执超时' : '核对发送回执时运行状态已变更')
     } finally {
-      if (!confirmed && this.chats.get(id) === chat) {
-        // A failed click can leave our own draft behind. Never erase a changed draft.
-        const current = await read().catch(() => undefined)
-        if (current?.draft === text) await input.fill('', { timeout: 1500 }).catch(() => {})
-      }
+      if (confirmed || this.chats.get(id) !== chat) await release()
+      else if (!(await cleanup())) chat.cleanup = cleanup
     }
   }
 }

@@ -93,6 +93,11 @@ function fitVideoText(parts: MediaPart[], fits: (parts: MediaPart[]) => boolean)
     if (fits(parts)) return parts
     trim((v) => ({ ...v, caption: v.caption?.slice(0, length) || undefined }))
   }
+  for (const length of [600, 240, 96, 0]) {
+    if (fits(parts)) return parts
+    trim((v) => ({ ...v, aiSummary: v.aiSummary?.slice(0, length) || undefined }))
+  }
+  if (!fits(parts)) trim((v) => ({ ...v, stats: undefined }))
   return parts
 }
 

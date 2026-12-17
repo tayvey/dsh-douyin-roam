@@ -2,12 +2,16 @@ import { setTimeout as wait } from 'node:timers/promises'
 import type { Locator, Page } from 'playwright-core'
 import { sharePage, videoText, watchAudience, type Audience, type TimedText } from './audience.js'
 import type { MediaRef } from './media.js'
+import { readSharePanel, shareStats, type ShareStats } from './share.js'
 
 type Clip = Extract<MediaRef, { kind: 'video' | 'share' }>
 export type VideoInfo = Audience & {
   source: Clip['kind']
   quoted?: true
   caption?: string
+  aiSummary?: string
+  stats?: ShareStats
+  sampling?: { planned: number; captured: number; missed: number; duplicate: number; timedOut: boolean }
   duration?: number
   times?: number[]
   subtitles?: TimedText[]
@@ -25,12 +29,24 @@ export function videoInfo(ref: Clip): VideoInfo {
 }
 
 type Sample = { seconds: number; jpeg: string }
-type Capture = { duration: number; samples: Sample[]; subtitles: TimedText[]; caption?: string }
-type Player = { item?: string; client?: string; vision: boolean }
+type Capture = {
+  duration: number
+  samples: Sample[]
+  subtitles: TimedText[]
+  caption?: string
+  stats?: Record<string, unknown>
+  sampling?: VideoInfo['sampling']
+}
+type Player = { item?: string; client?: string; vision: boolean; deadline?: number }
 
 // This function is serialized into the player page. Never read a neighboring
 // player (including preloaded recommendations) after a seek or a navigation.
-async function capture({ item, client, vision }: Player): Promise<Capture | 'loading' | undefined> {
+async function capture({
+  item,
+  client,
+  vision,
+  deadline,
+}: Player): Promise<Capture | 'loading' | 'reload' | undefined> {
   const selector = item
     ? '[data-e2e-vid="' + item + '"] video, .video-detail-container.video_' + item + ' video'
     : '.commonFavoriteMediaPreviewpreview video'
@@ -61,15 +77,17 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
   // Recheck the work even when the site reuses the same player and URL.
   const work = () => {
     const root = v.closest('.video-detail-container,[data-e2e-vid]')
+    type Work = { awemeId: string; desc?: string; caption?: string; stats?: Record<string, unknown> }
     type Fiber = {
       return?: Fiber
-      memoizedProps?: { awemeInfo?: { awemeId: string; desc?: string; caption?: string } }
+      memoizedProps?: { awemeInfo?: Work; item?: Work }
     }
     const key = root && Object.keys(root).find((k) => k.startsWith('__reactFiber$'))
     let f = key && (root as unknown as Record<string, Fiber>)[key]
     for (let i = 0; f && i < 14; f = f.return, i++) {
       const a = f.memoizedProps?.awemeInfo
       if (a) return a
+      if (f.memoizedProps?.item?.awemeId) return f.memoizedProps.item
     }
   }
   const info = item ? work() : undefined
@@ -99,6 +117,7 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
   }
   const samples: Sample[] = [],
     subtitles: TimedText[] = []
+  let sampling: Capture['sampling']
   if (vision) {
     // Let the shared player initialize its normal audience overlays before seeking.
     if (item && !v.paused) {
@@ -117,14 +136,17 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
     const ctx = canvas.getContext('2d'),
       small = thumb.getContext('2d', { willReadFrequently: true })
     const signatures: Uint8ClampedArray[] = []
-    const stop = Date.now() + 6200
+    const longShare = item && duration > 60
+    const stop = Math.min(deadline ?? Infinity, Date.now() + (longShare ? count * 1200 : 6200))
+    let missed = 0,
+      duplicate = 0
     let unreadable = false
     const snapshot = () => {
       if (!ctx || !small || v.seeking || v.readyState < 2 || !Number.isFinite(v.currentTime)) return
       try {
         small.drawImage(v, 0, 0, 64, 48)
         const pixels = small.getImageData(0, 0, 64, 48).data
-        const duplicate = signatures.some((prev) => {
+        const similar = signatures.some((prev) => {
           let diff = 0,
             changed = 0
           for (let i = 0; i < pixels.length; i += 4) {
@@ -137,7 +159,10 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
           }
           return diff < 64 * 48 * 12 && changed < 16
         })
-        if (duplicate) return
+        if (similar) {
+          duplicate++
+          return
+        }
         ctx.drawImage(v, 0, 0, canvas.width, canvas.height)
         const jpeg = canvas.toDataURL('image/jpeg', 0.84).split(',')[1]
         if (jpeg && jpeg.length < 2_600_000) {
@@ -154,10 +179,26 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
     if (item && !v.ended && v.currentTime < duration) snapshot()
     const initial = samples.pop()
     const firstPixels = signatures.pop()
-    const order = new Set([0, count - 1, Math.floor(count / 2), ...Array.from({ length: count }, (_, i) => i)])
+    // Split the widest remaining interval first. A partial result should
+    // still represent the whole work, even on a slow segmented stream.
+    const order = [0, count - 1]
+    const gaps: [number, number][] = [[0, count - 1]]
+    while (gaps.length) {
+      gaps.sort(([a, b], [c, d]) => d - c - (b - a))
+      const [start, end] = gaps.shift()!
+      const mid = Math.round((start + end) / 2)
+      order.push(mid)
+      if (mid - start > 1) gaps.push([start, mid])
+      if (end - mid > 1) gaps.push([mid, end])
+    }
     let misses = 0
+    // Near the end of a MediaSource stream the player can tear down its
+    // source, preventing later seeks. Leave the terminal segment until last.
+    if (longShare && src.startsWith('blob:')) order.push(...order.splice(1, 1))
+    const maxMisses = longShare ? 4 : 2
+    const retry: number[] = []
     for (const index of order) {
-      if (unreadable || samples.length >= count || Date.now() >= stop || misses >= 2) break
+      if (unreadable || samples.length >= count || Date.now() >= stop || misses >= maxMisses) break
       if (!current()) return 'loading'
       const margin = Math.min(0.4, duration * 0.07)
       const target = margin + ((duration - 2 * margin) * index) / (count - 1)
@@ -165,16 +206,30 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
         v.currentTime = target
       } catch {
         misses++
+        missed++
         continue
       }
-      const end = Math.min(stop, Date.now() + 1200)
+      const started = Date.now()
+      const end = Math.min(stop, started + (longShare ? 3200 : 1200))
+      let nudged = false
       while ((v.seeking || v.readyState < 2) && Date.now() < end) {
+        if (longShare && !nudged && v.paused && Date.now() - started >= 700) {
+          nudged = true
+          v.muted = true
+          void v.play().catch(() => {})
+        }
         await new Promise((r) => setTimeout(r, 45))
-        if (!current()) return 'loading'
+        if (!current()) return longShare ? 'reload' : 'loading'
       }
-      if (!current()) return 'loading'
+      if (!current()) return longShare ? 'reload' : 'loading'
+      if (nudged) v.pause()
       if (v.seeking || v.readyState < 2 || Math.abs(v.currentTime - target) > 0.25) {
         misses++
+        missed++
+        if (longShare && retry.length < 3 && !retry.includes(index)) {
+          retry.push(index)
+          order.push(index)
+        }
         continue
       }
       misses = 0
@@ -187,12 +242,13 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
     // On a non-seekable share, sample normal muted playback within the same
     // time budget. Only record timestamps actually observed on this player.
     if (item && misses >= 2 && !unreadable && Date.now() < stop && current()) {
+      const playbackEnd = Math.min(stop, Date.now() + 6200)
       v.muted = true
       void v.play().catch(() => {})
       const interval = Math.min(600, Math.max(100, (duration * 1000) / count))
-      while (samples.length < count && !unreadable && Date.now() < stop && !v.ended) {
+      while (samples.length < count && !unreadable && Date.now() < playbackEnd && !v.ended) {
         await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(stop - Date.now(), samples.length ? interval : 80)),
+          setTimeout(resolve, Math.min(playbackEnd - Date.now(), samples.length ? interval : 80)),
         )
         if (!current()) return 'loading'
         snapshot()
@@ -200,6 +256,7 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
       }
       v.pause()
     }
+    sampling = { planned: count, captured: samples.length, missed, duplicate, timedOut: Date.now() >= stop }
   }
   if (!current()) return 'loading'
   for (const track of Array.from(v.textTracks).slice(0, 3)) {
@@ -225,15 +282,29 @@ async function capture({ item, client, vision }: Player): Promise<Capture | 'loa
     }
     if (subtitles.length) break
   }
-  return { duration, samples: samples.sort((a, b) => a.seconds - b.seconds), subtitles, caption }
+  const { diggCount, commentCount, collectCount, shareCount } = info?.stats ?? {}
+  return {
+    duration,
+    samples: samples.sort((a, b) => a.seconds - b.seconds),
+    subtitles,
+    caption,
+    sampling,
+    stats: { diggCount, commentCount, collectCount, shareCount },
+  }
 }
 
 async function sample(page: Page, source: Player, signal: AbortSignal) {
-  const end = Date.now() + 8000
+  const deadline = Date.now() + 42000
+  let end = Date.now() + 8000
+  let retried = false
   do {
     signal.throwIfAborted()
-    const result = await page.evaluate(capture, source)
-    if (result !== 'loading') return result
+    const result = await page.evaluate(capture, { ...source, deadline })
+    if (result === 'reload') {
+      if (retried) return
+      retried = true
+      end = Math.min(deadline, Date.now() + 5500)
+    } else if (result !== 'loading') return result
     await wait(160, undefined, { signal })
   } while (Date.now() < end)
 }
@@ -249,21 +320,34 @@ export async function readClip(
   const video = videoInfo(ref)
   signal.throwIfAborted()
   if (ref.kind === 'share' && /^\d{6,22}$/.test(ref.item)) {
-    const player = await page.context().newPage()
+    let player = await page.context().newPage()
     const close = () => void player.close().catch(() => {})
-    const audience = watchAudience(player, ref.item)
+    let audience = watchAudience(player, ref.item)
     signal.addEventListener('abort', close, { once: true })
     try {
       signal.throwIfAborted()
-      await player.goto('https://www.douyin.com/video/' + ref.item, {
-        waitUntil: 'domcontentloaded',
-        timeout: 12000,
-      })
+      const panel = await readSharePanel(player, ref.item, signal).catch(() => undefined)
+      signal.throwIfAborted()
+      if (!panel) {
+        // A failed modal navigation can still commit Chrome's error page.
+        // Give the ordinary detail view its own page and response listener.
+        audience.close()
+        await player.close().catch(() => {})
+        signal.throwIfAborted()
+        player = await page.context().newPage()
+        signal.throwIfAborted()
+        audience = watchAudience(player, ref.item)
+        await player.goto('https://www.douyin.com/video/' + ref.item, {
+          waitUntil: 'domcontentloaded',
+          timeout: 12000,
+        })
+      }
       const until = Date.now() + 4500
-      result = await sample(player, { item: ref.item, vision }, signal)
+      result = await sample(player, { item: ref.item, vision: vision && !panel?.aiSummary }, signal)
       while (!audience.ready() && Date.now() < until && sharePage(new URL(player.url()), ref.item))
         await wait(120, undefined, { signal })
-      if (sharePage(new URL(player.url()), ref.item)) Object.assign(video, audience.result(result?.duration))
+      if (sharePage(new URL(player.url()), ref.item))
+        Object.assign(video, panel, audience.result(result?.duration))
       else result = undefined
     } catch {
       signal.throwIfAborted()
@@ -298,6 +382,9 @@ export async function readClip(
   }
   signal.throwIfAborted()
   if (result) {
+    if (result.sampling) video.sampling = result.sampling
+    const stats = shareStats(result.stats)
+    if (stats && ref.kind === 'share') video.stats = { ...video.stats, ...stats }
     video.duration = Math.round(result.duration * 1000) / 1000
     const title = videoText(result.caption, 360, true)
     if (title) video.caption = title
@@ -315,7 +402,7 @@ export async function readClip(
       return { kind: 'video', video, frames: result.samples.map((s) => Buffer.from(s.jpeg, 'base64')) }
     }
   }
-  return vision
+  return vision && !video.aiSummary
     ? { kind: 'unplayable', video, frames: [], captureIssue: result ? 'pixels' : 'player' }
     : { kind: 'unseenVideo', video, frames: [] }
 }
