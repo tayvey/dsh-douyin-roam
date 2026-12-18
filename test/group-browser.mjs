@@ -38,6 +38,7 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
           selected=conversation
           bind(panel.querySelector('h2'),{curConversation:conversation})
           panel.hidden=false
+          add(10,'图片',false)
           add(11,'来信',false)
           add(12,'群友插话',false)
         }
@@ -55,6 +56,14 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
         const body=document.createElement('div')
         body.dataset.e2e='msg-item-content'
         body.textContent=text
+        if(n===10){
+          message.type=27
+          const canvas=document.createElement('canvas')
+          canvas.width=canvas.height=100
+          canvas.getContext('2d').fillRect(0,0,100,100)
+          body.innerHTML='<div class="MessageItemImageImageBox"><img class="commonMyImageimgReal MessageItemImageImage"></div>'
+          body.querySelector('img').src=canvas.toDataURL('image/webp')
+        }
         row.append(body)
         if(source){
           message.referenceInfo={referenced_message_id:source.serverId,ref_message_type:'7',referenced_message_status:0}
@@ -100,11 +109,29 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
     assert.deepEqual((await channel.groups(account, () => true)).items, [{ id, name: '同名', members: 4 }])
     const before = await channel.read(id, true)
     const page = context.pages().findLast((p) => p.url() === path)
-    assert.equal(before[0].group.mention, 'me')
-    const target = { sender, signature: groupSignature(before[0]), knownOutgoing: [] }
+    assert.equal(before[1].group.mention, 'me')
+    const target = {
+      sender,
+      signature: groupSignature(before[1]),
+      knownOutgoing: [],
+      related: [{ id: '10', signature: groupSignature(before[0]) }],
+    }
+    const readPhoto = (t) => channel.media(id, before[0].media, '11', new AbortController().signal, true, t)
+    await assert.rejects(readPhoto({ ...target, related: [] }))
+    await assert.rejects(readPhoto({ ...target, sender: '123' }))
+    assert.equal((await readPhoto(target)).frames.length, 1)
+    const recall = (value) =>
+      page.evaluate((recalled) => {
+        const row = document.querySelector('[data-message-server-id="10"]')
+        row.__reactFiber$mock.return.memoizedProps.message.isRecalled = recalled
+      }, value)
     let valid = true
     const send = (prepare, override = target) =>
       channel.send(id, account, '11', '离线回复', () => valid, prepare, [], [], override)
+    await recall(true)
+    await assert.rejects(readPhoto(target))
+    assert.equal(await send(async () => {}), false)
+    await recall(false)
     assert.equal(await send(async () => {}, { ...target, sender: '123' }), false)
     assert.equal(
       await send(async () => {

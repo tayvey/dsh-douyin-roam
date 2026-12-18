@@ -59,7 +59,10 @@ export function describeMedia(part: MediaPart, index = 0) {
     const view = {
       video: '按时间顺序附 ' + part.frames.length + ' 帧，无音频',
       cover: '仅附封面，未取得视频帧',
-      unseenVideo: '看不到画面也听不到声音',
+      unseenVideo:
+        info.source === 'share' && info.aiSummary
+          ? '已提供抖音 AI 总结，未另附画面或音频'
+          : '看不到画面也听不到声音',
       unplayable: '未取得视频帧或封面，无音频',
     }[part.kind]
     return {
@@ -120,8 +123,8 @@ export function mediaRecord(part: MediaPart, index: number): MediaRecord | undef
   if (isClip(part)) {
     const { source, caption, subtitles, danmaku, comments } = part.video
     const view = part.kind === 'cover' && count ? '仅封面' : count ? count + ' 帧视频画面' : '无画面'
-    const sources = [view]
     const { aiSummary, stats, sampling, duration } = part.video
+    const sources = source === 'share' && aiSummary && !count ? [] : [view]
     if (source === 'share' && aiSummary) sources.push('抖音 AI 总结')
     if (source === 'share' && stats) sources.push('互动数据')
     if (source === 'share' && caption) sources.push('文案')
@@ -140,6 +143,12 @@ export function mediaRecord(part: MediaPart, index: number): MediaRecord | undef
       }[issue]
       note.detail = '未取得抖音 AI 总结，' + reason + '。'
     }
+    if (part.captureIssue && (!count || part.kind === 'cover'))
+      note.detail =
+        (note.detail ?? '') +
+        (part.captureIssue === 'pixels'
+          ? '播放器已加载，未读到视频帧。'
+          : '未找到可用的对应播放器，未取得视频帧。')
     if (sampling && duration) {
       const fields = [
         Math.round(duration) + ' 秒',

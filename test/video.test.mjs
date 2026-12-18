@@ -305,7 +305,7 @@ test('platform summary, popularity and audience have separate provenance and nev
   assert.equal(data.本轮媒体[0].抖音AI总结, aiSummary)
   assert.deepEqual(data.本轮媒体[0].互动数据, stats)
   assert.doesNotMatch(JSON.stringify(data.本轮媒体[1]), /雨林|互动数据|真不错/)
-  assert.match(mediaRecord(shared, 1).sources, /抖音 AI 总结、互动数据、评论/)
+  assert.equal(mediaRecord(shared, 1).sources, '抖音 AI 总结、互动数据、评论')
   assert.doesNotMatch(JSON.stringify(mediaRecord(shared, 1)), /52786|雨林/)
   const videos = [{ index: 1, summary: '抖音总结提到雨林' }]
   assert.deepEqual(decode(JSON.stringify({ action: 'reply', text: '嗯', videos }), [shared]).videos, videos)
@@ -324,6 +324,23 @@ test('platform summary, popularity and audience have separate provenance and nev
 
 test('AI fallback diagnostics explain the missing summary separately from the frame count', async () => {
   const { mediaRecord } = await import('../lib/media.js')
+  for (const [captureIssue, reason] of [
+    ['pixels', '已加载，未读到视频帧'],
+    ['player', '未找到可用的对应播放器'],
+  ]) {
+    const cover = mediaRecord(
+      {
+        kind: 'cover',
+        frames: [Buffer.from('cover')],
+        captureIssue,
+        video: { source: 'share', summaryIssue: 'entry' },
+      },
+      1,
+    )
+    assert.equal(cover.sources, '仅封面')
+    assert.ok(cover.detail.includes('未找到 AI 入口'))
+    assert.ok(cover.detail.includes(reason))
+  }
   for (const [summaryIssue, reason] of Object.entries({
     page: '未能打开或核对作品弹窗',
     entry: '未找到 AI 入口',

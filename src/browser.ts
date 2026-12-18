@@ -36,7 +36,12 @@ export type Bubble = {
 }
 export const quoteKey = (row: Bubble) => row.quote && digest(row.id, JSON.stringify(row.quote))
 export type GroupReceipt = { id: string; messages: Bubble[] }
-export type GroupTarget = { sender: string; signature: string; knownOutgoing: string[] }
+export type GroupTarget = {
+  sender: string
+  signature: string
+  knownOutgoing: string[]
+  related?: { id: string; signature: string }[]
+}
 export function groupSignature(row: Bubble) {
   return digest(row.id, JSON.stringify([row.group, row.text, row.quote, row.media]))
 }
@@ -49,6 +54,19 @@ export function matchesGroupTarget(rows: Bubble[], anchor: string, target: Group
     !row.ignored &&
     row.group?.sender === target.sender &&
     groupSignature(row) === target.signature &&
+    (!target.related ||
+      target.related.every(({ id, signature }) =>
+        rows.some(
+          (r) =>
+            r.id === id &&
+            r.side === 'in' &&
+            !r.ignored &&
+            r.group?.sender === target.sender &&
+            !!r.media &&
+            !r.quote &&
+            groupSignature(r) === signature,
+        ),
+      )) &&
     !rows
       .slice(index + 1)
       .some(
@@ -76,6 +94,7 @@ export interface Channel {
     anchor: string,
     signal: AbortSignal,
     vision?: boolean,
+    target?: GroupTarget,
   ): Promise<Visual | Voice | undefined>
   send(
     id: string,
@@ -815,7 +834,14 @@ export class DouyinBrowser implements Channel {
     if (v.draft) throw new DraftPresent('检测到未发送的输入内容，已暂停以便本人处理。')
     return v.messages
   }
-  async media(id: string, ref: MediaRef, anchor: string, signal: AbortSignal, vision = true) {
+  async media(
+    id: string,
+    ref: MediaRef,
+    anchor: string,
+    signal: AbortSignal,
+    vision = true,
+    target?: GroupTarget,
+  ) {
     const chat = this.chats.get(id)
     if (!chat) throw new MediaChanged()
     const matches = async () => {
@@ -825,7 +851,10 @@ export class DouyinBrowser implements Channel {
       return (
         !draft &&
         (isGroup(id)
-          ? messages.some((r) => r.id === anchor && r.side === 'in' && r.media?.message === ref.message)
+          ? target
+            ? matchesGroupTarget(messages, anchor, target) &&
+              (ref.message === anchor || target.related?.some((r) => r.id === ref.message))
+            : messages.some((r) => r.id === anchor && r.side === 'in' && r.media?.message === ref.message)
           : latest(messages) === anchor) &&
         hasMedia(messages, ref)
       )

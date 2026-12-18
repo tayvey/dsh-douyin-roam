@@ -158,8 +158,51 @@ export async function checkMedia(channel, page, uid, account) {
   let layout = 'feed'
   const seeks = []
   const modal = 'https://www.douyin.com/?modal_id=' + item
+  const feedModal = 'https://www.douyin.com/jingxuan?modal_id=' + item
+  const aiClicks = []
+  await context.exposeFunction('recordAI', (from) => aiClicks.push(from))
+  await context.route(feedModal, (route) => {
+    if (layout === 'redirect-no-entry') return route.fulfill({ status: 302, headers: { location: videoPath } })
+    if (
+      !['toolbar-first', 'toolbar-second', 'toolbar-tab-fallback', 'missing-ai', 'wrong-sidebar'].includes(
+        layout,
+      )
+    )
+      return route.abort()
+    return route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: `
+      <div data-e2e="feed-active-video" data-e2e-vid="${item}">
+        <button class="ai-douyin-entry">AI</button>
+        <div role="tablist"><button role="tab" id="semiTabcomment" aria-selected="true">评论</button>
+        <button role="tab" data-tabkey="ai_card" aria-selected="false">AI</button></div>
+      </div>
+      <script>
+      const root=document.querySelector('div'), entry=root.querySelector('button'),tab=root.querySelector('[data-tabkey]')
+      const work={awemeId:'${item}',desc:'入口页文案',stats:{diggCount:21}}
+      root.__reactFiber$mock={memoizedProps:{item:work}}
+      fetch('${comments}')
+      fetch('${reactions}')
+      const mode='${layout}'
+      if(mode==='toolbar-first')tab.parentElement.prepend(tab)
+      if(mode==='wrong-sidebar')tab.__reactFiber$mock={memoizedProps:{item:{awemeId:'9999999'}}}
+      if(mode==='missing-ai'){entry.remove();tab.remove()}
+      entry.onclick=()=>{window.recordAI('toolbar');if(mode!=='toolbar-tab-fallback')summary()}
+      tab.onclick=()=>{window.recordAI('tab');summary()}
+      function summary(){
+        tab.setAttribute('aria-selected','true')
+        root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer flower-selection-answer"><p class="summary-paragraph">这条作品解释了蒸汽机的构造。</p><p class="summary-paragraph">00:22 气缸活塞实现往复</p><div class="a2ui-reference-notice">以上内容由AI生成</div></div></div>')
+        const video=document.createElement('video')
+        video.src='${videoUrl}'
+        video.muted=true
+        video.onloadedmetadata=()=>{if(!isFinite(video.duration))video.currentTime=100}
+        root.append(video)
+      }
+      </script>`,
+    })
+  })
   await context.route(modal, (route) => {
-    if (!layout.startsWith('ai')) return route.abort()
+    if (!layout.startsWith('ai') && layout !== 'redirect-no-entry') return route.abort()
     return route.fulfill({
       contentType: 'text/html; charset=utf-8',
       body: `
@@ -202,7 +245,7 @@ export async function checkMedia(channel, page, uid, account) {
       entry.onclick=()=>{
         if(mode==='ai-inert'||mode==='ai-timeout')return
         if(mode==='ai-open') return root.querySelector('.flower-chat-panel').remove()
-        root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer"><p class="summary-paragraph">${['ai', 'ai-late'].includes(layout) ? '这是作品的有效内容总结' : '生成失败，请稍后再试'}</p><p>推荐提问</p><span class="a2ui-reference-notice">以上内容由AI生成</span></div></div>')
+        root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer"><p class="summary-paragraph">${['ai', 'ai-late', 'redirect-no-entry'].includes(layout) ? '这是作品的有效内容总结' : '生成失败，请稍后再试'}</p><p>推荐提问</p><span class="a2ui-reference-notice">以上内容由AI生成</span></div></div>')
         if('${layout}'==='ai-switch') work.awemeId='9999999'
       }
       root.append(entry)
@@ -223,7 +266,7 @@ export async function checkMedia(channel, page, uid, account) {
     const main=document.querySelector('video')
     main.parentElement.__reactFiber$mock={memoizedProps:{awemeInfo:{awemeId:'${layout === 'foreign' ? '9999999' : item}',desc:'作品文案 @某某 #色彩',stats:{diggCount:32000,commentCount:1359,collectCount:4452,shareCount:52000}}}}
     const mode='${layout}'
-    if(mode==='detail-ai') {
+    if(mode==='detail-ai'||mode==='missing-ai') {
       const sidebar=document.createElement('aside')
       sidebar.innerHTML='<button role="tab" id="semiTabai_card" aria-selected="true">AI</button><div class="flower-chat-panel"><div class="round-answer flower-selection-answer"><div class="chat-markdown-assistant">塔克拉玛干沙漠洪水后，绿植复苏并带来丰富的夜间生物。</div><div class="a2ui-reference-notice">以上内容由AI生成</div></div></div>'
       document.body.append(sidebar)
@@ -355,6 +398,32 @@ export async function checkMedia(channel, page, uid, account) {
     assert.equal(ai.video.sampling, undefined)
     assert.deepEqual(ai.frames, [])
   }
+  for (layout of ['toolbar-first', 'toolbar-second', 'toolbar-tab-fallback']) {
+    aiClicks.length = 0
+    const ai = await inspectShare()
+    assert.deepEqual(aiClicks, layout === 'toolbar-tab-fallback' ? ['toolbar', 'tab'] : ['toolbar'])
+    assert.match(ai.video.aiSummary, /蒸汽机.*\n00:22 气缸活塞/)
+    assert.equal(ai.frames.length, 0)
+    assert.equal(ai.video.sampling, undefined)
+  }
+  layout = 'redirect-no-entry'
+  const recovered = await inspectShare()
+  assert.equal(recovered.video.aiSummary, '这是作品的有效内容总结')
+  assert.equal(recovered.video.summaryIssue, undefined)
+  assert.equal(recovered.video.sampling, undefined)
+  assert.deepEqual(recovered.video.comments, ['蓝色最好看'])
+  assert.equal(recovered.video.caption, '作品文案 #色彩')
+  layout = 'missing-ai'
+  const alternate = await inspectShare()
+  assert.match(alternate.video.aiSummary, /塔克拉玛干/)
+  assert.equal(alternate.frames.length, 0)
+  layout = 'wrong-sidebar'
+  aiClicks.length = 0
+  const rejected = await inspectShare()
+  assert.deepEqual(aiClicks, [])
+  assert.equal(rejected.video.aiSummary, undefined)
+  assert.deepEqual(await colors(rejected), [0, 1, 2])
+  assert.equal(context.pages().length, count)
   for (layout of ['ai-failed', 'ai-switch', 'ai-chat', 'ai-timeout']) {
     const fallback = await inspectShare()
     assert.equal(fallback.video.aiSummary, undefined)

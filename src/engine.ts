@@ -48,7 +48,13 @@ import {
   type View,
 } from './shared.js'
 
-type GroupEntry = { row: Bubble; key: string; line: MemoryLine; direct: boolean }
+type GroupSource = { row: Bubble; key: string; signature: string }
+type GroupEntry = GroupSource & {
+  line: MemoryLine
+  direct: boolean
+  sources?: GroupSource[]
+  covered?: string
+}
 type Batch = {
   group?: { direct: boolean; candidates: GroupEntry[]; knownOutgoing: string[] }
   target?: GroupTarget
@@ -108,21 +114,96 @@ function groupLine(account: string, id: string, row: Bubble, key: string): Group
   return {
     row,
     key,
+    signature: groupSignature(row),
     line,
     direct: mention === 'me' || !!(row.quote && row.quote !== 'unavailable' && row.quote.side === 'out'),
   }
 }
 
+// Only link consecutive media from this speaker. A quote, even one we cannot
+// resolve, is an explicit reference and must never fall back to a nearby card.
+function linkGroupMedia(
+  rows: Bubble[],
+  entries: GroupEntry[],
+  key: (row: Bubble) => string,
+  now: number,
+  previous: Record<string, number> = {},
+) {
+  const eligible = new Map(entries.map((e) => [e.row.id, e]))
+  const recent: Record<string, number> = {}
+  const runs = new Map<string, { pending: boolean; sources: (GroupSource & { at: number })[] }>()
+  for (const row of rows) {
+    if (!row.group || row.side !== 'in') continue
+    const { sender } = row.group
+    const entry = eligible.get(row.id)
+    let run = runs.get(sender)
+    if (row.media && !row.ignored && !row.quote && !entry?.direct && row.group.mention !== 'other') {
+      const signature = entry?.signature ?? groupSignature(row)
+      const at = row.time || previous[signature] || now
+      if (!entry && previous[signature] === undefined) {
+        runs.delete(sender)
+        continue
+      }
+      if (now - at <= minute) recent[signature] = at
+      // A new burst must not pick up previously skipped cards or stale catch-up
+      // messages. All pending cards in one burst share the same ordered array.
+      if (!run || run.pending !== !!entry || at - run.sources[0]!.at > minute) {
+        run = { pending: !!entry, sources: [] }
+        runs.set(sender, run)
+      }
+      run.sources.push({ row, key: entry?.key ?? key(row), signature, at })
+      if (entry) entry.sources = run.sources
+      continue
+    }
+    runs.delete(sender)
+    if (!entry) continue
+    if (row.quote) {
+      const original = row.quote !== 'unavailable' && eligible.get(row.quote.original)
+      if (original && !original.direct && original.row.media && original.row.group?.sender === sender)
+        entry.covered = original.key
+      continue
+    }
+    if (row.media || !run) continue
+    // Outside the pending batch, only reopen media for an actual follow-up.
+    if (
+      !run.pending &&
+      !/这个|这条|这张|这段|这些|刚才|上面|前面|总结|看看|视频|作品|表情|动图|图片|语音|听听/.test(row.text)
+    )
+      continue
+    // Compare message times, not the time spent loading a player or waiting
+    // for the model. Keep a verified link while the question is still pending.
+    const sources = run.sources.filter((s) => Math.abs((row.time || now) - s.at) <= minute)
+    if (sources.length) {
+      entry.sources = sources
+      for (const source of sources) recent[source.signature] = source.at
+    }
+  }
+  return recent
+}
+
 function selectGroupTarget(b: Batch, entry: GroupEntry) {
-  const { row, key, line } = entry
+  const { row, line } = entry
+  const sources = entry.sources ?? (row.media ? [entry] : [])
+  const related = sources.filter((s) => s.row.id !== row.id)
   b.anchor = row.id
-  b.input = JSON.stringify({ 发言人: line.who, 内容: line.text })
+  b.input = JSON.stringify({
+    发言人: line.who,
+    内容: line.text,
+    ...(related.length && { 同一发言人连发的媒体: sources.map((s) => incoming(s.row)) }),
+  })
   b.target = {
     sender: row.group!.sender,
-    signature: groupSignature(row),
+    signature: entry.signature,
     knownOutgoing: b.group!.knownOutgoing,
+    ...(related.length && {
+      related: related.map((s) => ({ id: s.row.id, signature: s.signature })),
+    }),
   }
-  b.media = row.media ? [{ ref: row.media, key }] : []
+  b.media = sources.map((s) => ({ ref: s.row.media!, key: s.key }))
+  if (b.group!.direct) {
+    b.keys.push(...related.map((s) => s.key))
+    if (entry.covered) b.keys.push(entry.covered)
+  }
   const quote = quoteKey(row)
   b.quotes = quote ? [quote] : []
 }
@@ -228,6 +309,7 @@ export class Roam {
     if (position) {
       position.catchUp = false
       delete position.unanswered
+      delete position.recentMedia
     }
   }
   private retryFriend(id: string, detail: string) {
@@ -753,7 +835,12 @@ export class Roam {
       }
       if (!recent && !pending.has(hash)) continue
       const entry = groupLine(account, id, row, hash)
-      const forOthers = !entry.direct && (row.group.mention === 'other' || !!row.quote)
+      const selfQuote =
+        row.quote &&
+        row.quote !== 'unavailable' &&
+        row.quote.side === 'in' &&
+        row.quote.sender === row.group.sender
+      const forOthers = !entry.direct && (row.group.mention === 'other' || (!!row.quote && !selfQuote))
       if (recent && row.side === 'in' && !forOthers && optOut.test(row.text)) {
         muted.add(from(row))
         this.log('群成员要求停止自动回复，已停止回应该成员。')
@@ -772,16 +859,27 @@ export class Roam {
     // Each unresolved message stays independently addressable after a restart.
     // A group member's interjection must never overwrite another member's mention.
     const entries = available.filter((e) => !muted.has(from(e.row)))
+    const recentMedia = linkGroupMedia(rows, entries, key, now, historyOnly ? {} : previous.recentMedia)
     const keys = entries.map((e) => e.key)
     const direct = entries.find((e) => e.direct)
     const active = this.batches.get(id)
     const unchanged = active?.group?.candidates.every((c) =>
-      entries.some((e) => e.key === c.key && groupSignature(e.row) === groupSignature(c.row)),
+      entries.some(
+        (e) =>
+          e.key === c.key &&
+          e.signature === c.signature &&
+          (e.sources?.length ?? 0) === (c.sources?.length ?? 0) &&
+          !e.sources?.some((s, i) => s.signature !== c.sources?.[i]?.signature),
+      ),
     )
+    const followUp =
+      active?.group &&
+      entries.some((e) => !active.keys.includes(e.key) && e.sources?.some((s) => active.keys.includes(s.key)))
     const keep =
       unchanged &&
       active?.group &&
-      (active.group.direct || (!direct && (active.controller || keys.length === active.keys.length)))
+      (active.group.direct ||
+        (!direct && !followUp && (active.controller || keys.length === active.keys.length)))
     if (!keep && active) this.cancel(id)
     if (!keep && entries.length) {
       const started = active?.started ?? now
@@ -812,7 +910,14 @@ export class Roam {
     )
       return
     if (muted.size) group.muted = [...muted]
-    positions[id] = { last, at: now, sequence, catchUp: true, ...(keys.length && { unanswered: keys }) }
+    positions[id] = {
+      last,
+      at: now,
+      sequence,
+      catchUp: true,
+      ...(keys.length && { unanswered: keys }),
+      ...(Object.keys(recentMedia).length && { recentMedia }),
+    }
     await this.save()
   }
   private async observe(f: Contact, rows: Bubble[], confirmed?: MemoryLine) {
@@ -1000,11 +1105,13 @@ export class Roam {
         else visuals.push({ kind: ref.kind === 'sticker' ? 'sticker' : 'unseenImage', frames: [] })
         continue
       }
-      const visual = await this.browser.media(id, ref, batch.anchor, signal, vision).catch((e) => {
-        signal.throwIfAborted()
-        if (e instanceof MediaChanged) throw e
-        return undefined
-      })
+      const visual = await this.browser
+        .media(id, ref, batch.anchor, signal, vision, batch.target)
+        .catch((e) => {
+          signal.throwIfAborted()
+          if (e instanceof MediaChanged) throw e
+          return undefined
+        })
       signal.throwIfAborted()
       if (ref.kind === 'audio') {
         const voice: MediaPart = { kind: 'audio', frames: [] }
@@ -1173,7 +1280,8 @@ export class Roam {
             e instanceof MediaChanged ||
             e instanceof ReplyFailure)
         ) {
-          if (e instanceof ReplyFailure || e instanceof SummaryFailure)
+          if (e instanceof MediaChanged && b.group) this.retryFriend(id, '群聊媒体或原消息发生变化，将重新核对')
+          else if (e instanceof ReplyFailure || e instanceof SummaryFailure)
             this.retryFriend(id, e instanceof ReplyFailure ? e.message : 'DSH 未能压缩这段对话，聊天原文已保留')
           else {
             this.batches.delete(id)

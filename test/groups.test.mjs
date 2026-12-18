@@ -5,6 +5,7 @@ import { defaults } from '../lib/shared.js'
 import { Roam } from '../lib/engine.js'
 import { controller } from '../lib/index.js'
 import { ChatMemory } from '../lib/memory.js'
+import { MediaChanged, MediaFailure } from '../lib/media.js'
 import { DshModels, decodeSelection, replyRequest } from '../lib/model.js'
 import { summaryRequest } from '../lib/compaction.js'
 import { digest, initial, schema } from '../lib/state.js'
@@ -60,8 +61,9 @@ async function setup(t, options = {}) {
       reads.push(id)
       return rows[id]
     },
-    media: async (id, ref) => {
+    media: async (id, ref, anchor, signal, vision, target) => {
       media.push(ref.message)
+      if (options.media) return options.media(ref, anchor, vision, target)
       return { kind: 'audio', frames: [], transcript: '测试转写' }
     },
     async send(id, account, anchor, text, valid, prepare, refs, quotes, target) {
@@ -86,7 +88,7 @@ async function setup(t, options = {}) {
   }
   const models = {
     check: async () => {},
-    checkVision: async () => {},
+    checkVision: options.checkVision ?? (async () => {}),
     contextWindow: async () => options.window ?? 8192,
     summarize: options.summarize,
     async reply(settings, history, input, signal, usage, opts) {
@@ -426,7 +428,7 @@ test('opt-out addressed to a different member is not a command, and clearing his
   const h = await setup(t)
   h.rows[id].push(
     item(2, '别回了', 'other'),
-    item(3, '别再发了', undefined, alice, { quote: replyToOther }),
+    item(3, '别再发了', undefined, bob, { quote: replyToOther }),
     direct(4),
   )
   await h.tick()
@@ -559,4 +561,284 @@ test('new mentions arriving during submission keep their place before the receip
     h.calls[1].history.map((l) => l.text),
     ['点名2', '点名3', '【回复群友' + digest(owner, id, alice).slice(0, 8) + '】回复'],
   )
+})
+
+const card = (n, kind = 'share', sender = alice, extra = {}) =>
+  item(n, '', undefined, sender, {
+    media: { kind, message: String(n), ...(kind === 'share' && { item: '987654321000' + n }), ...extra },
+  })
+const question = '总结一下这个视频'
+const selectLast = ({ group, input }) =>
+  group === 'select' ? { action: 'select', target: JSON.parse(input).at(-1).编号 } : undefined
+const videoPart = (ref) => ({
+  kind: 'unseenVideo',
+  frames: [],
+  video: {
+    source: ref.kind,
+    aiSummary: '平台总结提供了活塞和连杆的原理',
+    stats: { 点赞: 100 },
+    comments: ['观众讨论'],
+  },
+})
+
+test('selected group question uses its speaker’s ordered media and writes memory against each original', async (t) => {
+  const targets = []
+  const h = await setup(t, {
+    window: 48000,
+    reply: (call) =>
+      selectLast(call) ?? {
+        action: 'reply',
+        text: '说的是蒸汽机',
+        videos: [{ index: 6, summary: '活塞带动连杆' }],
+        animations: [{ index: 2, summary: '挥了两下手' }],
+      },
+    media: (ref, anchor, vision, target) => {
+      targets.push({ anchor, related: target.related.map((x) => x.id) })
+      if (ref.kind === 'share') return videoPart(ref)
+      if (ref.kind === 'audio') return { kind: 'audio', frames: [], transcript: '请看看这些内容' }
+      if (ref.kind === 'video')
+        return { kind: 'video', frames: [Buffer.from('frame')], video: { source: 'video', times: [1] } }
+      return { kind: ref.kind, animated: true, frames: [Buffer.from('a'), Buffer.from('b')] }
+    },
+  })
+  h.rows[id].push(
+    card(2, 'sticker', alice, { name: '惊喜' }),
+    card(3, 'sticker'),
+    card(4, 'image'),
+    card(5, 'audio'),
+    card(6, 'video'),
+    card(7),
+    card(8, 'share', bob),
+    item(9, question),
+  )
+  await h.tick()
+  assert.deepEqual(h.media, [])
+  await h.tick(6000)
+  assert.deepEqual(h.media, ['3', '4', '5', '6', '7'])
+  assert.equal(h.calls[0].visuals, undefined)
+  const response = h.calls[1]
+  assert.deepEqual(
+    response.visuals.map((v) => v.kind),
+    ['sticker', 'sticker', 'image', 'audio', 'video', 'unseenVideo'],
+  )
+  assert.equal(response.visuals[0].name, '惊喜')
+  assert.equal(response.visuals[1].frames.length, 2)
+  assert.match(response.visuals[3].transcript, /看看/)
+  assert.match(response.visuals[5].video.aiSummary, /活塞/)
+  assert.doesNotMatch(JSON.stringify(h.calls), /987654321/)
+  assert.ok(targets.every((c) => c.anchor === '9' && c.related.join(',') === '2,3,4,5,6,7'))
+  assert.deepEqual(
+    h.sends.map((e) => e.anchor),
+    ['9'],
+  )
+  h.rows[id].push(direct(12, bob))
+  await h.tick()
+  const history = h.calls.at(-1).history.map((line) => line.text)
+  assert.match(history[1], /挥了两下手/)
+  assert.match(history[3], /请看看这些内容/)
+  assert.match(history[5], /抖音 AI 总结.*活塞带动连杆/)
+  assert.equal(history[6], '【分享的视频】')
+  assert.equal(history[7], question)
+})
+
+test('a skipped card remains available for a recent follow-up, even after restarting with a text-only model', async (t) => {
+  const h = await setup(t)
+  h.rows[id].push(card(2))
+  await h.tick()
+  await h.tick(6000)
+  assert.deepEqual(h.media, [])
+  assert.equal(h.state.positions[id].unanswered, undefined)
+  assert.doesNotMatch(JSON.stringify(h.saved.positions), /987654321/)
+  const checks = []
+  const restarted = await setup(t, {
+    state: schema.parse(h.saved),
+    memory: h.memory,
+    rows: h.rows,
+    reply: selectLast,
+    checkVision: async () => {
+      throw new MediaFailure('仅文字')
+    },
+    media: (ref, anchor, vision) => {
+      checks.push([ref.message, anchor, vision])
+      return videoPart(ref)
+    },
+  })
+  h.rows[id].push(card(3, 'share', bob), item(4, question, 'me'), direct(5, bob))
+  await restarted.tick(11000)
+  assert.deepEqual(checks, [['2', '4', false]])
+  await restarted.tick()
+  assert.deepEqual(checks, [
+    ['2', '4', false],
+    ['3', '5', false],
+  ])
+  assert.equal(restarted.calls[0].group, 'direct')
+  assert.match(restarted.calls[0].visuals[0].video.aiSummary, /活塞/)
+  assert.equal(restarted.state.positions[id].unanswered, undefined)
+  await restarted.tick(10000)
+  assert.deepEqual(
+    restarted.sends.map((s) => s.anchor),
+    ['4', '5'],
+  )
+})
+
+test('group media after a skip needs a recent, same-person follow-up with no intervening topic or explicit quote', async (t) => {
+  for (const mode of [
+    'old',
+    'other',
+    'intervening',
+    'unavailable',
+    'unrelated',
+    'withdrawn',
+    'changed',
+    'initial',
+  ]) {
+    const h = await setup(t)
+    h.rows[id].push(card(2))
+    if (mode === 'initial') {
+      await h.engine.friend(id, 'remove')
+      await h.engine.addGroups([id], h.state.revision)
+    }
+    await h.tick()
+    await h.tick(6000)
+    if (mode === 'intervening') h.rows[id].push(item(3, '改天聊', 'other'))
+    if (mode === 'withdrawn') h.rows[id][1].ignored = true
+    if (mode === 'changed') h.rows[id][1].media.item = '33333333'
+    h.rows[id].push(
+      item(
+        4,
+        mode === 'unrelated' ? '周末一起吃饭吗' : question,
+        'me',
+        mode === 'other' ? bob : alice,
+        mode === 'unavailable' ? { quote: 'unavailable' } : {},
+      ),
+    )
+    await h.tick(mode === 'old' ? 65000 : 2000)
+    assert.deepEqual(h.media, [], mode)
+    assert.equal(h.sends.at(-1)?.anchor, '4', mode)
+  }
+})
+
+test('a single catch-up snapshot keeps a new mention separate from older media', async (t) => {
+  const h = await setup(t, { media: videoPart })
+  const time = Date.now()
+  h.rows[id].push(
+    { ...card(2), time: time - 90000 },
+    { ...card(3), time: time - 40000 },
+    item(4, question, 'me', alice, { time }),
+  )
+  await h.tick()
+  assert.deepEqual(h.media, ['3'])
+  assert.deepEqual(
+    h.sends.map((s) => s.anchor),
+    ['4'],
+  )
+  assert.deepEqual(h.state.positions[id].unanswered, [digest(owner, id, '2')])
+})
+
+test('a timely question stays linked while the player takes over a minute to load', async (t) => {
+  const wait = Promise.withResolvers()
+  const h = await setup(t, { media: () => wait.promise })
+  const time = Date.now()
+  h.rows[id].push({ ...card(2), time })
+  await h.tick()
+  await h.tick(6000)
+  h.rows[id].push(item(3, question, 'me', alice, { time: time + 7000 }))
+  await h.tick(1000)
+  await h.tick(65000)
+  assert.deepEqual(h.sends, [])
+  wait.resolve(videoPart(card(2).media))
+  await h.tick()
+  assert.deepEqual(h.media, ['2'])
+  assert.match(h.calls.at(-1).visuals[0].video.aiSummary, /活塞/)
+  assert.deepEqual(
+    h.sends.map((s) => s.anchor),
+    ['3'],
+  )
+})
+
+test('selecting the first of several cards keeps the same speaker’s whole burst in order', async (t) => {
+  const h = await setup(t, {
+    reply: ({ group }) => (group === 'select' ? { action: 'select', target: 1 } : undefined),
+    media: videoPart,
+  })
+  h.rows[id].push(card(2), card(3, 'share', bob), card(4))
+  await h.tick()
+  await h.tick(6000)
+  assert.deepEqual(h.media, ['2', '4'])
+  assert.deepEqual(
+    h.sends.map((s) => s.anchor),
+    ['2'],
+  )
+  assert.equal(h.state.positions[id].unanswered, undefined)
+})
+
+test('a self-quoted video can be selected, a mention uses its exact quote, peer replies remain context', async (t) => {
+  for (const mention of [undefined, 'me']) {
+    const h = await setup(t, { reply: selectLast, media: videoPart })
+    const quoted = {
+      quote: { side: 'in', sender: alice, original: '2' },
+      media: { ...card(2).media, message: '5', quoted: '2' },
+    }
+    h.rows[id].push(
+      card(2),
+      card(3, 'share', bob),
+      card(4),
+      item(5, question, mention, alice, quoted),
+      item(6, '群友互相回复', undefined, bob, { quote: quoted.quote }),
+    )
+    await h.tick()
+    if (!mention) await h.tick(6000)
+    assert.deepEqual(h.media, ['5'])
+    assert.equal(h.calls.at(-1).group, mention ? 'direct' : 'participate')
+    assert.equal(h.calls.at(-1).visuals[0].video.quoted, true)
+    assert.match(h.calls.at(-1).input, /引用群友.*分享的视频/)
+    assert.deepEqual(
+      h.sends.map((e) => e.anchor),
+      ['5'],
+    )
+    if (mention)
+      assert.deepEqual(h.state.positions[id].unanswered, [digest(owner, id, '3'), digest(owner, id, '4')])
+  }
+})
+
+test('a follow-up during optional selection supersedes the lone media, with no duplicate reply', async (t) => {
+  const wait = Promise.withResolvers()
+  const h = await setup(t, {
+    reply: (c) => (c.group === 'select' && JSON.parse(c.input).length === 1 ? wait.promise : selectLast(c)),
+    media: videoPart,
+  })
+  h.rows[id].push(card(2))
+  await h.tick()
+  await h.tick(6000)
+  h.rows[id].push(item(3, question))
+  await h.tick()
+  assert.equal(h.calls[0].signal.aborted, true)
+  wait.resolve({ action: 'select', target: 1 })
+  await h.tick(6000)
+  assert.deepEqual(h.media, ['2'])
+  assert.deepEqual(
+    h.sends.map((s) => s.anchor),
+    ['3'],
+  )
+})
+
+test('a changed media binding triggers automatic recheck without losing the mention or using another sender', async (t) => {
+  const h = await setup(t, {
+    media: () => {
+      throw new MediaChanged()
+    },
+  })
+  h.rows[id].push(card(2), card(3, 'share', bob), item(4, question, 'me'))
+  await h.tick()
+  assert.deepEqual(h.media, ['2'])
+  assert.equal(h.sends.length, 0)
+  assert.deepEqual(h.engine.view().retrying, [id])
+  h.rows[id][1].ignored = true
+  await h.tick(5000)
+  assert.deepEqual(h.media, ['2'])
+  assert.deepEqual(
+    h.sends.map((s) => s.anchor),
+    ['4'],
+  )
+  assert.equal(h.state.autoReply, true)
 })

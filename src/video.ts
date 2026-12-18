@@ -314,6 +314,99 @@ async function sample(page: Page, source: Player, signal: AbortSignal) {
   } while (Date.now() < end)
 }
 
+// The same work may have an AI button in the feed but none on /video/.
+// Keep a verified player available while checking the other view. Never mix
+// results from a tab which has advanced to another work.
+async function readSharedClip(
+  page: Page,
+  item: string,
+  video: VideoInfo,
+  signal: AbortSignal,
+  vision: boolean,
+) {
+  const views: { player: Page; audience: ReturnType<typeof watchAudience> }[] = []
+  const valid = (p: Page) => !p.isClosed() && sharePage(new URL(p.url()), item)
+  const close = () => {
+    for (const { player } of views) void player.close().catch(() => {})
+  }
+  signal.addEventListener('abort', close, { once: true })
+  video.summaryIssue = 'page'
+  try {
+    const detail = '/video/' + item
+    for (const path of ['/jingxuan?modal_id=' + item, '/?modal_id=' + item, detail]) {
+      signal.throwIfAborted()
+      if (
+        path === detail &&
+        views.some(({ player }) => valid(player) && new URL(player.url()).pathname === detail)
+      )
+        continue
+      const player = await page
+        .context()
+        .newPage()
+        .catch(() => undefined)
+      if (!player) {
+        signal.throwIfAborted()
+        break
+      }
+      const audience = watchAudience(player, item)
+      views.push({ player, audience })
+      signal.throwIfAborted()
+      const panel = await player
+        .goto('https://www.douyin.com' + path, {
+          waitUntil: 'domcontentloaded',
+          timeout: path === detail ? 12000 : 9000,
+        })
+        .then(() => readSharePanel(player, item, signal))
+        .catch(() => undefined)
+      signal.throwIfAborted()
+      if (!valid(player)) continue
+      if (panel) {
+        Object.assign(video, panel)
+        if (panel.aiSummary) {
+          delete video.summaryIssue
+          break
+        }
+        // A real but unusable answer or Q&A is not a missing entrance.
+        if (panel.summaryIssue !== 'entry') break
+      }
+    }
+    const until = Date.now() + 4500
+    let result: Capture | undefined
+    const sampleFrames = vision && !video.aiSummary
+    for (const { player } of [...views].reverse()) {
+      if (!valid(player)) continue
+      const part = await sample(player, { item, vision: sampleFrames }, signal).catch(() => undefined)
+      signal.throwIfAborted()
+      if (!part || !valid(player)) continue
+      result ??= part
+      if (!sampleFrames || part.samples.length) {
+        result = part
+        break
+      }
+    }
+    while (
+      Date.now() < until &&
+      views.some(({ player }) => valid(player)) &&
+      !views.some(({ player, audience }) => valid(player) && audience.ready())
+    )
+      await wait(120, undefined, { signal })
+    for (const { player, audience } of views) {
+      if (valid(player)) Object.assign(video, audience.result(result?.duration))
+    }
+    return result
+  } catch {
+    signal.throwIfAborted()
+  } finally {
+    signal.removeEventListener('abort', close)
+    await Promise.all(
+      views.map(({ player, audience }) => {
+        audience.close()
+        return player.close().catch(() => {})
+      }),
+    )
+  }
+}
+
 export async function readClip(
   page: Page,
   row: Locator,
@@ -325,44 +418,7 @@ export async function readClip(
   const video = videoInfo(ref)
   signal.throwIfAborted()
   if (ref.kind === 'share' && /^\d{6,22}$/.test(ref.item)) {
-    let player = await page.context().newPage()
-    const close = () => void player.close().catch(() => {})
-    let audience = watchAudience(player, ref.item)
-    signal.addEventListener('abort', close, { once: true })
-    try {
-      signal.throwIfAborted()
-      let panel = await readSharePanel(player, ref.item, signal).catch(() => undefined)
-      signal.throwIfAborted()
-      if (!panel) {
-        // A failed modal navigation can still commit Chrome's error page.
-        // Give the ordinary detail view its own page and response listener.
-        audience.close()
-        await player.close().catch(() => {})
-        signal.throwIfAborted()
-        player = await page.context().newPage()
-        signal.throwIfAborted()
-        audience = watchAudience(player, ref.item)
-        await player.goto('https://www.douyin.com/video/' + ref.item, {
-          waitUntil: 'domcontentloaded',
-          timeout: 12000,
-        })
-        panel = await readSharePanel(player, ref.item, signal, true).catch(() => undefined)
-      }
-      video.summaryIssue = panel ? panel.summaryIssue : 'page'
-      const until = Date.now() + 4500
-      result = await sample(player, { item: ref.item, vision: vision && !panel?.aiSummary }, signal)
-      while (!audience.ready() && Date.now() < until && sharePage(new URL(player.url()), ref.item))
-        await wait(120, undefined, { signal })
-      if (sharePage(new URL(player.url()), ref.item))
-        Object.assign(video, panel, audience.result(result?.duration))
-      else result = undefined
-    } catch {
-      signal.throwIfAborted()
-    } finally {
-      audience.close()
-      signal.removeEventListener('abort', close)
-      await player.close().catch(() => {})
-    }
+    result = await readSharedClip(page, ref.item, video, signal, vision)
   } else if (ref.kind === 'video' && ref.client && vision) {
     const preview = page.locator('.commonFavoriteMediaPreviewpreview:visible')
     if (!(await preview.count())) {
