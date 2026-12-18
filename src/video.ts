@@ -126,7 +126,7 @@ async function capture({
       if (!current()) return 'loading'
     }
     v.pause()
-    const count = duration <= 10 ? 6 : duration <= 30 ? 10 : duration <= 60 ? 14 : duration <= 180 ? 18 : 24
+    const count = 20
     const scale = Math.min(1, 768 / Math.max(v.videoWidth, v.videoHeight))
     const canvas = document.createElement('canvas'),
       thumb = document.createElement('canvas')
@@ -138,7 +138,7 @@ async function capture({
       small = thumb.getContext('2d', { willReadFrequently: true })
     const signatures: Uint8ClampedArray[] = []
     const longShare = item && duration > 60
-    const stop = Math.min(deadline ?? Infinity, Date.now() + (longShare ? count * 1200 : 6200))
+    const stop = Math.min(deadline ?? Infinity, Date.now() + (longShare ? count * 1440 : 6200))
     let missed = 0,
       duplicate = 0
     let unreadable = false
@@ -331,10 +331,9 @@ export async function readClip(
     signal.addEventListener('abort', close, { once: true })
     try {
       signal.throwIfAborted()
-      const panel = await readSharePanel(player, ref.item, signal).catch(() => undefined)
+      let panel = await readSharePanel(player, ref.item, signal).catch(() => undefined)
       signal.throwIfAborted()
       if (!panel) {
-        video.summaryIssue = 'page'
         // A failed modal navigation can still commit Chrome's error page.
         // Give the ordinary detail view its own page and response listener.
         audience.close()
@@ -347,7 +346,9 @@ export async function readClip(
           waitUntil: 'domcontentloaded',
           timeout: 12000,
         })
+        panel = await readSharePanel(player, ref.item, signal, true).catch(() => undefined)
       }
+      video.summaryIssue = panel ? panel.summaryIssue : 'page'
       const until = Date.now() + 4500
       result = await sample(player, { item: ref.item, vision: vision && !panel?.aiSummary }, signal)
       while (!audience.ready() && Date.now() < until && sharePage(new URL(player.url()), ref.item))

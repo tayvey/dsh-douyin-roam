@@ -87,7 +87,7 @@ async function setup(t, { compaction = true, capacity = 8192, output, overflow }
       new AbortController().signal,
       (metric, n) => (stats[metric] += n),
     )
-  return { ctx, calls, stats, reply }
+  return { ctx, calls, stats, models, reply }
 }
 
 test('transcripts fit the text request and earlier voice turns participate in per-friend compaction', async (t) => {
@@ -351,23 +351,23 @@ test('video summaries can only fill the original unsummarized message, never a q
   memory.close()
 })
 
-test('a large context shares at most 24 frames across clips, matching timestamps to each attached frame', async (t) => {
+test('a large context shares at most 20 frames across clips, matching timestamps to each attached frame', async (t) => {
   const memory = new ChatMemory(':memory:')
   t.after(() => memory.close())
   memory.append(owner, peer, [input('movie')])
   const clips = ['a', 'b', 'c'].map((prefix) => ({
     kind: 'video',
-    video: { source: 'share', times: Array.from({ length: 24 }, (_, i) => i * 2) },
-    frames: Array.from({ length: 24 }, (_, i) => Buffer.from(prefix + i * 2)),
+    video: { source: 'share', times: Array.from({ length: 20 }, (_, i) => i * 2) },
+    frames: Array.from({ length: 20 }, (_, i) => Buffer.from(prefix + i * 2)),
   }))
   const models = {
     contextWindow: async () => 131072,
     async reply(s, context, text, signal, usage, { visuals }) {
       assert.equal(visuals.length, 3)
       for (const [i, { frames, video }] of visuals.entries()) {
-        assert.equal(frames.length, 8)
+        assert.equal(frames.length, [7, 7, 6][i])
         assert.equal(video.times[0], 0)
-        assert.equal(video.times.at(-1), 46)
+        assert.equal(video.times.at(-1), 38)
         assert.deepEqual(
           frames.map((f) => f.toString()),
           video.times.map((t) => 'abc'[i] + t),
@@ -386,8 +386,30 @@ test('a large context shares at most 24 frames across clips, matching timestamps
     new AbortController().signal,
     () => {},
   )
-  assert.equal(clips[0].frames.length, 24)
-  assert.equal(clips[0].video.times.length, 24)
+  assert.equal(clips[0].frames.length, 20)
+  assert.equal(clips[0].video.times.length, 20)
+})
+
+test('video frames respect DSH attachment image-count limits before the model request', async (t) => {
+  const { models, reply } = await setup(t)
+  const memory = new ChatMemory(':memory:')
+  t.after(() => memory.close())
+  memory.append(owner, peer, [input('one-frame')])
+  models.maxImageCount = () => 1
+  let received
+  models.reply = async (_, __, ___, ____, _____, options) => {
+    received = options.visuals[0]
+    return { action: 'reply', text: '看到了' }
+  }
+  const frames = Array.from({ length: 20 }, (_, i) => Buffer.from('frame-' + i))
+  const clip = {
+    kind: 'video',
+    frames,
+    video: { source: 'share', times: Array.from({ length: 20 }, (_, i) => i * 10) },
+  }
+  await reply(memory, 'one-frame', settings, [clip])
+  assert.equal(received.frames.length, 1)
+  assert.deepEqual(received.video.times, [100])
 })
 
 test('small windows trim audience before subtitles and caption, without compacting audience into chat history', async (t) => {

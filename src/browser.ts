@@ -2,6 +2,8 @@ import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
+import { groupList, groupEditor, selectReply, clearReply } from './groups.js'
+import { isGroup } from './shared.js'
 import { readMutuals } from './friends.js'
 import {
   ChatLoading,
@@ -10,6 +12,7 @@ import {
   messageTime,
   webProfile,
   type Quote,
+  type GroupInfo,
   type WebProfile,
 } from './im.js'
 import { MediaChanged, readVisual, type MediaRef, type Visual, type Voice } from './media.js'
@@ -29,8 +32,33 @@ export type Bubble = {
   time?: number
   media?: MediaRef
   quote?: Quote
+  group?: GroupInfo
 }
 export const quoteKey = (row: Bubble) => row.quote && digest(row.id, JSON.stringify(row.quote))
+export type GroupReceipt = { id: string; messages: Bubble[] }
+export type GroupTarget = { sender: string; signature: string; knownOutgoing: string[] }
+export function groupSignature(row: Bubble) {
+  return digest(row.id, JSON.stringify([row.group, row.text, row.quote, row.media]))
+}
+export function matchesGroupTarget(rows: Bubble[], anchor: string, target: GroupTarget) {
+  const index = rows.findIndex((r) => r.id === anchor)
+  const row = rows[index]
+  return (
+    !!row &&
+    row.side === 'in' &&
+    !row.ignored &&
+    row.group?.sender === target.sender &&
+    groupSignature(row) === target.signature &&
+    !rows
+      .slice(index + 1)
+      .some(
+        (r) =>
+          possibleOutgoing(r) &&
+          (!target.knownOutgoing.includes(r.id) ||
+            (r.quote && r.quote !== 'unavailable' && r.quote.original === anchor)),
+      )
+  )
+}
 export interface Channel {
   open(directory: string, manual: boolean, choice: BrowserChoice): Promise<BrowserKind>
   close(): Promise<void>
@@ -38,6 +66,7 @@ export interface Channel {
   hasSession(): Promise<boolean>
   identity(refresh?: boolean): Promise<Identity>
   loginComplete(): Promise<boolean>
+  groups(account: string, valid: () => boolean): Promise<MutualList>
   mutuals(account: string, valid: () => boolean): Promise<MutualList>
   inspect(id: string): Promise<string>
   read(id: string, catchUp?: boolean, refresh?: boolean): Promise<Bubble[]>
@@ -57,7 +86,8 @@ export interface Channel {
     prepare: () => Promise<void>,
     media?: MediaRef[],
     quotes?: string[],
-  ): Promise<string | false>
+    target?: GroupTarget,
+  ): Promise<string | GroupReceipt | false>
   release(id?: string): Promise<void>
   reopenIfEmpty(id: string): Promise<boolean>
   alive(): boolean
@@ -248,7 +278,7 @@ async function accountPath(p: Page) {
   }, base)
 }
 
-type Peer = Awaited<ReturnType<typeof profile>> & { id: string; uid?: string }
+type Peer = { id: string; uid?: string; name: string; avatar?: string }
 type Chat = {
   page: Page
   peer: Peer
@@ -304,7 +334,7 @@ async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
       )
         return null
       const avatarMatch = (el: Element | null | undefined) =>
-        peer.avatar.length > 10 &&
+        (peer.avatar?.length ?? 0) > 10 &&
         Array.from(el?.querySelectorAll('img') ?? []).some(
           (i) => i.src.split('?')[0]?.split('/').at(-1)?.split('~')[0] === peer.avatar,
         )
@@ -374,7 +404,12 @@ async function renderedSnapshot(p: Page, peer: Peer, catchUp: boolean) {
 }
 
 async function snapshot(p: Page, peer: Peer, owner?: string, catchUp = false) {
-  const result = (await imSnapshot(p, peer, owner, catchUp)) ?? (await renderedSnapshot(p, peer, catchUp))
+  const im = await imSnapshot(p, peer, owner, catchUp)
+  if (isGroup(peer.id)) {
+    if (!im) throw new FriendUnavailable('无法核对指定群聊')
+    return { messages: im.rows.map(({ raw, ...line }): Bubble => ({ id: raw, ...line })), draft: im.draft }
+  }
+  const result = im ?? (await renderedSnapshot(p, peer, catchUp))
   if (!result || (!result.rows.length && !result.empty))
     throw new FriendUnavailable('无法可靠确认单聊对象或消息列表')
   const messages = result.rows.map((r, i) => {
@@ -594,7 +629,7 @@ export class DouyinBrowser implements Channel {
     if (api) {
       if (api.uid === this.owner) throw new FriendUnavailable('好友主页与本人账号相同')
       if (!api.mutual) throw new FriendUnavailable('好友主页返回的关注状态未能确认互相关注')
-      return { uid: api.uid, name: api.name, id, mutual: true, self: false, avatar: '', number: '' }
+      return { uid: api.uid, name: api.name, id }
     }
     const data = await profile(p)
     if (this.owner || !data.mutual || !data.name || data.self) {
@@ -615,6 +650,25 @@ export class DouyinBrowser implements Channel {
   }
   async inspect(id: string) {
     return this.temporary(async (p) => (await this.verified(p, id)).name)
+  }
+  async groups(account: string, valid: () => boolean) {
+    return this.temporary(async (p) => {
+      await this.visitSelf(p)
+      const who = await this.checkPage(p, false)
+      if (
+        !valid() ||
+        who?.kind !== 'ready' ||
+        who.id !== account ||
+        !(await this.selfData.get(p))?.uid ||
+        !(await this.hasSession())
+      )
+        throw new Notice('无法核对当前登录账号，请重新连接。')
+      try {
+        return await groupList(p, valid)
+      } catch {
+        throw new Notice('群聊列表尚未就绪，请刷新重试。')
+      }
+    })
   }
   async mutuals(account: string, valid: () => boolean) {
     return this.temporary(async (p) => {
@@ -649,6 +703,7 @@ export class DouyinBrowser implements Channel {
     // A missing header can be transient. Never discard a draft to repair it.
     if (!chat.page.isClosed()) {
       if (await blocked(chat.page)) throw new LoginRequired('verify')
+      if (isGroup(id) && (await chat.page.locator('.MsgInputReferenceref_box:visible').count())) return false
       const empty = await chat.page
         .locator(editor)
         .evaluateAll((boxes) =>
@@ -672,8 +727,9 @@ export class DouyinBrowser implements Channel {
   private async chat(id: string, refresh = false, verified?: Peer): Promise<Chat> {
     const existing = this.chats.get(id)
     if (existing) {
-      if (existing.page.isClosed()) throw new FriendUnavailable('单聊页面已关闭')
+      if (existing.page.isClosed()) throw new FriendUnavailable('会话页面已关闭')
       if (await blocked(existing.page)) throw new LoginRequired('verify')
+      if (isGroup(id)) return existing
       if (verified || refresh || Date.now() - existing.opened > 180000) {
         const peer = verified ?? (await this.temporary((p) => this.verified(p, id)))
         if (existing.peer.uid && peer.uid !== existing.peer.uid)
@@ -687,6 +743,21 @@ export class DouyinBrowser implements Channel {
     const p = await this.context.newPage()
     let page = p
     try {
+      if (isGroup(id)) {
+        const owner = this.owner
+        if (!owner) throw new FriendUnavailable('无法核对群聊所属账号')
+        await this.visitSelf(p)
+        const who = await this.checkPage(p, false)
+        if (who?.kind === 'verify' || who?.kind === 'login') throw new LoginRequired(who.kind)
+        if (who?.kind !== 'ready' || (await this.selfData.get(p))?.uid !== owner)
+          throw new FriendUnavailable('无法核对群聊所属账号')
+        const list = await groupList(p, () => this.owner === owner && !p.isClosed(), id)
+        const peer = list.items[0]
+        if (peer?.id !== id) throw new FriendUnavailable('未能核对指定群聊')
+        const chat = { page: p, peer, opened: Date.now() }
+        this.chats.set(id, chat)
+        return chat
+      }
       const peer = await this.verified(p, id)
       const action = p.getByText(/^私信$/).filter({ visible: true })
       await action
@@ -736,6 +807,11 @@ export class DouyinBrowser implements Channel {
       await wait(350)
       v = await snapshot(page, peer, this.owner, catchUp)
     }
+    if (isGroup(id) && !v.draft) {
+      const state = await groupEditor(page)
+      if (!state) throw new ChatLoading('群聊输入框尚未就绪')
+      if (state.target) throw new DraftPresent('检测到未发送的引用')
+    }
     if (v.draft) throw new DraftPresent('检测到未发送的输入内容，已暂停以便本人处理。')
     return v.messages
   }
@@ -746,7 +822,13 @@ export class DouyinBrowser implements Channel {
       signal.throwIfAborted()
       if (chat !== this.chats.get(id) || !(await this.hasSession()) || (await blocked(chat.page))) return false
       const { messages, draft } = await snapshot(chat.page, chat.peer, this.owner)
-      return !draft && latest(messages) === anchor && hasMedia(messages, ref)
+      return (
+        !draft &&
+        (isGroup(id)
+          ? messages.some((r) => r.id === anchor && r.side === 'in' && r.media?.message === ref.message)
+          : latest(messages) === anchor) &&
+        hasMedia(messages, ref)
+      )
     }
     // Serialize previews per chat. Other friends and the normal poll keep running.
     const job = (chat.reading ?? Promise.resolve()).then(async () => {
@@ -773,29 +855,44 @@ export class DouyinBrowser implements Channel {
     prepare: () => Promise<void>,
     media: MediaRef[] = [],
     quotes: string[] = [],
+    target?: GroupTarget,
   ) {
     const who = await sendCheck('核对登录账号', () => this.identity(true))
     if (who.kind === 'login' || who.kind === 'verify') throw new LoginRequired(who.kind)
     if (who.kind !== 'ready' || who.id !== account)
       throw new AccountUnavailable('无法核对原账号身份，停止发送。')
     if (!valid()) return false
-    const peer = await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
+    if (isGroup(id) !== !!target) return false
+    const peer = target
+      ? undefined
+      : await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
     if (!valid()) return false
-    const chat = await sendCheck('打开单聊', () => this.chat(id, false, peer))
-    if (chat.peer.uid && !peer.uid) throw new SendSkipped('未能重新取得好友身份信息')
+    const chat = await sendCheck('打开会话', () => this.chat(id, false, peer))
+    if (!target && chat.peer.uid && !peer?.uid) throw new SendSkipped('未能重新取得好友身份信息')
     await chat.reading
     if (!valid() || chat !== this.chats.get(id)) return false
     const { page } = chat
     if (await page.locator('.commonFavoriteMediaPreviewpreview:visible').count())
       throw new SendSkipped('媒体预览尚未关闭')
-    const read = () => readySnapshot(page, peer, this.owner)
+    const read = () => readySnapshot(page, chat.peer, this.owner)
     const current = (rows: Bubble[]) =>
       valid() &&
-      latest(rows) === expected &&
+      (target ? matchesGroupTarget(rows, expected, target) : latest(rows) === expected) &&
       media.every((ref) => hasMedia(rows, ref)) &&
       quotes.every((key) => rows.some((row) => row.quote && quoteKey(row) === key))
-    const before = await sendCheck('核对单聊', read)
+    const before = await sendCheck('核对会话', read)
     if (!current(before.messages) || before.draft) return false
+    const referenced = async (automatic = false) => {
+      if (!target) return true
+      const e = await groupEditor(page)
+      return (
+        e?.target === expected && e.group === id && e.sender === target.sender && (!automatic || e.automatic)
+      )
+    }
+    if (target) {
+      const state = await groupEditor(page)
+      if (!state || state.target || state.draft) return false
+    }
     const input = page.locator(editor).filter({ visible: true })
     const send = page.locator(sendButton).filter({ visible: true })
     if ((await sendCheck('查找输入框', () => input.count())) !== 1) throw new SendSkipped('未找到唯一的输入框')
@@ -823,22 +920,31 @@ export class DouyinBrowser implements Channel {
       await guard.dispose().catch(() => {})
       await field.dispose().catch(() => {})
     }
+    let ownsReference = false
     const cleanup = async () => {
       const current = await read().catch(() => undefined)
       if (!current) return false
-      if (replyText(current.draft) === text && (await untouched())) {
+      const owned = (await untouched()) && (!target || (ownsReference && (await referenced())))
+      if (owned && replyText(current.draft) === text) {
         try {
           await field.fill('', { timeout: 1500 })
         } catch {
           return false
         }
       }
+      if (target && owned) await clearReply(page, id, expected, target.sender).catch(() => false)
       await release()
       return true
     }
     let confirmed = false
     try {
       if (!valid()) return false
+      if (target) {
+        if (!(await sendCheck('选中群聊原消息', () => selectReply(page, id, expected, target.sender))))
+          throw new SendSkipped('未能核对群聊引用')
+        ownsReference = true
+        if (!valid() || !(await referenced(true)) || !valid()) return false
+      }
       await sendCheck('填写回复', () => field.fill(text))
       // One fill can emit several input events for a multiline message.
       await sendCheck('核对输入框', () => guard.evaluate((g) => g.watch()))
@@ -854,10 +960,10 @@ export class DouyinBrowser implements Channel {
       await prepare()
       if (!valid()) return false
       if (!(await sendCheck('复核登录状态', () => this.hasSession()))) throw new LoginRequired('login')
-      const final = await sendCheck('复核单聊', read)
-      if (!current(final.messages)) return false
+      const final = await sendCheck('复核会话', read)
+      if (!current(final.messages) || !(await referenced()) || !valid()) return false
       if (!final.draft) throw new SendSkipped('输入框在提交前已重置')
-      if (final.draft !== check.draft || !(await untouched())) return false
+      if (final.draft !== check.draft || !(await untouched()) || !valid()) return false
       let clickFailed = false
       try {
         if (count === 1) await send.click({ timeout: 1500 })
@@ -871,20 +977,24 @@ export class DouyinBrowser implements Channel {
       while (Date.now() < deadline && valid()) {
         await wait(350)
         try {
-          const after = await snapshot(page, peer, this.owner)
+          const after = await snapshot(page, chat.peer, this.owner)
           if (after.draft) continue
           const result = receipt(final.messages, after.messages, text)
           if (result) {
+            if (target) {
+              const quote = after.messages.find((r) => r.id === result)?.quote
+              if (!quote || quote === 'unavailable' || quote.original !== expected) continue
+            }
             confirmed = true
-            return result
+            return target ? { id: result, messages: after.messages } : result
           }
         } catch (e) {
           if (e instanceof ChatLoading) continue
-          throw new SendUnconfirmed('提交后无法核对原单聊')
+          throw new SendUnconfirmed('提交后无法核对原会话')
         }
       }
       if (clickFailed) throw new SendUnconfirmed('提交发送操作时未收到确认')
-      throw new SendUnconfirmed(valid() ? '等待原单聊发送回执超时' : '核对发送回执时运行状态已变更')
+      throw new SendUnconfirmed(valid() ? '等待原会话发送回执超时' : '核对发送回执时运行状态已变更')
     } finally {
       if (confirmed || this.chats.get(id) !== chat) await release()
       else if (!(await cleanup())) chat.cleanup = cleanup

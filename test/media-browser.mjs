@@ -221,8 +221,13 @@ export async function checkMedia(channel, page, uid, account) {
     <div data-e2e-vid="9999999"><video></video></div>
     <script>
     const main=document.querySelector('video')
-    main.parentElement.__reactFiber$mock={memoizedProps:{awemeInfo:{awemeId:'${layout === 'foreign' ? '9999999' : item}',desc:'作品文案 @某某 #色彩'}}}
+    main.parentElement.__reactFiber$mock={memoizedProps:{awemeInfo:{awemeId:'${layout === 'foreign' ? '9999999' : item}',desc:'作品文案 @某某 #色彩',stats:{diggCount:32000,commentCount:1359,collectCount:4452,shareCount:52000}}}}
     const mode='${layout}'
+    if(mode==='detail-ai') {
+      const sidebar=document.createElement('aside')
+      sidebar.innerHTML='<button role="tab" id="semiTabai_card" aria-selected="true">AI</button><div class="flower-chat-panel"><div class="round-answer flower-selection-answer"><div class="chat-markdown-assistant">塔克拉玛干沙漠洪水后，绿植复苏并带来丰富的夜间生物。</div><div class="a2ui-reference-notice">以上内容由AI生成</div></div></div>'
+      document.body.append(sidebar)
+    }
     if (mode==='restricted') {
       CanvasRenderingContext2D.prototype.getImageData = () => {throw new DOMException('not readable','SecurityError')}
     }
@@ -305,6 +310,8 @@ export async function checkMedia(channel, page, uid, account) {
   const share = await inspectShare()
   assert.equal(share.kind, 'video')
   assert.deepEqual(await colors(share), [0, 1, 2])
+  assert.equal(share.video.sampling.planned, 20)
+  assert.ok(share.frames.length < 20)
   assert.equal(context.pages().length, count)
   layout = 'detail'
   const detail = await inspectShare()
@@ -322,20 +329,22 @@ export async function checkMedia(channel, page, uid, account) {
   layout = 'long'
   const long = await inspectShare()
   assert.equal(long.video.duration, 240)
-  assert.equal(seeks.length, 24)
+  assert.equal(seeks.length, 20)
+  assert.equal(long.video.sampling.planned, 20)
   assert.ok(seeks[0] < 1 && seeks.at(-1) > 239 && seeks[1] > 110 && seeks[1] < 130)
   assert.deepEqual(await colors(long), [0, 1, 2])
-  assert.equal(long.video.sampling.duplicate, 21)
+  assert.equal(long.video.sampling.duplicate, 17)
   assert.ok(
     seeks.slice(0, 5).some((t) => t > 45 && t < 80) && seeks.slice(0, 5).some((t) => t > 160 && t < 200),
   )
   layout = 'slow'
   const slow = await inspectShare()
   assert.equal(slow.video.duration, 455)
-  assert.equal(slow.frames.length, 24)
+  assert.equal(slow.frames.length, 20)
+  assert.equal(slow.video.sampling.planned, 20)
   assert.equal(slow.video.sampling.missed, 0)
   assert.ok(slow.video.times[0] < 1 && slow.video.times.at(-1) > 454)
-  assert.ok(slow.video.times.slice(1).every((t, i) => t - slow.video.times[i] < 21))
+  assert.ok(slow.video.times.slice(1).every((t, i) => t - slow.video.times[i] < 25))
   layout = 'ai'
   for (const vision of [true, false]) {
     const ai = await inspectShare(undefined, vision)
@@ -351,7 +360,9 @@ export async function checkMedia(channel, page, uid, account) {
     assert.equal(fallback.video.aiSummary, undefined)
     assert.equal(
       fallback.video.summaryIssue,
-      { 'ai-failed': 'unusable', 'ai-switch': 'page', 'ai-chat': 'ambiguous', 'ai-timeout': 'timeout' }[layout],
+      { 'ai-failed': 'unusable', 'ai-switch': 'entry', 'ai-chat': 'ambiguous', 'ai-timeout': 'timeout' }[
+        layout
+      ],
     )
     assert.deepEqual(await colors(fallback), [0, 1, 2])
   }
@@ -370,6 +381,18 @@ export async function checkMedia(channel, page, uid, account) {
   const late = await inspectShare()
   assert.equal(late.video.aiSummary, '这是作品的有效内容总结')
   assert.equal(late.frames.length, 0)
+  layout = 'detail-ai'
+  const directSummary = await inspectShare()
+  assert.equal(
+    directSummary.video.aiSummary,
+    '塔克拉玛干沙漠洪水后，绿植复苏并带来丰富的夜间生物。'.normalize('NFKC'),
+  )
+  assert.equal(directSummary.video.summaryIssue, undefined)
+  assert.deepEqual(directSummary.frames, [])
+  assert.equal(directSummary.video.sampling, undefined)
+  assert.deepEqual(directSummary.video.stats, { 点赞: 32000, 评论: 1359, 收藏: 4452, 分享: 52000 })
+  assert.deepEqual(directSummary.video.comments, ['蓝色最好看'])
+  assert.deepEqual(directSummary.video.danmaku, [{ seconds: 0.5, text: '马上变绿了' }])
   for (layout of ['noseek', 'drift', 'rebind', 'lazy']) {
     const result = await inspectShare()
     assert.equal(result.kind, 'video', layout)

@@ -39,15 +39,21 @@ async function panel(item: string) {
   const validUrl = () => {
     const url = new URL(location.href)
     const ids = url.searchParams.getAll('modal_id')
+    const detail = url.pathname === '/video/' + item && ids.length === 0
     return (
       url.origin === 'https://www.douyin.com' &&
-      ids.length === 1 &&
-      ids[0] === item &&
-      (!url.pathname.startsWith('/video/') || url.pathname === '/video/' + item)
+      (detail || (ids.length === 1 && ids[0] === item && !url.pathname.startsWith('/video/')))
     )
   }
   const active = () => {
     if (!validUrl()) return
+    const url = new URL(location.href)
+    if (url.pathname === '/video/' + item) {
+      const details = [
+        ...document.querySelectorAll<HTMLElement>('.video-detail-container.video_' + item),
+      ].filter((el) => el.getClientRects().length)
+      return details.length === 1 ? details[0] : undefined
+    }
     const roots = document.querySelectorAll<HTMLElement>('[data-e2e="feed-active-video"][data-e2e-vid]')
     const root = roots[0]
     if (roots.length === 1 && root?.dataset.e2eVid === item && root.getClientRects().length) return root
@@ -58,6 +64,15 @@ async function panel(item: string) {
     const els = [...root.querySelectorAll<HTMLElement>(selector)].filter(
       (el) => el.getClientRects().length && el.closest('[data-e2e-vid]') === root,
     )
+    if (new URL(location.href).pathname === '/video/' + item) {
+      const details = [...document.querySelectorAll<HTMLElement>(selector)].filter((el) => {
+        if (!el.getClientRects().length) return false
+        const detail = el.closest('.video-detail-container')
+        const feed = el.closest('[data-e2e-vid]')
+        return detail === root || (!detail && !feed)
+      })
+      if (details.length === 1) return details[0]
+    }
     return els.length === 1 ? els[0] : undefined
   }
   const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -157,9 +172,16 @@ async function panel(item: string) {
   return { blocks, issue, stats: { diggCount, commentCount, collectCount, shareCount }, caption: info.desc }
 }
 
-export async function readSharePanel(page: Page, item: string, signal: AbortSignal) {
-  await page.goto('https://www.douyin.com/?modal_id=' + item, { waitUntil: 'domcontentloaded', timeout: 9000 })
-  const end = Date.now() + 8000
+export async function readSharePanel(page: Page, item: string, signal: AbortSignal, currentPage = false) {
+  if (currentPage) {
+    if (!sharePage(new URL(page.url()), item)) return
+  } else {
+    await page.goto('https://www.douyin.com/?modal_id=' + item, {
+      waitUntil: 'domcontentloaded',
+      timeout: 9000,
+    })
+  }
+  const end = Date.now() + (currentPage ? 3500 : 8000)
   do {
     signal.throwIfAborted()
     const result = await page.evaluate(panel, item).catch(() => undefined)

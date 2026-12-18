@@ -463,7 +463,7 @@ function attachQuote(current, source) {
     refMessageStatus: 0,
     visible: true,
     isRefMessage: true,
-    currentMessage: { serverId: message.serverId, conversationId: thread },
+    currentMessage: { serverId: message.serverId, conversationId: message.conversationId },
   }
   box.__reactFiber$offline = { return: { memoizedProps: { refMessage: card } } }
   row.append(box)
@@ -562,4 +562,46 @@ test('a withdrawn, foreign, mismatched or stranger reference cannot supply text 
   const recalled = (await read()).rows.at(-1)
   assert.equal(recalled.quote, undefined)
   assert.equal(recalled.text, '')
+})
+
+test('group snapshots use verified membership, exact IDs, structured mentions and quote ownership', async (t) => {
+  const { page, props, add } = fixture(t)
+  const id = '9223372036854700000'
+  const group = { id: 'group:' + id }
+  const read = () => imSnapshot(page, group, owner, false)
+  const conversation = (props.curConversation = { id, type: 2, isMember: true })
+  const append = (i, extra) => add(i, { conversationType: 2, conversationId: id, ...extra })
+  const original = append(1, { isFromMe: true, sender: owner })
+  const incoming = append(2, { mentionedUsers: [owner] })
+  const { card } = attachQuote(incoming, original.message)
+  append(3, { mentionedUsers: ['42'] })
+  append(4, { mentionedUsers: ['0'] })
+  append(5, { content: JSON.stringify({ text: '@昵称' }) })
+  const outbound = append(6, { isFromMe: true, sender: owner })
+  attachQuote(outbound, incoming.message)
+  append(7, { isNormalMsg: false, mentionedUsers: [owner], sender: '0' })
+  append(8, { mentionedUsers: ['-1'] })
+  append(9, { mentionedUsers: ['all'] })
+  const { rows } = await read()
+  assert.deepEqual(
+    Array.from(rows, (r) => r.group.mention),
+    [undefined, 'me', 'other', 'all', undefined, undefined, 'me', 'all', 'all'],
+  )
+  assert.equal(rows[1].quote.side, 'out')
+  assert.equal(rows[1].quote.sender, owner)
+  assert.equal(rows[5].quote.original, incoming.message.serverId)
+  assert.equal(rows[6].ignored, true)
+  card.conversationId = '123'
+  assert.equal((await read()).rows[1].quote, 'unavailable')
+  await assert.rejects(imSnapshot(page, { id: 'group:123' }, owner, false), /群聊/)
+  conversation.isMember = false
+  await assert.rejects(read(), /群聊/)
+  conversation.isMember = true
+  incoming.message.sender = '0'
+  await assert.rejects(read(), /群聊/)
+  incoming.message.sender = owner
+  await assert.rejects(read(), /群聊/)
+  incoming.message.sender = peer.uid
+  incoming.message.conversationType = 1
+  await assert.rejects(read(), /群聊/)
 })

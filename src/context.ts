@@ -16,6 +16,8 @@ import {
   estimateTokens,
   replyRequest,
   type Decision,
+  type GroupMode,
+  type Line,
   type Models,
   type Usage,
 } from './model.js'
@@ -41,7 +43,7 @@ function evenly<T>(items: T[], count: number) {
 
 function fitFrames(parts: MediaPart[], limit: number) {
   const counts = parts.map(() => 0)
-  limit = Math.min(24, limit)
+  limit = Math.min(20, limit)
   const rounds = Math.max(0, ...parts.map((p) => p.frames.length))
   for (let round = 0; round < rounds && limit > 0; round++) {
     for (const [i, part] of parts.entries()) {
@@ -108,12 +110,13 @@ export async function replyWithMemory(
   memory: ChatMemory,
   account: string,
   id: string,
-  batch: { firstKey: string; input: string; visuals?: MediaPart[] },
+  batch: { mode?: GroupMode; candidates?: Line[]; firstKey: string; input: string; visuals?: MediaPart[] },
   settings: Settings,
   signal: AbortSignal,
   usage: Usage,
 ): Promise<Generated> {
-  const { firstKey, input } = batch
+  const { firstKey, mode } = batch
+  let { input } = batch
   let visuals = batch.visuals
   const capacity = await models.contextWindow(settings, signal)
   signal.throwIfAborted()
@@ -121,7 +124,33 @@ export async function replyWithMemory(
   const maxTokens = Math.min(2048, Math.floor(window / 4))
   // Leave headroom for tokenization differences as well as the requested output.
   let budget = Math.floor(window * 0.88) - maxTokens
-  const cursor = memory.start(account, id, firstKey)
+  // Keep room for discussion and compaction even during very busy group chats.
+  // Shorten the previews first. If necessary, offer the most recent candidates
+  // and retain their original numbers so an omitted target is never selected.
+  let firstCandidate = 1
+  if (mode === 'select' && batch.candidates) {
+    const candidates = batch.candidates
+    const room = Math.floor(
+      (budget - overhead(replyRequest(settings, [], '', undefined, undefined, mode))) * 0.55,
+    )
+    const shown = []
+    for (const length of [240, 80, 32]) {
+      shown.length = 0
+      let available = room
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const line = candidates[i]!
+        const preview = { 编号: i + 1, 发言人: line.who, 内容: line.text.slice(0, length) }
+        available -= estimateTokens(JSON.stringify(JSON.stringify(preview))) + 1
+        if (available < 0) break
+        shown.push(preview)
+      }
+      if (shown.length === candidates.length) break
+    }
+    if (!shown.length) throw new ContextOverflow()
+    firstCandidate = shown.at(-1)!.编号
+    input = JSON.stringify(shown.reverse())
+  }
+  const cursor = memory.start(account, id, firstKey, !!mode)
   let historyRoom = Math.min(
     Math.floor(budget / 5),
     512 + (cursor.summary ? estimateTokens(cursor.summary) : 0),
@@ -133,10 +162,16 @@ export async function replyWithMemory(
     if (!history.more) historyRoom = history.tokens
   }
   const fits = (parts: MediaPart[], frames: number) =>
-    overhead(replyRequest(settings, [], input, undefined, fitFrames(parts, frames))) + frames * 900 <=
+    overhead(replyRequest(settings, [], input, undefined, fitFrames(parts, frames), mode)) + frames * 900 <=
     budget - historyRoom
   const frameLimit = (parts: MediaPart[], target: number) => {
-    let count = Math.min(24, target, Math.floor(budget / 900))
+    const hostLimit = models.maxImageCount?.()
+    let count = Math.min(
+      20,
+      target,
+      Number.isSafeInteger(hostLimit) && hostLimit! > 0 ? hostLimit! : 20,
+      Math.floor(budget / 900),
+    )
     while (count > 0 && !fits(parts, count)) count--
     return count
   }
@@ -156,7 +191,7 @@ export async function replyWithMemory(
     visuals = visuals.slice()
     for (const [i, part] of visuals.entries()) {
       if (part.kind !== 'audio' || !part.transcript) continue
-      if (overhead(replyRequest(settings, [], input, undefined, visuals)) <= budget) break
+      if (overhead(replyRequest(settings, [], input, undefined, visuals, mode)) <= budget) break
       visuals[i] = { ...part, transcript: undefined }
     }
   }
@@ -166,7 +201,7 @@ export async function replyWithMemory(
   }
   const imageBudget = visuals?.reduce((total, v) => total + 900 * v.frames.length, 0) ?? 0
   const replyBase = (summary?: string) =>
-    overhead(replyRequest(settings, [], input, summary, visuals)) + imageBudget
+    overhead(replyRequest(settings, [], input, summary, visuals, mode)) + imageBudget
   // A checkpoint from a much larger model may not fit. Rebuild from the retained
   // originals instead of losing those turns or permanently blocking this friend.
   if (cursor.summary && replyBase(cursor.summary) > budget) {
@@ -180,7 +215,7 @@ export async function replyWithMemory(
     const room = budget - replyBase(summary)
     if (room < 0) throw new ContextOverflow()
     // DSH appends its own checkpoint instruction to the selected conversation.
-    const summaryBase = overhead(summaryRequest([], summary))
+    const summaryBase = overhead(summaryRequest([], summary, !!mode))
     const summaryRoom = budget - summaryBase - 256
     const chunk = memory.range(account, id, through, before, Math.max(room, summaryRoom))
     if (!chunk.more && chunk.tokens <= room) {
@@ -191,8 +226,9 @@ export async function replyWithMemory(
           input,
           signal,
           usage,
-          { summary, maxTokens, visuals },
+          { summary, maxTokens, visuals, ...(mode && { group: mode }) },
         )
+        if (result.action === 'select' && result.target < firstCandidate) return { action: 'skip' }
         if (result.action === 'skip' && visuals?.some(unavailable)) {
           const text = mediaFeedback(visuals)
           if (text) return { action: 'reply', text }
@@ -235,14 +271,14 @@ export async function replyWithMemory(
     if (!prefix.length) throw new ContextOverflow()
     let next: string
     try {
-      next = await models.summarize(settings, prefix, signal, usage, summary)
+      next = await models.summarize(settings, prefix, signal, usage, summary, !!mode)
     } catch (e) {
       signal.throwIfAborted()
       if (e instanceof SummaryFailure) throw e
       throw new SummaryFailure()
     }
     signal.throwIfAborted()
-    if (!next || overhead(summaryRequest([], next)) >= summaryBase + used || replyBase(next) > budget)
+    if (!next || overhead(summaryRequest([], next, !!mode)) >= summaryBase + used || replyBase(next) > budget)
       throw new SummaryFailure()
     cursor.through = chunk.lines[prefix.length - 1]!.seq
     cursor.summary = next

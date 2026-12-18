@@ -19,6 +19,8 @@ async function renderSettings(
     settings = defaults,
     vision,
     friends = [],
+    groups = [],
+    groupList = [],
     waiting = [],
     retrying = [],
     withDraft = [],
@@ -54,6 +56,7 @@ async function renderSettings(
     revision: 0,
     account,
     friends,
+    groups,
     waiting,
     retrying,
     withDraft,
@@ -101,6 +104,13 @@ async function renderSettings(
       state.browser = data.browser
       state.browserPending = !!state.activeBrowser
     }
+    if (data.op === 'groups') return Response.json({ items: groupList, partial: false })
+    if (data.op === 'addGroups')
+      state.groups.push(
+        ...groupList.filter((g) => data.ids.includes(g.id)).map((g) => ({ ...g, enabled: true, until: 0 })),
+      )
+    if (data.op === 'group' && data.action === 'remove')
+      state.groups = state.groups.filter((g) => g.id !== data.id)
     if (data.op === 'mutuals') return mutuals()
     if (data.op === 'addFriends') {
       state.friends.push(...data.ids.map((id) => ({ id, name: '核验后昵称', enabled: true, until: 0 })))
@@ -310,7 +320,7 @@ test('top navigation separates login, configuration, friends, replies and usage 
   const tabs = [...document.querySelectorAll('[role=tablist] [role=tab]')]
   assert.deepEqual(
     tabs.map((el) => el.textContent),
-    ['账号登录', '运行配置', '指定好友', '自动回复', '运行记录'],
+    ['账号登录', '运行配置', '指定好友', '指定群聊', '自动回复', '运行记录'],
   )
   assert.equal(tabs[0].getAttribute('aria-selected'), 'true')
   const account = await tab('账号登录')
@@ -614,10 +624,10 @@ test('left, right, Home and End activate the focused tab and wrap within the nav
   const tabs = [...document.querySelectorAll('[role=tab]')]
   tabs[0].focus()
   for (const [key, index] of [
-    ['ArrowLeft', 4],
+    ['ArrowLeft', 5],
     ['ArrowRight', 0],
     ['ArrowRight', 1],
-    ['End', 4],
+    ['End', 5],
     ['Home', 0],
   ]) {
     await act(async () => {
@@ -1468,4 +1478,48 @@ test('the saved switch stays on and can be turned off while waiting for a model 
   await act(async () => button.click())
   assert.equal(ops.at(-1).op, 'pause')
   assert.equal(button.getAttribute('aria-checked'), 'false')
+})
+
+test('only selected groups are submitted, with a shared switch, separate controls and no private IDs', async (t) => {
+  const groupList = [
+    { id: 'group:7654321', name: '同名群', members: 4 },
+    { id: 'group:8765432', name: '同名群', members: 7 },
+  ]
+  const { tab, ops, click } = await renderSettings(t, {
+    phase: 'ready',
+    account: '当前账号',
+    groupList,
+    settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
+  })
+  const panel = await tab('指定群聊')
+  assert.equal(
+    ops.some((data) => data.op === 'groups'),
+    false,
+  )
+  assert.equal(panel.querySelector('[role=switch]'), null)
+  await click('选择群聊')
+  assert.match(panel.textContent, /4 人.*654321.*7 人.*765432/)
+  await act(async () => panel.querySelectorAll('.choices input')[1].click())
+  await click('添加所选群聊')
+  assert.deepEqual(
+    ops.find((data) => data.op === 'addGroups'),
+    { op: 'addGroups', revision: 0, ids: [groupList[1].id] },
+  )
+  assert.doesNotMatch(panel.textContent, /654321/)
+  const toggle = (await tab('自动回复')).querySelector('[role=switch]')
+  assert.equal(toggle.disabled, false)
+  await act(async () => toggle.click())
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  await tab('指定群聊')
+  await click('清空记忆')
+  await click('确认清空')
+  await click('移除')
+  assert.deepEqual(
+    ops.filter((o) => o.op === 'group'),
+    ['forget', 'remove'].map((action) => ({ op: 'group', action, id: groupList[1].id, revision: 0 })),
+  )
+  assert.equal(
+    ops.some((o) => ['mutuals', 'friend', 'pause'].includes(o.op)),
+    false,
+  )
 })

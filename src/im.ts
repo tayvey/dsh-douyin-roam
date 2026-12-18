@@ -1,6 +1,6 @@
 import type { Page, Response } from 'playwright-core'
 import type { MediaRef } from './media.js'
-import { Notice, profileId } from './state.js'
+import { groupId, Notice, profileId } from './state.js'
 
 const origin = 'https://www.douyin.com'
 export type WebProfile = { uid: string; sec: string; number: string; name: string; mutual: boolean }
@@ -68,6 +68,7 @@ type Message = {
   serverId: string
   sender: string
   secSender: string
+  mentionedUsers?: string[]
   isFromMe: boolean
   createdAt: Date
   content: string
@@ -96,7 +97,8 @@ type Card = Pick<
   refMessageStatus: number
   parsedContent?: { text?: unknown; itemId?: unknown; name?: unknown; content_title?: unknown }
 }
-export type Quote = { original: string; side: 'in' | 'out'; text?: string } | 'unavailable'
+export type GroupInfo = { sender: string; mention?: 'me' | 'other' | 'all'; sequence: string }
+export type Quote = { original: string; side: 'in' | 'out'; text?: string; sender?: string } | 'unavailable'
 
 // A partially rendered IM panel must never be mistaken for a legacy or empty conversation.
 export class ChatLoading extends Notice {}
@@ -112,8 +114,9 @@ export async function imSnapshot(
   owner: string | undefined,
   catchUp: boolean,
 ) {
+  const group = groupId.safeParse(peer.id).success
   const result = await page.evaluate(
-    ({ peer, owner, catchUp, origin }) => {
+    ({ peer, owner, catchUp, origin, group }) => {
       if (location.origin !== origin) return null
       const visible = (el: Element) => el.getClientRects().length > 0
       const editors = [
@@ -127,10 +130,13 @@ export async function imSnapshot(
         !panel ||
         !root ||
         editors.length !== 1 ||
-        !peer.uid ||
         !owner ||
-        owner === peer.uid ||
-        editor.closest('[data-type="group"],[data-conversation-type="2"],[data-conversation-type="group"]')
+        (!group &&
+          (!peer.uid ||
+            owner === peer.uid ||
+            editor.closest(
+              '[data-type="group"],[data-conversation-type="2"],[data-conversation-type="group"]',
+            )))
       )
         return null
       const headers = [...root.querySelectorAll('.StackLayoutStackChatHeadertitle')].filter(visible)
@@ -141,7 +147,7 @@ export async function imSnapshot(
         memoizedProps?: {
           message?: Message
           refMessage?: Card
-          curConversation?: { id: string; type?: number }
+          curConversation?: { id: string; type?: number; isMember?: boolean }
           opponentUserProfile?: { uid: string; sec_uid: string }
         }
       }
@@ -154,19 +160,38 @@ export async function imSnapshot(
       const recipient = head?.memoizedProps?.opponentUserProfile
       const conversation = head?.memoizedProps?.curConversation
       const selected = conversation?.id
-      // The conversation and its messages can appear before the recipient profile.
-      // Reject any conflicting data immediately, even when other fields are still loading.
-      if (
-        (conversation?.type != null && conversation.type !== 1) ||
-        (recipient?.uid && recipient.uid !== peer.uid) ||
-        (recipient?.sec_uid && recipient.sec_uid !== peer.id)
-      )
-        return null
-      if (!selected) return 'profile'
-      if (typeof selected !== 'string') return null
-      const members = selected.split(':').slice(2)
-      if (members.length !== 2 || !members.includes(owner) || !members.includes(peer.uid)) return null
-      if (!recipient?.uid || !recipient.sec_uid) return 'profile'
+      if (group) {
+        if (!selected) return 'profile'
+        if (
+          conversation?.type !== 2 ||
+          conversation.isMember !== true ||
+          typeof selected !== 'string' ||
+          'group:' + selected !== peer.id
+        )
+          return null
+      } else {
+        if (!peer.uid) return null
+        // The conversation and its messages can appear before the recipient profile.
+        // Reject any conflicting data immediately, even when other fields are still loading.
+        if (
+          (conversation?.type != null && conversation.type !== 1) ||
+          (recipient?.uid && recipient.uid !== peer.uid) ||
+          (recipient?.sec_uid && recipient.sec_uid !== peer.id)
+        )
+          return null
+        if (!selected) return 'profile'
+        if (typeof selected !== 'string') return null
+        const members = selected.split(':').slice(2)
+        if (members.length !== 2 || !members.includes(owner) || !members.includes(peer.uid)) return null
+        if (!recipient?.uid || !recipient.sec_uid) return 'profile'
+      }
+      const senderOK = (m: Message | Card) =>
+        typeof m.isFromMe === 'boolean' &&
+        (m.isFromMe
+          ? m.sender === owner
+          : group
+            ? typeof m.sender === 'string' && /^[1-9]\d{0,19}$/.test(m.sender) && m.sender !== owner
+            : m.sender === peer.uid && m.secSender === peer.id)
       const nodes = [...panel.querySelectorAll<HTMLElement>('[data-message-server-id]')].filter(visible)
       if (!nodes.length) return 'messages'
       const rows: {
@@ -178,6 +203,7 @@ export async function imSnapshot(
         ignored: boolean
         media?: MediaRef
         quote?: Quote
+        group?: GroupInfo
       }[] = []
       // The original can have scrolled out of the virtual list. In that case the
       // reply's own card is the only source, never a nearby bubble or the root of a thread.
@@ -259,13 +285,11 @@ export async function imSnapshot(
           card.visible !== true ||
           card.isRefMessage !== true ||
           card.refMessageStatus !== 0 ||
-          card.conversationType !== 1 ||
+          card.conversationType !== (group ? 2 : 1) ||
           card.conversationId !== selected ||
           card.currentMessage?.serverId !== m.serverId ||
           card.currentMessage.conversationId !== selected ||
-          typeof card.isFromMe !== 'boolean' ||
-          card.sender !== (card.isFromMe ? owner : peer.uid) ||
-          (!card.isFromMe && card.secSender !== peer.id)
+          !senderOK(card)
         )
           return missing
         const source = mounted.get(original)
@@ -280,9 +304,12 @@ export async function imSnapshot(
         )
           return missing
         const { text, media } = decode(card, m.serverId, true)
-        if (!text && !media) return missing
+        if (!group && !text && !media) return missing
         const side = card.isFromMe ? 'out' : 'in'
-        return { quote: { original, side, text }, media: media && { ...media, quoted: original } }
+        return {
+          quote: { original, side, text, ...(group && { sender: card.sender }) },
+          media: media && { ...media, quoted: original },
+        }
       }
       const seen = new Set<string>()
       const temporary = (value?: string) => value == null || value === '' || value === '0'
@@ -292,12 +319,11 @@ export async function imSnapshot(
         const msg = fiberOf(node)?.return?.memoizedProps?.message
         if (
           !msg ||
-          msg.conversationType !== 1 ||
+          msg.conversationType !== (group ? 2 : 1) ||
           msg.conversationId !== selected ||
           typeof msg.isStrangerMessage !== 'boolean' ||
-          typeof msg.isFromMe !== 'boolean' ||
-          msg.sender !== (msg.isFromMe ? owner : peer.uid) ||
-          (!msg.isFromMe && msg.secSender !== peer.id)
+          (!senderOK(msg) &&
+            !(group && msg.isNormalMsg === false && msg.sender === '0' && msg.isFromMe === false))
         )
           return null
         // An outgoing bubble may appear before the server assigns its ID.
@@ -324,18 +350,28 @@ export async function imSnapshot(
         // Retain its position even when it is the only row, never its contents.
         const marker = node.querySelector('.MessageItemUnsuportunsupport .MessageItemUnsuporttips')
         const ignored =
-          normal(msg) &&
-          (msg.type === 110 ||
-            (!!marker &&
-              visible(marker) &&
-              marker.closest('[data-message-server-id]') === node &&
-              !marker.closest('.MessageBoxRefContainerrefContainer') &&
-              msg.type !== 7))
+          (group && !normal(msg)) ||
+          (normal(msg) &&
+            (msg.type === 110 ||
+              (!!marker &&
+                visible(marker) &&
+                marker.closest('[data-message-server-id]') === node &&
+                !marker.closest('.MessageBoxRefContainerrefContainer') &&
+                msg.type !== 7)))
         // A stranger-marked or recalled row contributes only its position.
         const { text = '', media } = !ignored && normal(msg) ? decode(msg, msg.serverId, !msg.isFromMe) : {}
-        const reference = text && !msg.isFromMe ? quoted(node, msg) : undefined
+        const reference = text && (group || !msg.isFromMe) ? quoted(node, msg) : undefined
+        const mentions = group && Array.isArray(msg.mentionedUsers) ? msg.mentionedUsers : []
+        const mention: GroupInfo['mention'] = mentions.includes(owner)
+          ? 'me'
+          : mentions.some((v) => v !== '0' && v !== '-1' && v !== 'all')
+            ? 'other'
+            : mentions.length
+              ? 'all'
+              : undefined
         rows.push({
           raw: msg.serverId,
+          ...(group && { group: { sender: msg.sender, mention, sequence: index } }),
           ignored,
           side: msg.isFromMe ? 'out' : 'in',
           text,
@@ -357,10 +393,15 @@ export async function imSnapshot(
       if (sending) return draft ? 'sendingWithDraft' : 'sending'
       rows.sort((a, b) => Number(BigInt(a.index) - BigInt(b.index)))
       if (rows.some((r, i) => i > 0 && r.index === rows[i - 1]!.index)) return null
-      return { rows: catchUp ? rows : rows.slice(-60), draft, empty: false }
+      return { rows: catchUp || group ? rows : rows.slice(-60), draft, empty: false }
     },
-    { peer: { id: peer.id, uid: peer.uid }, owner, catchUp, origin },
+    { peer: { id: peer.id, uid: peer.uid }, owner, catchUp, origin, group },
   )
+  if (group) {
+    if (result === 'sending') throw new AwaitingReceipt('群聊消息正在等待服务器确认')
+    if (typeof result === 'string' || result === undefined) throw new ChatLoading('群聊尚未加载完成')
+    if (!result) throw new FriendUnavailable('无法核对群聊身份、成员身份或消息列表')
+  }
   if (result === 'profile') throw new ChatLoading('单聊好友资料尚未加载完整')
   if (result === 'messages') throw new ChatLoading('单聊消息列表尚未显示')
   if (result === 'sending') throw new AwaitingReceipt('单聊消息正在等待服务器确认')
@@ -369,8 +410,9 @@ export async function imSnapshot(
   if (!result) return
   return {
     ...result,
-    rows: result.rows.map(({ raw, side, text, stamp, media, quote, ignored }) => ({
+    rows: result.rows.map(({ raw, side, text, stamp, media, quote, ignored, group }) => ({
       raw,
+      ...(group && { group }),
       ignored,
       side,
       text,

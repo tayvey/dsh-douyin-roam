@@ -9,6 +9,7 @@ import {
   aiName,
   browserChoice,
   initial,
+  groupId,
   modelSelection,
   Notice,
   personaText,
@@ -34,6 +35,18 @@ const action = z.union([
     op: z.literal('writePersona'),
     requirements: z.string().trim().min(1).max(maxRequirementsLength),
     current: personaText.optional(),
+  }),
+  z.strictObject({ op: z.literal('groups'), revision: z.number().int().nonnegative() }),
+  z.strictObject({
+    op: z.literal('addGroups'),
+    ids: z.array(groupId).min(1).max(maxFriendSelection),
+    revision: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    op: z.literal('group'),
+    id: groupId,
+    action: z.enum(['resume', 'forget', 'remove']),
+    revision: z.number().int().nonnegative(),
   }),
   z.strictObject({ op: z.literal('mutuals'), revision: z.number().int().nonnegative() }),
   z.strictObject({
@@ -100,6 +113,15 @@ export function controller(engine: Roam, models: Models) {
           break
         case 'setBrowser':
           await engine.configureBrowser(a.browser, a.previous)
+          break
+        case 'groups':
+          return json(await engine.groups(a.revision))
+        case 'addGroups':
+          await engine.addGroups(a.ids, a.revision)
+          break
+        case 'group':
+          if (a.revision !== engine.view().revision) throw new Notice('账号或设置已变化，请重新选择群聊。')
+          await engine.friend(a.id, a.action)
           break
         case 'mutuals':
           return json(await engine.mutuals(a.revision))

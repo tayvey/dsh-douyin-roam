@@ -19,7 +19,13 @@ const mutuals=[
   {id:'test_4EX2V9',name:'云朵收集员'},
   {id:'test_0T5Y2P',name:'松果'},
 ]
+const groups=[
+  {id:'group:84926531',name:'周末去哪儿',members:8},
+  {id:'group:62835401',name:'电影放映室',members:16},
+  {id:'group:64324090',name:'周末去哪儿',members:5}
+]
 const state={
+  groups:[],
   browser:{mode:'auto'},activeBrowser:'edge',browserPending:false,
   account:'示例账号 · 尾号 0726',phase:'ready',roaming:true,autoReply:false,note:'账号已登录，开启自动回复后才会读取指定会话。',
   settings:{...defaults,workspace:'chat',provider:'demo',model:'demo-chat'},
@@ -74,22 +80,29 @@ window.fetch=async(url,init)=>{
     state.phase='stopped';state.note='专用浏览器已关闭，保留本机登录。'
   }
   if(body.op==='connect'){state.activeBrowser=state.browser.mode==='chrome'?'chrome':'edge';state.roaming=true;state.phase=state.autoReply?'running':'ready';state.note='模拟后台已连接。'}
+  if(body.op==='groups')return json({items:groups,partial:false})
+  if(body.op==='addGroups')for(const g of groups){
+    if(body.ids.includes(g.id)&&!state.groups.some(v=>v.id===g.id))state.groups.push({...g,enabled:true,until:0})
+    if(state.autoReply&&state.groups.length&&state.phase==='ready')state.phase='running'
+  }
   if(body.op==='mutuals')return json({items:mutuals,partial:false})
   if(body.op==='addFriends')for(const f of mutuals){
     if(body.ids.includes(f.id)&&!state.friends.some(v=>v.id===f.id))state.friends.push({...f,enabled:true,until:0})
     if(state.autoReply&&state.friends.length&&state.phase==='ready')state.phase='running'
   }
-  if(body.op==='friend'&&body.action==='remove'){
+  if((body.op==='friend'||body.op==='group')&&body.action==='remove'){
+    state.groups=state.groups.filter(g=>g.id!==body.id)
     state.friends=state.friends.filter(f=>f.id!==body.id)
-    if(!state.friends.length){
-      if(state.phase==='running'){state.phase='ready';state.note='自动回复已开启，正在等待添加可回复的好友。'}
+    if(!state.friends.length&&!state.groups.length){
+      if(state.phase==='running'){state.phase='ready';state.note='自动回复已开启，正在等待添加可回复的好友或群聊。'}
     }
   }
   if(['manual','logout','forgetAll'].includes(body.op)||body.action==='forget')return Response.json({error:'此操作仅在安装插件后可用。'},{status:400})
   return json(state)
 }
 const main=document.querySelector('main')
-if(main.dataset.tab==='指定好友'){
+if(main.dataset.tab==='指定群聊'||main.dataset.tab==='指定好友'){
+  if(main.dataset.tab==='指定群聊')state.groups=groups.slice(0,2).map(g=>({...g,enabled:true,until:0}))
   state.phase='running'
   state.autoReply=true
   state.note='模拟运行中，不会向外发送消息。'
@@ -128,7 +141,12 @@ window.__ModuleLoader__={load({factory}){
 })
 const js = runtime.outputFiles[0].text + '\n' + (await readFile('lib/client.js', 'utf8'))
 await mkdir('artifacts', { recursive: true })
-for (const [file, tab] of Object.entries({ preview: '', friends: '指定好友', reply: '自动回复' })) {
+for (const [file, tab] of Object.entries({
+  preview: '',
+  friends: '指定好友',
+  groups: '指定群聊',
+  reply: '自动回复',
+})) {
   await writeFile(
     'artifacts/' + file + '.html',
     `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><title>抖音漫游 · 设置预览</title>

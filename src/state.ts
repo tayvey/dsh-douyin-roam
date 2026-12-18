@@ -57,6 +57,7 @@ export const settings = settingsFields.transform(({ history: _history, ...curren
   migrateSettings(current),
 )
 export const profileId = z.string().regex(/^[A-Za-z0-9_-]{5,200}$/)
+export const groupId = z.string().regex(/^group:[1-9]\d{0,19}$/)
 const friend = z.strictObject({
   id: profileId,
   name: id,
@@ -93,10 +94,23 @@ export const schema = z
           // Only hashes. A pre-submit interruption can be reconstructed from the verified chat.
           catchUp: z.boolean().optional(),
           unanswered: z.array(id).optional(),
+          sequence: z
+            .string()
+            .regex(/^\d{1,20}$/)
+            .optional(),
         }),
       )
       .default({}),
     friends: z.array(friend),
+    groups: z
+      .array(
+        friend.extend({
+          id: groupId,
+          members: z.number().int().positive().optional(),
+          muted: z.array(id).optional(),
+        }),
+      )
+      .default([]),
     seen: z.array(id),
     // Older versions only recorded a hash of the triggering message. New entries
     // can also identify an exact late receipt without storing the outgoing text.
@@ -153,6 +167,7 @@ export function initial(): State {
     settings: { ...defaults },
     positions: {},
     friends: [],
+    groups: [],
     seen: [],
     pending: {},
     disclosed: [],

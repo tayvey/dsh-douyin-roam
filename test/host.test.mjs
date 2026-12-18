@@ -582,8 +582,56 @@ test('text-only models, missing attachment storage and rejected images fail clos
   await assert.rejects(reply(), /附件服务不可用/)
   assert.equal(writes, 0)
   mode = 'rejected'
-  await assert.rejects(reply(), (e) => /媒体处理失败/.test(e.message) && !e.message.includes('secret-url'))
+  await assert.rejects(
+    reply(),
+    (e) => e.diagnostic.kind === 'attachments-rejected' && !e.message.includes('secret-url'),
+  )
   assert.equal(writes, 1)
+})
+
+test('image-provider failures retain a safe diagnostic for the text fallback', async () => {
+  const failure = Object.assign(new Error('private endpoint and payload'), { code: 'BAD_REQUEST' })
+  const models = new DshModels({
+    workspaceRegistry: { list: () => [{ id: 'work' }] },
+    get: () => ({
+      imageLimits: { maxImagesPerMessage: 8 },
+      saveImages: async (inputs) =>
+        inputs.map((input, i) => ({
+          attachmentId: 'sha256:' + String(i).repeat(64),
+          width: 64,
+          height: 32,
+          bytes: input.data.length,
+          mediaType: input.mediaType,
+        })),
+    }),
+    llm: {
+      isModelInCatalog: async () => true,
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      async *stream() {
+        throw failure
+      },
+    },
+  })
+  assert.equal(models.maxImageCount(), 8)
+  await assert.rejects(
+    models.reply(
+      { ...defaults, workspace: 'work', provider: 'offline', model: 'vision' },
+      [],
+      '【分享的视频】',
+      new AbortController().signal,
+      () => {},
+      {
+        maxTokens: 512,
+        visuals: [{ kind: 'video', frames: [Buffer.from('frame')], video: { source: 'share' } }],
+      },
+    ),
+    (error) => {
+      assert.equal(error.diagnostic.kind, 'image-request-failed')
+      assert.equal(error.diagnostic.code, 'BAD_REQUEST')
+      assert.doesNotMatch(error.message, /private endpoint|payload/)
+      return true
+    },
+  )
 })
 
 test('a text-only model can answer unavailable media in character without saving any attachment', async () => {

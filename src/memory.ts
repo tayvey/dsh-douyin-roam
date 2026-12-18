@@ -47,17 +47,29 @@ export class ChatMemory {
       throw new Notice('无法读写本机聊天记忆，请检查磁盘空间和数据目录权限。')
     }
   }
-  start(account: string, id: string, firstKey: string) {
+  start(account: string, id: string, firstKey: string, includeLater = false) {
     return this.access((db) => {
-      const row = db
-        .prepare(
-          `
+      // A group can continue talking while an earlier message waits for a reply.
+      // Include intervening turns and any replies to earlier mentions.
+      const row = includeLater
+        ? db
+            .prepare(
+              `
+        SELECT m.seq + 1 AS seq, s.through_seq, s.body FROM messages m
+        LEFT JOIN summaries s ON s.owner = m.owner AND s.peer = m.peer
+        WHERE m.owner = ? AND m.peer = ? ORDER BY m.seq DESC LIMIT 1
+      `,
+            )
+            .get(account, digest(id))
+        : db
+            .prepare(
+              `
         SELECT m.seq, s.through_seq, s.body FROM messages m
         LEFT JOIN summaries s ON s.owner = m.owner AND s.peer = m.peer AND s.through_seq < m.seq
         WHERE m.owner = ? AND m.peer = ? AND m.message = ?
       `,
-        )
-        .get(account, digest(id), firstKey)
+            )
+            .get(account, digest(id), firstKey)
       if (!row) throw new Error('Missing incoming message')
       const summary = typeof row.body === 'string' && !sensitive(row.body) ? row.body : undefined
       return { before: Number(row.seq), through: summary ? Number(row.through_seq) : 0, summary }
@@ -77,9 +89,15 @@ export class ChatMemory {
         )
         .iterate(account, digest(id), after, before)
       for (const { seq, who, body } of rows) {
-        if (who !== '好友' && who !== '我' && who !== '本账号手动发送') continue
+        if (
+          who !== '好友' &&
+          who !== '我' &&
+          who !== '本账号手动发送' &&
+          !(typeof who === 'string' && who.startsWith('群友'))
+        )
+          continue
         if (typeof body !== 'string' || sensitive(body)) continue
-        const line: Line = { who, text: body }
+        const line: Line = { who: who as Line['who'], text: body }
         const cost = estimateTokens(JSON.stringify(line)) + 1
         if (tokens + cost > budget) return { lines, tokens, more: true }
         lines.push({ seq: Number(seq), line, cost })
@@ -138,7 +156,7 @@ export class ChatMemory {
       db.prepare(
         `
         UPDATE messages SET body = ?
-        WHERE owner = ? AND peer = ? AND message = ? AND who = '好友' AND body = ?
+        WHERE owner = ? AND peer = ? AND message = ? AND (who = '好友' OR who LIKE '群友%') AND body = ?
           AND NOT EXISTS (
             SELECT 1 FROM summaries s WHERE s.owner = messages.owner AND s.peer = messages.peer
               AND s.through_seq >= messages.seq

@@ -315,10 +315,10 @@ test('platform summary, popularity and audience have separate provenance and nev
     video: {
       source: 'share',
       duration: 454.5,
-      sampling: { planned: 24, captured: 23, missed: 2, duplicate: 1 },
+      sampling: { planned: 20, captured: 19, missed: 2, duplicate: 1 },
     },
   }
-  assert.match(mediaRecord(part, 1).detail, /计划 24 帧.*取得 23 帧.*跳转失败 2 次.*去重 1 帧.*缩减/)
+  assert.match(mediaRecord(part, 1).detail, /计划 20 帧.*取得 19 帧.*跳转失败 2 次.*去重 1 帧.*缩减/)
   assert.equal(data.本轮媒体[0].sampling, undefined)
 })
 
@@ -354,4 +354,22 @@ test('AI fallback diagnostics explain the missing summary separately from the fr
       /抖音 AI/,
     )
   }
+})
+
+test('a captured video whose image request failed is recorded as unsubmitted', async () => {
+  const { mediaRecord } = await import('../lib/media.js')
+  const note = mediaRecord(
+    {
+      kind: 'unseenVideo',
+      frames: [],
+      video: {
+        source: 'share',
+        duration: 362,
+        sampling: { planned: 20, captured: 20, missed: 0, duplicate: 0, timedOut: false },
+      },
+    },
+    1,
+  )
+  assert.equal(note.sources, '无画面')
+  assert.match(note.detail, /取得 20 帧，抽到的画面未能交给模型/)
 })

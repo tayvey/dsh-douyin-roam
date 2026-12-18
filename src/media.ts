@@ -21,7 +21,18 @@ export type MediaPart =
   | Voice
   | { kind: 'file'; frames: [] }
   | { kind: 'unseenImage'; frames: []; animated?: true; quoted?: true }
-export class MediaFailure extends Notice {}
+export type MediaFailureDiagnostic = {
+  kind: 'image-model-unsupported' | 'attachments-unavailable' | 'attachments-rejected' | 'image-request-failed'
+  code?: string
+}
+export class MediaFailure extends Notice {
+  constructor(
+    message: string,
+    readonly diagnostic?: MediaFailureDiagnostic,
+  ) {
+    super(message)
+  }
+}
 export class MediaChanged extends Notice {
   constructor() {
     super('无法复核原单聊或媒体消息，已取消本轮回复。')
@@ -139,6 +150,7 @@ export function mediaRecord(part: MediaPart, index: number): MediaRecord | undef
       if (sampling.duplicate) fields.push('去重 ' + sampling.duplicate + ' 帧')
       if (sampling.timedOut) fields.push('达到抽帧时限')
       if (sampling.captured > count && count) fields.push('按本轮画面和上下文预算缩减')
+      if (sampling.captured > 0 && count === 0) fields.push('抽到的画面未能交给模型')
       note.detail = (note.detail ?? '') + fields.join('，') + '。'
     }
     return note

@@ -1,5 +1,8 @@
 import {
   AccountUnavailable,
+  groupSignature,
+  type GroupTarget,
+  type GroupReceipt,
   DraftPresent,
   FriendUnavailable,
   LoginRequired,
@@ -31,6 +34,7 @@ import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage }
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
   assistantLabel,
+  isGroup,
   firstReplyPrefix,
   formatReply,
   needsLogin,
@@ -44,7 +48,10 @@ import {
   type View,
 } from './shared.js'
 
+type GroupEntry = { row: Bubble; key: string; line: MemoryLine; direct: boolean }
 type Batch = {
+  group?: { direct: boolean; candidates: GroupEntry[]; knownOutgoing: string[] }
+  target?: GroupTarget
   firstKey: string
   keys: string[]
   input: string
@@ -62,17 +69,62 @@ const retryDelay = (attempt: number) => [5000, 15000, 60000][attempt] ?? 180000
 type PendingReply = Exclude<State['pending'][string], string>
 const optOut = /别再?自动回|不要自动回|停止自动回|别回了|别再发了|别用AI回/i
 
-function incoming(row: Bubble) {
+function incoming(row: Bubble, member?: (sender: string) => string) {
   const { text, quote, media } = row
   const label =
     media?.kind === 'sticker' && media.name ? '表情「' + media.name + '」' : media && mediaLabels[media.kind]
   if (!quote) return label ? '【' + label + '】' : text
   if (quote === 'unavailable') return '【引用内容不可见】' + text
-  const author = quote.side === 'in' ? '好友' : '本账号'
+  const author = quote.side === 'in' ? (member && quote.sender ? member(quote.sender) : '好友') : '本账号'
   if (media) return '【引用' + author + (media.kind === 'share' ? '' : '的') + label + '】' + text
   if (!quote.text || sensitive(quote.text) || quote.text.length > 1500) return '【引用内容不可见】' + text
-  const combined = '【引用' + author + '的文字】' + JSON.stringify(quote.text) + '\n【好友新消息】' + text
+  const combined =
+    '【引用' +
+    author +
+    '的文字】' +
+    JSON.stringify(quote.text) +
+    (member ? '\n【群内新消息】' : '\n【好友新消息】') +
+    text
   return combined.length <= 3000 ? combined : '【引用内容过长】' + text
+}
+
+function memberLabel(account: string, id: string, uid: string) {
+  return `群友${digest(account, id, uid).slice(0, 8)}` as const
+}
+function sentText(account: string, id: string, body: string, sender?: string) {
+  return sender ? '【回复' + memberLabel(account, id, sender) + '】' + body : body
+}
+function groupLine(account: string, id: string, row: Bubble, key: string): GroupEntry {
+  const member = (uid: string) => memberLabel(account, id, uid)
+  const { sender, mention } = row.group!
+  const time = row.time ? new Date(row.time).toISOString().slice(5, 19).replace('T', ' ') + ' UTC' : ''
+  const tag =
+    mention === 'me' ? '@本账号' : mention === 'other' ? '@其他成员' : mention === 'all' ? '@所有人' : ''
+  const who: MemoryLine['who'] =
+    row.side === 'out'
+      ? '本账号手动发送'
+      : `${member(sender)}${time ? ' · ' + time : ''}${tag ? ' · ' + tag : ''}`
+  const line = { key, who, text: incoming(row, member) }
+  return {
+    row,
+    key,
+    line,
+    direct: mention === 'me' || !!(row.quote && row.quote !== 'unavailable' && row.quote.side === 'out'),
+  }
+}
+
+function selectGroupTarget(b: Batch, entry: GroupEntry) {
+  const { row, key, line } = entry
+  b.anchor = row.id
+  b.input = JSON.stringify({ 发言人: line.who, 内容: line.text })
+  b.target = {
+    sender: row.group!.sender,
+    signature: groupSignature(row),
+    knownOutgoing: b.group!.knownOutgoing,
+  }
+  b.media = row.media ? [{ ref: row.media, key }] : []
+  const quote = quoteKey(row)
+  b.quotes = quote ? [quote] : []
 }
 
 export class Roam {
@@ -129,6 +181,7 @@ export class Roam {
       revision: s.revision,
       settings: s.settings,
       friends: s.friends,
+      groups: s.groups.map(({ muted: _muted, ...group }) => group),
       stats: this.today(),
       checked: this.checked,
       logs: this.logs,
@@ -184,7 +237,13 @@ export class Roam {
     this.loadingSince.delete(id)
     const attempts = this.retrying.get(id)?.attempts ?? 0
     this.retrying.set(id, { at: this.clock() + retryDelay(attempts), attempts: attempts + 1 })
-    if (!attempts) this.log(detail + '，仅暂停这位好友并自动复查。可在「指定好友」查看。')
+    if (!attempts)
+      this.log(
+        detail +
+          (isGroup(id)
+            ? '，仅暂停该群并自动复查。可在「指定群聊」查看。'
+            : '，仅暂停这位好友并自动复查。可在「指定好友」查看。'),
+      )
   }
   // Releasing runtime resources (including DSH shutdown) must not change either saved switch.
   private cancelWork() {
@@ -201,7 +260,7 @@ export class Roam {
     this.preview = undefined
   }
   private allowed(id: string) {
-    const f = this.state.friends.find((f) => f.id === id)
+    const f = this.targets().find((f) => f.id === id)
     return (
       this.phase === 'running' &&
       this.state.autoReply &&
@@ -337,8 +396,11 @@ export class Roam {
       await this.save()
     })
   }
-  private hasEnabledFriend() {
-    return this.state.friends.some((f) => f.enabled)
+  private targets() {
+    return [...this.state.friends, ...this.state.groups]
+  }
+  private hasTarget() {
+    return this.targets().some((f) => f.enabled)
   }
   private waitForWindowLogin() {
     this.loginSeen = false
@@ -417,9 +479,9 @@ export class Roam {
       if (epoch !== this.epoch) return
     }
     this.checked = this.clock()
-    if (this.state.autoReply && !this.hasEnabledFriend()) {
+    if (this.state.autoReply && !this.hasTarget()) {
       this.active = false
-      this.status('ready', '自动回复已开启，正在等待添加可回复的好友。')
+      this.status('ready', '自动回复已开启，正在等待添加可回复的好友或群聊。')
       return
     }
     if (this.state.autoReply && !this.active) {
@@ -436,7 +498,7 @@ export class Roam {
       this.active = this.state.autoReply
     }
     if (this.active && this.state.autoReply) {
-      this.status('running', '自动回复已启用，仅处理指定好友。')
+      this.status('running', '自动回复已启用，仅处理指定好友和群聊。')
     } else this.status('ready', '后台已连接，AI 回复已暂停。开启后只处理新消息。')
   }
   private waitForModel(error: unknown) {
@@ -478,8 +540,8 @@ export class Roam {
       this.connected &&
       !!this.state.account &&
       (this.phase === 'ready' || (this.phase === 'running' && this.active))
-    if (!available()) throw new Notice('请先在专用浏览器中登录并连接后台，再选择好友。')
-    if (this.state.revision !== revision) throw new Notice('运行状态已变化，请重新选择好友。')
+    if (!available()) throw new Notice('请先在专用浏览器中登录并连接后台，再选择好友或群聊。')
+    if (this.state.revision !== revision) throw new Notice('运行状态已变化，请重新选择好友或群聊。')
     return () => this.epoch === epoch && this.state.revision === revision && available()
   }
   async mutuals(revision: number) {
@@ -487,6 +549,32 @@ export class Roam {
     const list = await this.browser.mutuals(this.state.account, valid)
     if (!valid()) throw new Notice('运行状态已变化，请重新读取好友。')
     return list
+  }
+  async groups(revision: number) {
+    const valid = this.friendAccess(revision)
+    const list = await this.browser.groups(this.state.account, valid)
+    if (!valid()) throw new Notice('运行状态已变化，请重新读取群聊。')
+    return list
+  }
+  async addGroups(ids: string[], revision: number) {
+    const valid = this.friendAccess(revision)
+    if (!ids.length || new Set(ids).size !== ids.length || ids.some((id) => !isGroup(id)))
+      throw new Notice('请重新选择群聊。')
+    const list = await this.groups(revision)
+    const additions = ids.map((id) => {
+      const choice = list.items.find((g) => g.id === id)
+      if (!choice) throw new Notice('未能核对全部所选群聊，已取消添加。请刷新列表。')
+      return { ...choice, enabled: true, until: 0 }
+    })
+    return this.queue(async () => {
+      if (!valid()) throw new Notice('运行状态已变化，已取消添加。')
+      await this.identify(true)
+      if (!valid()) throw new Notice('账号或运行状态已变化，已取消添加。')
+      if (this.state.groups.some((g) => ids.includes(g.id))) throw new Notice('所选群聊已添加，请刷新列表。')
+      this.state.groups.push(...additions)
+      await this.save()
+      if (valid() && !this.active && this.state.autoReply) await this.identify(true)
+    })
   }
   async addFriends(ids: string[], revision: number) {
     const valid = this.friendAccess(revision)
@@ -524,8 +612,8 @@ export class Roam {
     })
   }
   async friend(id: string, action: 'resume' | 'forget' | 'remove' | 'resolve' | 'resolveResume') {
-    const f = this.state.friends.find((f) => f.id === id)
-    if (!f) throw new Notice('好友不存在。')
+    const f = this.targets().find((f) => f.id === id)
+    if (!f) throw new Notice(isGroup(id) ? '群聊不存在。' : '好友不存在。')
     if (this.submitting === id && action !== 'forget') throw new Notice('正在发送，请稍后再操作。')
     if (action === 'resume' && (!f.enabled || !f.until || this.state.pending[id]))
       throw new Notice('仅可提前结束本人接管。')
@@ -551,12 +639,13 @@ export class Roam {
     }
     if (action === 'remove') {
       delete this.state.pending[id]
-      this.state.friends = this.state.friends.filter((v) => v.id !== id)
+      if (isGroup(id)) this.state.groups = this.state.groups.filter((g) => g.id !== id)
+      else this.state.friends = this.state.friends.filter((v) => v.id !== id)
     }
     if (action === 'resume') f.until = 0
-    if (this.active && !this.hasEnabledFriend() && this.phase === 'running') {
+    if (this.active && !this.hasTarget() && this.phase === 'running') {
       this.cancelWork()
-      this.status('ready', '自动回复已开启，正在等待添加可回复的好友。')
+      this.status('ready', '自动回复已开启，正在等待添加可回复的好友或群聊。')
     }
     await this.save()
     await this.queue(() => this.browser.release(id))
@@ -606,9 +695,130 @@ export class Roam {
     f.until = 0
     this.log('好友要求停止自动回复，已停用。')
   }
-  private async observe(f: Contact, rows: Bubble[]) {
+  private finishBatch(id: string, b: Batch) {
+    const position = this.state.positions[id]
+    if (!position) return
+    const remaining = b.group ? position.unanswered?.filter((key) => !b.keys.includes(key)) : undefined
+    if (remaining?.length) position.unanswered = remaining
+    else delete position.unanswered
+  }
+  private async observeGroup(f: Contact, rows: Bubble[], confirmed?: MemoryLine) {
+    const { id } = f
+    const { account, positions } = this.state
+    const now = this.clock()
+    const previous = positions[id]
+    const key = (r: Bubble) => digest(account, id, r.id)
+    const last = rows.length ? key(rows.at(-1)!) : 'empty'
+    const sequence = rows.at(-1)?.group?.sequence
+    if (previous?.sequence && (!sequence || BigInt(sequence) < BigInt(previous.sequence))) return
+    const resuming = !this.listening.has(id)
+    this.listening.add(id)
+    if (!previous) {
+      positions[id] = { last, at: now, sequence, catchUp: true }
+      return this.save()
+    }
+    const index = rows.findLastIndex((r) => key(r) === previous.last)
+    const seen = new Set(this.state.seen)
+    const group = this.state.groups.find((g) => g.id === id)!
+    const muted = new Set(group.muted)
+    const duration = this.state.settings.takeover * minute
+    const recheck = f.until > 0
+    const fresh = rows.filter((r, i) => {
+      if (!r.group || r.ignored || seen.has(key(r))) return false
+      if (previous.sequence) return BigInt(r.group.sequence) > BigInt(previous.sequence)
+      return previous.last === 'empty' || (index >= 0 ? i > index : !!r.time && r.time >= previous.at)
+    })
+    const manual = fresh.findLast(possibleOutgoing)
+    if (manual || recheck) {
+      f.until = manual ? Math.min(manual.time || now, now) + duration : 0
+      if (f.until <= now) f.until = 0
+      this.log(f.until ? '检测到本人发言，已暂停该群的自动回复。' : '本人接管已结束，该群已恢复自动回复。')
+    }
+    const historyOnly = recheck || !!manual || !previous.catchUp
+    if (historyOnly) this.cancel(id)
+    const pending = new Set(historyOnly ? [] : previous.unanswered)
+    const additions: MemoryLine[] = []
+    const available: GroupEntry[] = []
+    const newRows = new Set(fresh)
+    const from = (r: Bubble) => digest(account, id, r.group!.sender)
+    for (const row of rows) {
+      if (!row.group || row.ignored || row.side === 'unknown') continue
+      const hash = key(row)
+      const recent = newRows.has(row)
+      // Append the echo at its position in the same verified snapshot as any
+      // interjections, even if the receipt arrived after a reconnect.
+      if (confirmed?.key === hash) {
+        additions.push(confirmed)
+        continue
+      }
+      if (!recent && !pending.has(hash)) continue
+      const entry = groupLine(account, id, row, hash)
+      const forOthers = !entry.direct && (row.group.mention === 'other' || !!row.quote)
+      if (recent && row.side === 'in' && !forOthers && optOut.test(row.text)) {
+        muted.add(from(row))
+        this.log('群成员要求停止自动回复，已停止回应该成员。')
+      }
+      if (muted.has(from(row)) || (!row.text && !row.media) || row.text.length > 1500 || sensitive(row.text))
+        continue
+      if (recent) additions.push(entry.line)
+      if (historyOnly || row.side !== 'in') continue
+      if (recent) this.today().received++
+      if (forOthers) continue
+      if (!entry.direct && !resuming && row.time && now - row.time > 5 * minute) continue
+      available.push(entry)
+    }
+    this.memory.append(account, id, additions)
+    this.markSeen(fresh.map(key))
+    // Each unresolved message stays independently addressable after a restart.
+    // A group member's interjection must never overwrite another member's mention.
+    const entries = available.filter((e) => !muted.has(from(e.row)))
+    const keys = entries.map((e) => e.key)
+    const direct = entries.find((e) => e.direct)
+    const active = this.batches.get(id)
+    const unchanged = active?.group?.candidates.every((c) =>
+      entries.some((e) => e.key === c.key && groupSignature(e.row) === groupSignature(c.row)),
+    )
+    const keep =
+      unchanged &&
+      active?.group &&
+      (active.group.direct || (!direct && (active.controller || keys.length === active.keys.length)))
+    if (!keep && active) this.cancel(id)
+    if (!keep && entries.length) {
+      const started = active?.started ?? now
+      const candidates = direct ? [direct] : entries
+      const knownOutgoing = rows.filter((r) => r.side === 'out' && seen.has(key(r))).map((r) => r.id)
+      const b: Batch = {
+        firstKey: candidates[0]!.key,
+        keys: candidates.map((e) => e.key),
+        started,
+        due: direct ? now : started + 6000,
+        anchor: '',
+        input: '',
+        media: [],
+        quotes: [],
+        group: { direct: !!direct, candidates, knownOutgoing },
+      }
+      if (direct) selectGroupTarget(b, direct)
+      this.batches.set(id, b)
+    }
+    if (
+      !confirmed &&
+      !resuming &&
+      !recheck &&
+      previous.last === last &&
+      previous.catchUp &&
+      keys.length === (previous.unanswered?.length ?? 0) &&
+      !fresh.length
+    )
+      return
+    if (muted.size) group.muted = [...muted]
+    positions[id] = { last, at: now, sequence, catchUp: true, ...(keys.length && { unanswered: keys }) }
+    await this.save()
+  }
+  private async observe(f: Contact, rows: Bubble[], confirmed?: MemoryLine) {
     const { id } = f
     if (!this.allowed(id)) return
+    if (isGroup(id)) return this.observeGroup(f, rows, confirmed)
     const now = this.clock()
     const key = (r: Bubble) => digest(this.state.account, id, r.id)
     const last = rows.length ? key(rows.at(-1)!) : 'empty'
@@ -837,6 +1047,27 @@ export class Roam {
       if (valid()) this.today()[metric] += n
     }
     const generate = async () => {
+      if (b.group && !b.group.direct) {
+        // Only numbered, eligible entries can be selected. No media is opened in this pass.
+        const candidates = b.group.candidates
+        const choice = await replyWithMemory(
+          this.models,
+          this.memory,
+          this.state.account,
+          id,
+          { firstKey: b.firstKey, input: '', mode: 'select', candidates: candidates.map((c) => c.line) },
+          s,
+          ctrl.signal,
+          usage,
+        )
+        if (!valid() || !this.allowed(id)) return
+        const chosen =
+          choice.action === 'select' && Number.isSafeInteger(choice.target)
+            ? candidates[choice.target - 1]
+            : undefined
+        if (!chosen) return { action: 'skip' as const }
+        selectGroupTarget(b, chosen)
+      }
       let visuals = b.media.length ? await this.visuals(id, b, ctrl.signal) : []
       if (!valid() || !this.allowed(id)) return
       // Treat direct transcripts like incoming text. A quoted voice is only
@@ -853,16 +1084,23 @@ export class Roam {
           this.memory,
           this.state.account,
           id,
-          { ...b, visuals },
+          { ...b, visuals, mode: b.group ? (b.group.direct ? 'direct' : 'participate') : undefined },
           s,
           ctrl.signal,
           usage,
         )
-      if (!visuals.length) return reply()
+      const respond = async () => {
+        const result = await reply()
+        if (!b.group?.direct || result.action !== 'skip') return result
+        ctrl.signal.throwIfAborted()
+        const retry = await reply()
+        return retry.action === 'skip' ? { action: 'reply' as const, text: '嗯？能再说具体点吗？' } : retry
+      }
+      if (!visuals.length) return respond()
       // Retry generation only, dropping the rejected modality before trying text.
       while (true) {
         try {
-          return await reply()
+          return await respond()
         } catch (e) {
           if (!valid() || !this.allowed(id)) return
           if (!(e instanceof MediaFailure || e instanceof ContextOverflow)) throw e
@@ -872,7 +1110,27 @@ export class Roam {
             this.log('未生成可用的媒体回复，改用简短提示。')
             return { action: 'reply' as const, text }
           }
-          this.log('本轮画面未能交给模型，改用文字接话。')
+          const reason =
+            e instanceof ContextOverflow
+              ? '上下文容量不足'
+              : e instanceof MediaFailure
+                ? {
+                    'image-model-unsupported': '模型不支持图片输入',
+                    'attachments-unavailable': 'DSH 附件服务不可用',
+                    'attachments-rejected':
+                      'DSH 附件服务拒绝或未能保存画面' +
+                      (e.diagnostic?.code ? '（' + e.diagnostic.code + '）' : ''),
+                    'image-request-failed':
+                      '包含画面的模型请求失败' + (e.diagnostic?.code ? '（' + e.diagnostic.code + '）' : ''),
+                  }[e.diagnostic?.kind ?? 'image-request-failed']
+                : '图片输入失败'
+          const count = visuals.reduce((n, part) => n + part.frames.length, 0)
+          this.log(
+            (count ? '已提取 ' + count + ' 帧，' : '本轮画面') +
+              '未能交给模型（' +
+              reason +
+              '），改用文字接话。',
+          )
           visuals = visuals.map(withoutFrames)
         }
       }
@@ -885,9 +1143,14 @@ export class Roam {
             // Persist an intentional skip together with usage. A reload must not
             // mistake the model's decision for an interrupted generation.
             if (!result || result.action !== 'reply' || sensitive(result.text)) {
-              if (result?.action === 'optOut') this.optOut(this.state.friends.find((f) => f.id === id)!)
-              else this.logNoReply(result?.action === 'human' ? restrictedAction(s.role) : 'skip')
-              delete this.state.positions[id]?.unanswered
+              if (result?.action === 'optOut') {
+                if (b.target) {
+                  const group = this.state.groups.find((g) => g.id === id)!
+                  group.muted = [...(group.muted ?? []), digest(this.state.account, id, b.target.sender)]
+                  this.log('群成员要求停止自动回复，已停止回应该成员。')
+                } else this.optOut(this.targets().find((f) => f.id === id)!)
+              } else this.logNoReply(result?.action === 'human' ? restrictedAction(s.role) : 'skip')
+              this.finishBatch(id, b)
               await this.save()
               return
             }
@@ -915,7 +1178,7 @@ export class Roam {
           else {
             this.batches.delete(id)
             this.retrying.delete(id)
-            delete this.state.positions[id]?.unanswered
+            this.finishBatch(id, b)
             this.log(e.message)
           }
           void this.save().catch(() => {})
@@ -926,10 +1189,11 @@ export class Roam {
   }
   private async deliver(
     id: string,
-    { anchor, media, quotes }: Batch,
+    batch: Batch,
     { text: body, records }: Extract<Generated, { action: 'reply' }>,
     current: () => boolean,
   ) {
+    const { anchor, media, quotes, target } = batch
     const s = this.state
     for (const { index, label, sources, detail } of records ?? [])
       this.log('本轮模型输入（第 ' + index + ' 项，' + label + '）为' + sources + '。' + (detail ?? ''))
@@ -937,7 +1201,7 @@ export class Roam {
       current() &&
       s.autoReply &&
       this.active &&
-      s.friends.some((f) => f.id === id && f.enabled && f.until <= this.clock())
+      this.targets().some((f) => f.id === id && f.enabled && f.until <= this.clock())
     try {
       await this.models.check(s.settings)
     } catch (error) {
@@ -951,7 +1215,7 @@ export class Roam {
     const prefix = s.disclosed.includes(id) ? '' : firstReplyPrefix(s.settings)
     body = replyText(body)
     if (!body || sensitive(body)) {
-      delete s.positions[id]?.unanswered
+      this.finishBatch(id, batch)
       this.logNoReply('skip')
       await this.save()
       return
@@ -963,6 +1227,7 @@ export class Roam {
       at: this.clock(),
       prefixed: !!prefix,
     })
+    const reserved = s.positions[id]?.unanswered
     const prepare = async () => {
       if (!valid()) return
       this.late.delete(id)
@@ -970,7 +1235,7 @@ export class Roam {
       s.pending[id] = record()
       const position = s.positions[id]
       const unanswered = position?.unanswered
-      if (position) delete position.unanswered
+      this.finishBatch(id, batch)
       try {
         await this.save()
       } catch (e) {
@@ -980,7 +1245,7 @@ export class Roam {
       }
     }
     try {
-      let ok: string | false
+      let ok: string | GroupReceipt | false
       try {
         ok = await this.browser.send(
           id,
@@ -991,11 +1256,12 @@ export class Roam {
           prepare,
           media.map(({ ref }) => ref),
           quotes,
+          target,
         )
       } catch (e) {
         if (e instanceof SendUnconfirmed || (s.pending[id] && !(e instanceof Notice))) {
           s.pending[id] ??= record()
-          delete s.positions[id]?.unanswered
+          this.finishBatch(id, batch)
           this.submitting = undefined
           const detail = e instanceof SendUnconfirmed ? e.message : '提交后未能确认发送结果'
           this.log(detail + '。将自动复查原会话，不会重发。')
@@ -1004,7 +1270,7 @@ export class Roam {
         delete s.pending[id]
         if (!valid()) return
         const position = s.positions[id]
-        if (position) position.unanswered = this.batches.get(id)?.keys
+        if (position) position.unanswered = reserved
         if (e instanceof LoginRequired) return await this.awaitLogin(e.kind)
         if (e instanceof AccountUnavailable) throw e
         if (
@@ -1019,22 +1285,36 @@ export class Roam {
         throw new Notice('发送前核对失败，本轮未发送。' + e.message)
       }
       delete s.pending[id]
-      if (current()) delete s.positions[id]?.unanswered
+      if (current()) {
+        if (!ok && target && s.positions[id]) s.positions[id].unanswered = reserved
+        else this.finishBatch(id, batch)
+      }
       if (ok) {
-        const key = digest(s.account, id, ok)
+        const key = digest(s.account, id, typeof ok === 'string' ? ok : ok.id)
         this.markSeen([key])
         if (prefix) s.disclosed.push(id)
         this.today().sent++
         this.log('已在原会话确认回复。')
         if (current()) {
-          this.memory.append(s.account, id, [{ key, who: '我', text: body }])
+          const line: MemoryLine = { key, who: '我', text: sentText(s.account, id, body, target?.sender) }
+          if (typeof ok === 'string') this.memory.append(s.account, id, [line])
+          else {
+            this.batches.delete(id)
+            this.retrying.delete(id)
+            await this.observeGroup(
+              s.groups.find((g) => g.id === id)!,
+              ok.messages,
+              line,
+            )
+          }
           for (const note of records ?? []) {
             const original = media[note.index - 1]
             if (original && !original.ref.quoted && original.ref.kind === note.kind)
               this.memory.describeVisual(s.account, id, original.key, note)
           }
         }
-      } else this.log('会话或状态发生变化，已取消旧回复。')
+      } else if (target && valid()) this.retryFriend(id, '群聊原消息或会话状态变化，本轮未发送')
+      else this.log('会话或状态发生变化，已取消旧回复。')
     } finally {
       this.submitting = undefined
       await this.save()
@@ -1049,7 +1329,17 @@ export class Roam {
     const legacy = typeof pending === 'string'
     const anchor = legacy ? pending : pending.anchor
     const index = rows.findIndex((r) => r.side === 'in' && digest(id, r.id) === anchor)
-    const outgoing = index < 0 ? [] : rows.slice(index + 1).filter(possibleOutgoing)
+    const outgoing =
+      index < 0
+        ? []
+        : rows
+            .slice(index + 1)
+            .filter(
+              (r) =>
+                possibleOutgoing(r) &&
+                (!isGroup(id) ||
+                  (r.quote && r.quote !== 'unavailable' && r.quote.original === rows[index]!.id)),
+            )
     const age = legacy ? Infinity : this.clock() - pending.at
     // After the hold expires keep just the last fingerprint in memory, until
     // the next send or outgoing bubble. A slow echo needn't trigger takeover.
@@ -1061,6 +1351,7 @@ export class Roam {
       if (!outgoing.length) return true
       this.late.delete(id)
     }
+    let confirmed: MemoryLine | undefined
     const sent = outgoing[0]
     if (
       !legacy &&
@@ -1077,7 +1368,9 @@ export class Roam {
             pending.prefixed && sent.text.startsWith(assistantLabel)
               ? sent.text.slice(assistantLabel.length)
               : sent.text
-          this.memory.append(s.account, id, [{ key, who: '我', text }])
+          if (isGroup(id))
+            confirmed = { key, who: '我', text: sentText(s.account, id, text, rows[index]?.group?.sender) }
+          else this.memory.append(s.account, id, [{ key, who: '我', text }])
         }
         this.markSeen([key])
         if (pending.prefixed && !s.disclosed.includes(id)) s.disclosed.push(id)
@@ -1090,13 +1383,15 @@ export class Roam {
       if (!legacy && index >= 0 && !outgoing.length && age < 2 * minute) this.late.set(id, pending)
       // Never count an ambiguous send as successful. Unknown outgoing messages
       // still go through normal manual-takeover checks in observe().
-      if (legacy || index < 0) {
+      if ((legacy || index < 0) && !isGroup(id)) {
         this.listening.delete(id)
         this.historyOnly(id)
       }
       this.log('原会话已核对，未确认的回复不重发，仅继续处理新消息。')
     }
     delete s.pending[id]
+    // Persist the group receipt together with the cursor and its remaining tasks.
+    if (confirmed) return confirmed
     await this.save()
     return true
   }
@@ -1162,7 +1457,7 @@ export class Roam {
           if (!session) return await this.awaitLogin('login')
           if (this.phase === 'ready') {
             this.retries = 0
-            if (this.state.autoReply && this.hasEnabledFriend() && this.clock() - this.checked >= 30000)
+            if (this.state.autoReply && this.hasTarget() && this.clock() - this.checked >= 30000)
               await this.identify(true)
             return
           }
@@ -1182,8 +1477,9 @@ export class Roam {
             if (epoch !== this.epoch) return
             await this.identify(true)
           }
-          for (const f of this.state.friends) {
+          for (const f of this.targets()) {
             if (epoch !== this.epoch) return
+            const group = isGroup(f.id)
             const pending = this.state.pending[f.id]
             const retry = this.retrying.get(f.id)
             if (retry && this.clock() < retry.at) continue
@@ -1202,9 +1498,12 @@ export class Roam {
               if (epoch !== this.epoch) return
               if (e instanceof LoginRequired) return await this.awaitLogin(e.kind)
               if (e instanceof AccountUnavailable || !this.browser.alive()) throw e
-              if (!this.state.friends.includes(f)) continue
+              if (!this.targets().includes(f)) continue
               if (!(e instanceof ChatLoading || e instanceof DraftPresent)) {
-                this.retryFriend(f.id, e instanceof FriendUnavailable ? e.message : '单聊页面读取失败')
+                this.retryFriend(
+                  f.id,
+                  e instanceof FriendUnavailable ? e.message : group ? '群聊页面读取失败' : '单聊页面读取失败',
+                )
                 if (!(e instanceof FriendUnavailable) || retry) await this.browser.reopenIfEmpty(f.id)
                 continue
               }
@@ -1217,7 +1516,9 @@ export class Roam {
                 this.loadingSince.set(f.id, since)
                 if (this.clock() - since >= 30000 && (await this.browser.reopenIfEmpty(f.id))) {
                   this.loadingSince.delete(f.id)
-                  this.log('单聊加载超时，正在重新打开这位好友的会话。')
+                  this.log(
+                    group ? '群聊加载超时，正在重新打开该群。' : '单聊加载超时，正在重新打开这位好友的会话。',
+                  )
                 }
               }
               // Retry this same page on the next poll. Do not move the cursor,
@@ -1229,8 +1530,13 @@ export class Roam {
                 this.waiting.set(f.id, kind)
                 this.log(
                   e instanceof DraftPresent
-                    ? '单聊有未发送的草稿，请先处理。仅暂停这位好友。'
-                    : e.message + '，正在自动重试。可在「指定好友」查看。',
+                    ? group
+                      ? '群聊有未发送的草稿，请先处理。仅暂停该群。'
+                      : '单聊有未发送的草稿，请先处理。仅暂停这位好友。'
+                    : e.message +
+                        (group
+                          ? '，正在自动重试。可在「指定群聊」查看。'
+                          : '，正在自动重试。可在「指定好友」查看。'),
                 )
               }
               // A stale local sending placeholder can outlive the server request.
@@ -1247,12 +1553,14 @@ export class Roam {
               continue
             }
             if (epoch !== this.epoch) return
-            if (pending !== this.state.pending[f.id] || !this.state.friends.includes(f)) continue
-            if ((pending || this.late.has(f.id)) && !(await this.reconcile(f.id, rows))) continue
+            if (pending !== this.state.pending[f.id] || !this.targets().includes(f)) continue
+            const receipt = pending || this.late.has(f.id) ? await this.reconcile(f.id, rows) : true
+            if (!receipt) continue
             if (epoch !== this.epoch || !this.allowed(f.id)) continue
             this.loadingSince.delete(f.id)
-            if (this.waiting.delete(f.id) || retry?.at) this.log('单聊已核对，已恢复监听。')
-            await this.observe(f, rows)
+            if (this.waiting.delete(f.id) || retry?.at)
+              this.log(group ? '群聊已核对，已恢复监听。' : '单聊已核对，已恢复监听。')
+            await this.observe(f, rows, receipt === true ? undefined : receipt)
             if (epoch !== this.epoch) return
             const b = this.batches.get(f.id)
             if (retry && retry === this.retrying.get(f.id)) {
@@ -1261,9 +1569,9 @@ export class Roam {
             }
             if (b && !b.controller && b.due <= this.clock() && this.allowed(f.id)) this.generate(f.id, b)
           }
-          if (this.active && !this.hasEnabledFriend()) {
+          if (this.active && !this.hasTarget()) {
             this.cancelWork()
-            this.status('ready', '自动回复已开启，正在等待添加可回复的好友。')
+            this.status('ready', '自动回复已开启，正在等待添加可回复的好友或群聊。')
             await this.browser.release()
           }
           if (epoch === this.epoch) this.retries = 0

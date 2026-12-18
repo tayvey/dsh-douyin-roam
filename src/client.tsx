@@ -7,6 +7,7 @@ import { UpdateHeader } from './client/UpdateHeader.js'
 import { createUpdates, type PluginManager, type Updates } from './client/updates.js'
 import {
   name,
+  isGroup,
   route,
   defaults,
   maxAiNameLength,
@@ -46,7 +47,7 @@ const css = `
 .dy-roam h2,.dy-roam h3,.dy-roam p{margin:0}
 .dy-roam h2{font-size:19px;font-weight:600}.dy-roam h3{font-size:14px;font-weight:600}
 .dy-roam .bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.dy-roam .grow{flex:1 1 auto;min-width:0}
+.dy-roam .grow{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .dy-roam .box{margin:16px 0;border:1px solid var(--line);border-radius:14px;padding:18px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 .dy-roam .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:12px}
 .dy-roam .rules{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -291,14 +292,23 @@ export function Panel({ updates }: { updates: Updates }) {
     setNotice(undefined)
     setTab(next)
   }
-  const hasReplyTarget = v.friends.some((f) => f.enabled)
-  const pendingCount = v.uncertain.filter(
+  const group = tab === 'groups'
+  const groups = v.groups ?? []
+  const contacts = group ? groups : v.friends
+  const hasReplyTarget = [...v.friends, ...groups].some((f) => f.enabled)
+  const pendingChats = v.uncertain.filter(
     (id) => !v.withDraft?.includes(id) && !v.waiting?.includes(id) && !v.retrying?.includes(id),
-  ).length
+  )
   const goTo = (target: Tab, label: string) => (
     <button type="button" className="jump" onClick={() => selectTab(target)}>
       {label}
     </button>
+  )
+  const links = (ids: string[]) => (
+    <>
+      {ids.some((id) => !isGroup(id)) && goTo('friends', '查看指定好友')}{' '}
+      {ids.some(isGroup) && goTo('groups', '查看指定群聊')}
+    </>
   )
   const connectionHint = (
     <>
@@ -354,11 +364,11 @@ export function Panel({ updates }: { updates: Updates }) {
                       <>
                         {forget.friend
                           ? `将清空与「${forget.friend.name}」（尾号 ${forget.friend.id.slice(-6)}）的本机记忆`
-                          : '将清空当前账号的全部本机记忆，包括已移除的好友'}
+                          : '将清空当前账号的全部本机记忆，包括已移除的好友和群聊'}
                         ，并取消相应的待发回复。此操作无法撤销，不影响抖音聊天记录，也不会删除 DSH 附件。
                       </>
                     ) : (
-                      '将关闭专用浏览器，清除本机登录、插件好友名单和账号设置。保留本机聊天记忆和浏览器选择。此操作无法撤销，不影响其他设备。'
+                      '将关闭专用浏览器，清除本机登录、好友名单、群聊名单和账号设置。保留本机聊天记忆和浏览器选择。此操作无法撤销，不影响其他设备。'
                     )}
                   </span>
                   <div className="bar">
@@ -370,8 +380,13 @@ export function Panel({ updates }: { updates: Updates }) {
                         const { friend, revision } = forget
                         return friend
                           ? run(
-                              { op: 'friend', id: friend.id, action: 'forget', revision },
-                              '已清空这位好友的本机记忆',
+                              {
+                                op: isGroup(friend.id) ? 'group' : 'friend',
+                                id: friend.id,
+                                action: 'forget',
+                                revision,
+                              },
+                              isGroup(friend.id) ? '已清空这个群的本机记忆' : '已清空这位好友的本机记忆',
                             )
                           : run({ op: 'forgetAll', revision }, '已清空当前账号的全部本机记忆')
                       }}
@@ -584,7 +599,7 @@ export function Panel({ updates }: { updates: Updates }) {
                       disabled={busy}
                       onChange={(e) => update('markFirstReply', e.target.checked)}
                     />
-                    <span>首次回复每位好友时，在开头加上「{assistantLabel}」</span>
+                    <span>首次回复每位好友或每个群时，在开头加上「{assistantLabel}」</span>
                   </label>
                 </>
               ) : (
@@ -620,11 +635,14 @@ export function Panel({ updates }: { updates: Updates }) {
               {answer && <div className="bubble">{answer}</div>}
             </div>
           )}
-          {tab === 'friends' && (
+          {(tab === 'friends' || group) && (
             <div className="box">
               <div className="bar">
                 <h3 className="grow">
-                  指定好友 <small>{v.friends.length} 人</small>
+                  {group ? '指定群聊' : '指定好友'}{' '}
+                  <small>
+                    {contacts.length} {group ? '个群' : '人'}
+                  </small>
                 </h3>
                 {v.account && (
                   <button disabled={busy} onClick={() => setNotice({ kind: 'forget', revision: v.revision })}>
@@ -633,31 +651,51 @@ export function Panel({ updates }: { updates: Updates }) {
                 )}
               </div>
               <p className="muted">
-                {v.autoReply
-                  ? '自动回复已开启。新好友的单聊核对完成后，AI 只回复之后收到的新消息。'
-                  : '打开「自动回复」后，AI 会回复名单中好友的新私信。'}
-                移除好友会保留本机记忆，重新添加后可接着聊。
+                {group ? (
+                  <>
+                    仅处理名单内的新群消息。有人 @ 你或引用你的消息时，AI 会优先引用原消息回复。其他消息等待约 6
+                    秒，由 AI
+                    选择一条接话或保持沉默。群友之间的对话也会作为上下文交给所选模型。即使没有接话，判断是否参与也会消耗模型额度。移除群聊会保留本机记忆。
+                  </>
+                ) : (
+                  <>
+                    {v.autoReply
+                      ? '自动回复已开启。新好友的单聊核对完成后，AI 只回复之后收到的新消息。'
+                      : '打开「自动回复」后，AI 会回复名单中好友的新私信。'}
+                    移除好友会保留本机记忆，重新添加后可接着聊。
+                  </>
+                )}
               </p>
               {ready || running ? (
                 <FriendPicker
-                  key={v.account + ':' + v.revision}
-                  friends={v.friends}
+                  key={tab + ':' + v.account + ':' + v.revision}
+                  group={group}
+                  friends={contacts}
                   busy={busy}
                   revision={v.revision}
-                  load={() => call<MutualList>({ op: 'mutuals', revision: v.revision })}
+                  load={() => call<MutualList>({ op: group ? 'groups' : 'mutuals', revision: v.revision })}
                   run={run}
                 />
               ) : (
                 <p className="guide">{connectionHint}</p>
               )}
-              {v.friends.map((f) => {
-                const action = (action: 'resume' | 'remove') => run({ op: 'friend', id: f.id, action })
+              {contacts.map((f) => {
+                const action = (action: 'resume' | 'remove') =>
+                  run(
+                    group
+                      ? { op: 'group', id: f.id, action, revision: v.revision }
+                      : { op: 'friend', id: f.id, action },
+                  )
                 const pending = v.uncertain.includes(f.id)
                 const held = f.enabled && f.until > 0
                 const status = v.retrying?.includes(f.id)
                   ? pending
-                    ? '正在自动恢复单聊，随后核对发送结果，不会重发。'
-                    : '正在自动复查，确认互关和单聊后会检查漏回的消息。'
+                    ? group
+                      ? '正在自动恢复群聊，随后核对发送结果，不会重发。'
+                      : '正在自动恢复单聊，随后核对发送结果，不会重发。'
+                    : group
+                      ? '正在自动复查，核对群聊后会检查漏回的消息。'
+                      : '正在自动复查，确认互关和单聊后会检查漏回的消息。'
                   : v.withDraft?.includes(f.id)
                     ? '输入框有未发送的草稿，请先处理。草稿清空后自动复查。'
                     : pending
@@ -671,12 +709,17 @@ export function Panel({ updates }: { updates: Updates }) {
                             ? '本人接管，' + time(f.until) + ' 复查'
                             : '本人接管，等待复查'
                           : v.waiting?.includes(f.id)
-                            ? '正在等待单聊加载，核对完成前不会回复。'
+                            ? group
+                              ? '正在等待群聊加载，核对完成前不会回复。'
+                              : '正在等待单聊加载，核对完成前不会回复。'
                             : ''
                 return (
                   <div className="bar row" key={f.id}>
                     <div className="grow">
-                      <strong>{f.name}</strong> <small>…{f.id.slice(-6)}</small>
+                      <strong>{f.name}</strong>{' '}
+                      <small>
+                        {f.members ? f.members + ' 人 · ' : ''}…{f.id.slice(-6)}
+                      </small>
                       {status && <p className="muted">{status}</p>}
                     </div>
                     {!pending && held && (
@@ -703,9 +746,9 @@ export function Panel({ updates }: { updates: Updates }) {
               <div className="box">
                 <div className="bar">
                   <div className="grow">
-                    <h3>好友私信</h3>
+                    <h3>好友私信与群聊</h3>
                     <p className="muted">
-                      仅回复指定好友的新私信。支持文字、表情、语音转文字、图片和视频画面。
+                      仅回复指定好友和群聊的新消息。支持文字、表情、语音转文字、图片和视频画面。
                     </p>
                   </div>
                   <button
@@ -723,27 +766,32 @@ export function Panel({ updates }: { updates: Updates }) {
                 </div>
                 {running && !!v.retrying?.length && (
                   <p className="guide" role="status">
-                    有 {v.retrying.length} 位好友正在自动复查，其他会话照常运行。
-                    {goTo('friends', '查看指定好友')}
+                    有 {v.retrying.length}{' '}
+                    {v.retrying.some(isGroup) ? '个会话正在自动复查' : '位好友正在自动复查'}，其他会话照常运行。
+                    {links(v.retrying)}
                   </p>
                 )}
                 {running && !!v.waiting?.length && (
                   <p className="guide" role="status">
-                    有 {v.waiting.length} 位好友的单聊正在加载，核对完成后自动恢复。
-                    {goTo('friends', '查看指定好友')}
+                    有 {v.waiting.length} {v.waiting.some(isGroup) ? '个会话正在加载' : '位好友的单聊正在加载'}
+                    ，核对完成后自动恢复。
+                    {links(v.waiting)}
                   </p>
                 )}
                 {running && !!v.withDraft?.length && (
                   <p className="guide" role="status">
-                    有 {v.withDraft.length} 位好友的输入框里有草稿，处理后自动复查。
-                    {goTo('friends', '查看指定好友')}
+                    有 {v.withDraft.length}{' '}
+                    {v.withDraft.some(isGroup) ? '个会话的输入框里有草稿' : '位好友的输入框里有草稿'}
+                    ，处理后自动复查。
+                    {links(v.withDraft)}
                   </p>
                 )}
-                {!!pendingCount && (
+                {!!pendingChats.length && (
                   <p className="guide" role="status">
-                    有 {pendingCount} 位好友的发送结果待核对，
+                    有 {pendingChats.length}{' '}
+                    {pendingChats.some(isGroup) ? '个会话的发送结果待核对' : '位好友的发送结果待核对'}，
                     {running ? '正在自动复查' : '恢复运行后自动复查'}，不会重发。
-                    {goTo('friends', '查看指定好友')}
+                    {links(pendingChats)}
                   </p>
                 )}
                 {!running &&
@@ -757,7 +805,13 @@ export function Panel({ updates }: { updates: Updates }) {
                   ) : v.autoReply ? (
                     <p className="guide" role="status">
                       {v.note}{' '}
-                      {hasReplyTarget ? goTo('config', '查看运行配置') : goTo('friends', '查看指定好友')}
+                      {hasReplyTarget ? (
+                        goTo('config', '查看运行配置')
+                      ) : (
+                        <>
+                          {goTo('friends', '查看指定好友')} {goTo('groups', '查看指定群聊')}
+                        </>
+                      )}
                     </p>
                   ) : changed ? (
                     <p className="guide">请先保存设置或放弃更改，再开启自动回复。</p>
@@ -765,27 +819,28 @@ export function Panel({ updates }: { updates: Updates }) {
                     <p className="guide">请先选择工作区和模型。 {goTo('config', '前往运行配置')}</p>
                   ) : !hasReplyTarget && !v.uncertain.length ? (
                     <p className="guide">
-                      {v.friends.length ? '暂无可回复的好友，请检查名单。' : '请先添加至少一位互关好友。'}{' '}
-                      {goTo('friends', '前往指定好友')}
+                      {v.friends.length ? '暂无可回复的会话，请检查名单。' : '请先添加互关好友或群聊。'}{' '}
+                      {goTo('friends', '前往指定好友')} {goTo('groups', '前往指定群聊')}
                     </p>
                   ) : null)}
                 <small id={replyHint}>
                   开启后，AI 会直接发送回复。当前账号的开关只由你手动更改。临时中断或重启 DSH
-                  后会自动核对并合并回复漏掉的来信。手动暂停和接管期间的消息不补发。打开会话可能改变已读状态，请遵守平台规则并确保已获授权。
+                  后会自动核对漏掉的消息。私聊会合并回复漏掉的来信，群聊会优先补回点名。手动暂停和接管期间的消息不补发。打开会话可能改变已读状态，请遵守平台规则并确保已获授权。
                 </small>
                 <small id={memoryHint} className="row">
-                  每位好友的聊天记忆相互独立。来信和记忆（含摘要及暂停期间的对话）会发送给所选模型提供方。
+                  每位好友、每个群聊的聊天记忆相互独立。来信和记忆（含摘要及暂停期间的对话）会发送给所选模型提供方。
                   来信中引用的历史文字和媒体也会参与本轮回复。内置表情优先使用名称。识别收藏表情、图片和视频画面需要支持图片输入的模型。动图最多按顺序提取
                   8 帧。DSH
                   会在本机保存并提交表情图、图片预览、动图帧和视频抽帧，视频不含声音。播放可能留下观看记录。
                   模型可读取视频字幕。分享作品优先使用抖音 AI
                   总结，取不到时才尝试抽帧。作品文案、点赞量、评论量、收藏量、分享量和筛选出的弹幕、评论也会交给模型。纯文字模型也会打开作品页。AI
                   总结和观众观点仅供参考。
-                  视频打不开时由模型结合上文接话。确认回复后，实际提供的画面数量、文字来源及有效的动图和视频摘要会记入对应好友的聊天记忆。
-                  语音使用抖音自带的「转文字」，只把转写文字交给模型，不播放或上传音频。好友新发语音的转写会记入聊天记忆。
+                  视频打不开时由模型结合上文接话。确认回复后，实际提供的画面数量、文字来源及有效的动图和视频摘要会记入当前会话的聊天记忆。
+                  语音使用抖音自带的「转文字」，只把转写文字交给模型，不播放或上传音频。新消息的语音转写会记入聊天记忆。
                   转写失败、方言或意思不清时，由所选模型结合上文和设定的语气决定怎么回复。接近上下文上限时，DSH
                   会将早期对话发给摘要模型提供方进行压缩，消耗模型额度。
-                  原文和摘要以明文保存在本机，可在「指定好友」中手动清空。清空记忆不会删除 DSH 附件。
+                  原文和摘要以明文保存在本机，可在「指定好友」或「指定群聊」中手动清空。清空记忆不会删除 DSH
+                  附件。
                 </small>
               </div>
               <div className="box">
@@ -795,7 +850,7 @@ export function Panel({ updates }: { updates: Updates }) {
                   {numeric('takeover', '本人接管（分钟）', 1, 1440)}
                 </div>
                 <small>
-                  检测到本人发言后，只暂停这位好友。到期时复查，若你又发了消息，从最后一次发言重新计时。恢复时只补充上下文，不补发回复。
+                  合并连发仅适用于私聊。检测到本人发言后，只暂停对应的会话。到期时复查，若你又发了消息，从最后一次发言重新计时。恢复时只补充上下文，不补发回复。
                 </small>
               </div>
             </>

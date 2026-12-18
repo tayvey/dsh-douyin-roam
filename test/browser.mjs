@@ -16,6 +16,7 @@ import {
 import { Roam } from '../lib/engine.js'
 import { ChatMemory } from '../lib/memory.js'
 import { initial } from '../lib/state.js'
+import { checkGroupBrowser } from './group-browser.mjs'
 import { checkMedia } from './media-browser.mjs'
 
 const root = await mkdtemp(join(tmpdir(), 'roam-browser-test-'))
@@ -804,6 +805,7 @@ try {
       assert.equal((await modernEditor.innerText()).trim(), '')
     }
   }
+  await checkGroupBrowser(channel, context, me.id, ownerUid, friendUid, profileBase)
   await checkMedia(channel, modern, uid, me.id)
   mutual = false
   await assert.rejects(

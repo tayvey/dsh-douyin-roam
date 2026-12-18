@@ -1397,6 +1397,39 @@ test('media extraction or model failure leaves other conversations and later tex
   assert.equal(h.engine.view().phase, 'running')
   await h.engine.dispose()
 })
+
+test('a rejected video image request explains why captured frames are absent from the text retry', async () => {
+  const h = await harness()
+  h.state.settings.merge = 0
+  h.models.maxImageCount = () => 2
+  h.bridge.media = async () => ({
+    kind: 'video',
+    frames: Array.from({ length: 20 }, (_, i) => Buffer.from('frame-' + i)),
+    video: {
+      source: 'share',
+      duration: 362,
+      sampling: { planned: 20, captured: 20, missed: 0, duplicate: 0, timedOut: false },
+    },
+  })
+  const requests = []
+  h.models.reply = async (_, __, ___, ____, _____, options) => {
+    requests.push(options.visuals[0].frames.length)
+    if (options.visuals.some((part) => part.frames.length))
+      throw new MediaFailure('request failed', { kind: 'image-request-failed', code: 'BAD_REQUEST' })
+    return { action: 'reply', text: '这段我这里没看到画面' }
+  }
+  h.rows[a].push(mediaMessage('clip', 'share'))
+  await h.tick()
+  assert.deepEqual(requests, [2, 0])
+  assert.equal(h.sends.length, 1)
+  const logs = h.engine
+    .view()
+    .logs.map((log) => log.message)
+    .join('\n')
+  assert.match(logs, /已提取 20 帧，未能交给模型（包含画面的模型请求失败（BAD_REQUEST）），改用文字接话/)
+  assert.match(logs, /无画面.*取得 20 帧，抽到的画面未能交给模型/)
+  await h.engine.dispose()
+})
 test('unavailable media gets one conversational reply using the persona, previous turns and available text', async () => {
   const memory = new ChatMemory(':memory:')
   const h = await harness(undefined, undefined, undefined, undefined, memory)

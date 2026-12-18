@@ -41,8 +41,9 @@ export const defaults: Settings = {
   merge: 4,
   takeover: 30,
 }
-export type Contact = { id: string; name: string; enabled: boolean; until: number }
-export type Choice = { id: string; name: string }
+export type Contact = Choice & { enabled: boolean; until: number }
+export type Choice = { id: string; name: string; members?: number }
+export const isGroup = (id: string) => id.startsWith('group:')
 export type MutualList = { items: Choice[]; partial: boolean }
 export const maxFriendSelection = 50
 export type Catalog = {
@@ -85,6 +86,7 @@ export type View = {
   revision: number
   settings: Settings
   friends: Contact[]
+  groups: Contact[]
   stats: Stats
   logs: { at: number; message: string }[]
   checked: number
