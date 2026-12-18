@@ -2,7 +2,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import type { Locator, Page } from 'playwright-core'
 import { sharePage, videoText, watchAudience, type Audience, type TimedText } from './audience.js'
 import type { MediaRef } from './media.js'
-import { readSharePanel, shareStats, type ShareStats } from './share.js'
+import { readSharePanel, shareStats, type ShareStats, type SummaryIssue } from './share.js'
 
 type Clip = Extract<MediaRef, { kind: 'video' | 'share' }>
 export type VideoInfo = Audience & {
@@ -10,6 +10,7 @@ export type VideoInfo = Audience & {
   quoted?: true
   caption?: string
   aiSummary?: string
+  summaryIssue?: SummaryIssue
   stats?: ShareStats
   sampling?: { planned: number; captured: number; missed: number; duplicate: number; timedOut: boolean }
   duration?: number
@@ -235,7 +236,10 @@ async function capture({
       misses = 0
       snapshot()
     }
-    if (initial && firstPixels && !samples.length) {
+    // A freshly mounted player may expose a blank canvas at time zero
+    // before the first decoded frame. Keep it only if playback also fails.
+    const blankStart = initial?.seconds === 0 && firstPixels?.every((v, i) => i % 4 === 3 || v === 0)
+    if (initial && firstPixels && !samples.length && !blankStart) {
       samples.push(initial)
       signatures.push(firstPixels)
     }
@@ -256,6 +260,7 @@ async function capture({
       }
       v.pause()
     }
+    if (initial && !samples.length) samples.push(initial)
     sampling = { planned: count, captured: samples.length, missed, duplicate, timedOut: Date.now() >= stop }
   }
   if (!current()) return 'loading'
@@ -329,6 +334,7 @@ export async function readClip(
       const panel = await readSharePanel(player, ref.item, signal).catch(() => undefined)
       signal.throwIfAborted()
       if (!panel) {
+        video.summaryIssue = 'page'
         // A failed modal navigation can still commit Chrome's error page.
         // Give the ordinary detail view its own page and response listener.
         audience.close()

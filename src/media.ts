@@ -118,6 +118,17 @@ export function mediaRecord(part: MediaPart, index: number): MediaRecord | undef
     if (source === 'share' && danmaku?.length) sources.push('弹幕')
     if (source === 'share' && comments?.length) sources.push('评论')
     const note: MediaRecord = { index, kind: source, label: mediaLabels[source], sources: sources.join('、') }
+    const issue = part.video.summaryIssue
+    if (source === 'share' && issue && !aiSummary) {
+      const reason = {
+        page: '未能打开或核对作品弹窗',
+        entry: '未找到 AI 入口',
+        timeout: '等待总结完成超时',
+        unusable: '总结内容不可用',
+        ambiguous: '无法确认是当前作品的总结',
+      }[issue]
+      note.detail = '未取得抖音 AI 总结，' + reason + '。'
+    }
     if (sampling && duration) {
       const fields = [
         Math.round(duration) + ' 秒',
@@ -128,7 +139,7 @@ export function mediaRecord(part: MediaPart, index: number): MediaRecord | undef
       if (sampling.duplicate) fields.push('去重 ' + sampling.duplicate + ' 帧')
       if (sampling.timedOut) fields.push('达到抽帧时限')
       if (sampling.captured > count && count) fields.push('按本轮画面和上下文预算缩减')
-      note.detail = fields.join('，') + '。'
+      note.detail = (note.detail ?? '') + fields.join('，') + '。'
     }
     return note
   }

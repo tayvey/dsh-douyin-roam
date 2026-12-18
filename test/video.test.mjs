@@ -321,3 +321,37 @@ test('platform summary, popularity and audience have separate provenance and nev
   assert.match(mediaRecord(part, 1).detail, /计划 24 帧.*取得 23 帧.*跳转失败 2 次.*去重 1 帧.*缩减/)
   assert.equal(data.本轮媒体[0].sampling, undefined)
 })
+
+test('AI fallback diagnostics explain the missing summary separately from the frame count', async () => {
+  const { mediaRecord } = await import('../lib/media.js')
+  for (const [summaryIssue, reason] of Object.entries({
+    page: '未能打开或核对作品弹窗',
+    entry: '未找到 AI 入口',
+    timeout: '等待总结完成超时',
+    unusable: '总结内容不可用',
+    ambiguous: '无法确认是当前作品的总结',
+  })) {
+    const part = {
+      kind: 'video',
+      frames: Array(17).fill(Buffer.from('private')),
+      video: {
+        source: 'share',
+        summaryIssue,
+        duration: 157,
+        sampling: { planned: 18, captured: 17, duplicate: 1, missed: 0 },
+      },
+    }
+    const note = mediaRecord(part, 1)
+    assert.equal(note.sources, '17 帧视频画面')
+    assert.ok(note.detail.includes(reason))
+    assert.match(note.detail, /157 秒，计划 18 帧，取得 17 帧，去重 1 帧/)
+    assert.doesNotMatch(
+      JSON.stringify(replyRequest(defaults, [], '看看', undefined, [part]).data),
+      /summaryIssue|未取得抖音 AI 总结|private/,
+    )
+    assert.doesNotMatch(
+      mediaRecord({ ...part, video: { ...part.video, source: 'video' } }, 1).detail,
+      /抖音 AI/,
+    )
+  }
+})

@@ -3,6 +3,7 @@ import type { Page } from 'playwright-core'
 import { sharePage, videoText } from './audience.js'
 
 export type ShareStats = Partial<Record<'点赞' | '评论' | '收藏' | '分享', number>>
+export type SummaryIssue = 'page' | 'entry' | 'timeout' | 'unusable' | 'ambiguous'
 
 export function shareStats(raw?: Record<string, unknown>) {
   const stats: ShareStats = {}
@@ -60,17 +61,12 @@ async function panel(item: string) {
     return els.length === 1 ? els[0] : undefined
   }
   const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-  // The control can mount well after the player and its first frame.
-  const ready = Date.now() + 2600
-  while (!unique('.ai-douyin-entry') && Date.now() < ready) {
-    await delay(120)
-    if (active() !== root) return
-  }
-  const entry = unique('.ai-douyin-entry')
+  const answer = '.flower-chat-panel .round-answer'
+  const aiTab = '[role="tab"][id="semiTabai_card"], [role="tab"][data-tabkey="semiTabai_card"]'
+  const commentsTab = '[role="tab"][id="semiTabcomment"]'
   const video = unique('video')
   if (video instanceof HTMLVideoElement) video.muted = true
-  const work = () => {
-    const node = entry ?? root
+  const work = (node: HTMLElement) => {
     type Work = { awemeId: string; desc?: string; stats?: Record<string, unknown> }
     type Fiber = { return?: Fiber; memoizedProps?: { awemeInfo?: Work; item?: Work } }
     const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$'))
@@ -81,19 +77,46 @@ async function panel(item: string) {
       if (props?.item?.awemeId) return props.item
     }
   }
-  const same = () => active() === root && work()?.awemeId === item
-  if (!same()) return
+  // Controls can remount as the sidebar opens. Reject conflicting identities.
+  const current = () => {
+    if (active() !== root) return
+    const entry = unique('.ai-douyin-entry')
+    const slide = work(root)
+    const button = entry && work(entry)
+    if ((slide && slide.awemeId !== item) || (button && button.awemeId !== item)) return
+    return button ?? slide
+  }
+  const started = Date.now()
+  let deadline = started + 5500
+  let opened = 0,
+    commentsOpened = false,
+    triedTab = false
+  let previous = ''
   let blocks: string[] = []
-  const answer = '.flower-chat-panel .round-answer'
-  if (entry && !root.querySelector(answer)) {
-    entry.click()
-    const end = Date.now() + 9500
-    let previous = ''
-    while (Date.now() < end) {
-      await delay(250)
-      if (!same()) return
-      const round = unique(answer)
-      if (!round || !round.querySelector('.a2ui-reference-notice')) continue
+  let issue: SummaryIssue = 'entry'
+  while (Date.now() < deadline) {
+    if (!current()) return
+    const tab = unique(aiTab)
+    const entry = unique('.ai-douyin-entry')
+    const round = unique(answer)
+    const selected = tab?.getAttribute('aria-selected') === 'true'
+    // Only reuse a pre-opened platform summary, never prior Q&A.
+    if (round && !round.matches('.flower-selection-answer') && (!opened || selected)) {
+      issue = 'ambiguous'
+      break
+    }
+    if (!opened && (round || selected || tab || entry)) {
+      opened = Date.now()
+      deadline = opened + 14000
+      issue = 'timeout'
+      if (!round && !selected && !unique('.flower-chat-panel')) {
+        if (tab) {
+          tab.click()
+          triedTab = true
+        } else entry?.click()
+      }
+    }
+    if (round && round.querySelector('.a2ui-reference-notice')) {
       const body = [...round.querySelectorAll<HTMLElement>('.summary-paragraph, .chat-markdown-assistant')]
         .filter((el) => el.getClientRects().length && el.closest('.round-answer') === round)
         .slice(0, 8)
@@ -102,17 +125,36 @@ async function panel(item: string) {
       const text = body.join('\n')
       if (text && text === previous) {
         blocks = body
+        issue = 'unusable'
         break
       }
       previous = text
+    } else previous = ''
+    // The toolbar may appear before it accepts clicks. The comment sidebar
+    // also exposes an explicit AI tab, even when the toolbar is missing.
+    if (!round && !selected && !unique('.flower-chat-panel')) {
+      if (opened && tab && !triedTab && Date.now() - opened >= 1200) {
+        tab.click()
+        triedTab = true
+      } else if (!commentsOpened && !tab && Date.now() - (opened || started) >= 2300) {
+        const comments = unique('[data-e2e="feed-comment-icon"]')
+        if (comments && !unique(commentsTab)) {
+          comments.click()
+          commentsOpened = true
+        }
+      }
     }
+    await delay(opened ? 250 : 140)
   }
-  if (!same()) return
-  const info = work()!
+  const info = current()
+  if (!info) return
   // Let the page request the first comment list normally, without scrolling.
-  unique('[data-e2e="feed-comment-icon"]')?.click()
+  const comments = unique(commentsTab)
+  if (comments) {
+    if (comments.getAttribute('aria-selected') === 'false') comments.click()
+  } else if (!commentsOpened) unique('[data-e2e="feed-comment-icon"]')?.click()
   const { diggCount, commentCount, collectCount, shareCount } = info.stats ?? {}
-  return { blocks, stats: { diggCount, commentCount, collectCount, shareCount }, caption: info.desc }
+  return { blocks, issue, stats: { diggCount, commentCount, collectCount, shareCount }, caption: info.desc }
 }
 
 export async function readSharePanel(page: Page, item: string, signal: AbortSignal) {
@@ -125,7 +167,12 @@ export async function readSharePanel(page: Page, item: string, signal: AbortSign
       const aiSummary = summaryText(result.blocks)
       const stats = shareStats(result.stats)
       const caption = videoText(result.caption, 360, true)
-      return { ...(aiSummary && { aiSummary }), ...(stats && { stats }), ...(caption && { caption }) }
+      return {
+        aiSummary,
+        ...(!aiSummary && { summaryIssue: result.issue }),
+        ...(stats && { stats }),
+        ...(caption && { caption }),
+      }
     }
     await wait(180, undefined, { signal })
   } while (Date.now() < end)

@@ -170,19 +170,43 @@ export async function checkMedia(channel, page, uid, account) {
     <div data-e2e-vid="9999999"><button class="ai-douyin-entry">错误入口</button></div>
     <script>
     const root=document.querySelector('div')
+    const mode='${layout}'
     const work={awemeId:'${item}',stats:{diggCount:32000,commentCount:1359,collectCount:4452,shareCount:52000}}
     root.__reactFiber$mock={memoizedProps:{item:work}}
     fetch('${reactions}')
+    if(mode==='ai-chat') {
+      root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer"><div class="chat-markdown-assistant">以前询问的无关内容</div><div class="a2ui-reference-notice">以上内容由AI生成</div></div></div>')
+    }
+    if(mode==='ai-sidebar'||mode==='ai-inert') {
+      root.querySelector('[data-e2e="feed-comment-icon"]').onclick=()=>{
+        fetch('${comments}')
+        const tab=document.createElement('button')
+        tab.setAttribute('role','tab')
+        tab.setAttribute('aria-selected','false')
+        tab.id='semiTabai_card'
+        tab.onclick=()=>{
+          tab.setAttribute('aria-selected','true')
+          root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer flower-selection-answer"><div class="chat-markdown-assistant">侧栏中这条视频的内容总结</div><div class="a2ui-reference-notice">以上内容由AI生成</div></div></div>')
+        }
+        root.append(tab)
+      }
+    }
+    if(mode==='ai-open') {
+      root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer flower-selection-answer"><div class="chat-markdown-assistant">骑车沿桥面回到入口，展示了车道的走向。</div><div class="a2ui-reference-notice">以上内容由AI生成，仅供参考</div></div></div>')
+    }
     setTimeout(()=>{
+      if(mode==='ai-sidebar')return
       const entry=document.createElement('button')
       entry.className='ai-douyin-entry'
       entry.__reactFiber$mock={return:{memoizedProps:{awemeInfo:work}}}
       entry.onclick=()=>{
-        root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer"><p class="summary-paragraph">${layout === 'ai' ? '这是作品的有效内容总结' : '生成失败，请稍后再试'}</p><p>推荐提问</p><span class="a2ui-reference-notice">以上内容由AI生成</span></div></div>')
+        if(mode==='ai-inert'||mode==='ai-timeout')return
+        if(mode==='ai-open') return root.querySelector('.flower-chat-panel').remove()
+        root.insertAdjacentHTML('beforeend','<div class="flower-chat-panel"><div class="round-answer"><p class="summary-paragraph">${['ai', 'ai-late'].includes(layout) ? '这是作品的有效内容总结' : '生成失败，请稍后再试'}</p><p>推荐提问</p><span class="a2ui-reference-notice">以上内容由AI生成</span></div></div>')
         if('${layout}'==='ai-switch') work.awemeId='9999999'
       }
       root.append(entry)
-    },300)
+    },mode==='ai-late'?3200:300)
     </script>`,
     })
   })
@@ -322,11 +346,30 @@ export async function checkMedia(channel, page, uid, account) {
     assert.equal(ai.video.sampling, undefined)
     assert.deepEqual(ai.frames, [])
   }
-  for (layout of ['ai-failed', 'ai-switch']) {
+  for (layout of ['ai-failed', 'ai-switch', 'ai-chat', 'ai-timeout']) {
     const fallback = await inspectShare()
     assert.equal(fallback.video.aiSummary, undefined)
+    assert.equal(
+      fallback.video.summaryIssue,
+      { 'ai-failed': 'unusable', 'ai-switch': 'page', 'ai-chat': 'ambiguous', 'ai-timeout': 'timeout' }[layout],
+    )
     assert.deepEqual(await colors(fallback), [0, 1, 2])
   }
+  for (layout of ['ai-sidebar', 'ai-inert']) {
+    const sidebar = await inspectShare()
+    assert.equal(sidebar.video.aiSummary, '侧栏中这条视频的内容总结')
+    assert.deepEqual(sidebar.video.comments, ['蓝色最好看'])
+    assert.equal(sidebar.video.summaryIssue, undefined)
+    assert.equal(sidebar.frames.length, 0)
+  }
+  layout = 'ai-open'
+  const opened = await inspectShare()
+  assert.equal(opened.video.aiSummary, '骑车沿桥面回到入口，展示了车道的走向。'.normalize('NFKC'))
+  assert.equal(opened.frames.length, 0)
+  layout = 'ai-late'
+  const late = await inspectShare()
+  assert.equal(late.video.aiSummary, '这是作品的有效内容总结')
+  assert.equal(late.frames.length, 0)
   for (layout of ['noseek', 'drift', 'rebind', 'lazy']) {
     const result = await inspectShare()
     assert.equal(result.kind, 'video', layout)
