@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { DraftPresent, groupSignature } from '../lib/browser.js'
+import { DraftPresent, groupSignature, latest } from '../lib/browser.js'
 import { groupEditor } from '../lib/groups.js'
 
 // Synthetic decoded objects are bound to the same UI elements as the web client.
@@ -65,6 +65,13 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
           body.querySelector('img').src=canvas.toDataURL('image/webp')
         }
         row.append(body)
+        if(n===15){
+          message.type=1
+          message.content=JSON.stringify({aweType:255,scene:'continued_chat',tips:text})
+          row.className='messageMessageBoxisFullRowCenterMessage'
+          row.innerHTML='<div class="messageMessageBoxfullRowContent"><div class="SystemNormalSystemcontainer"></div></div>'
+          row.querySelector('.SystemNormalSystemcontainer').textContent=text
+        }
         if(source){
           message.referenceInfo={referenced_message_id:source.serverId,ref_message_type:'7',referenced_message_status:0}
           const ref=document.createElement('span')
@@ -97,6 +104,7 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
       panel.querySelector('.messageMsgInputpublishBtn').onclick=()=>{
         window.sends++
         add(14,box.innerText,true,active)
+        add(15,'已连续互聊 3 天，点亮 “聊天火花”',true)
         box.innerText=''
         panel.querySelector('.MsgInputReferenceref_box')?.remove()
       }
@@ -150,12 +158,14 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
     const result = await send(async () => page.evaluate(() => add(13, '又有人插话', false)))
     assert.equal(result.id, '14')
     assert.deepEqual(
-      result.messages.slice(-2).map((m) => m.id),
-      ['13', '14'],
+      result.messages.slice(-3).map((m) => m.id),
+      ['13', '14', '15'],
     )
+    assert.equal(result.messages.at(-1).ignored, true)
     const after = await channel.read(id)
-    assert.equal(after.at(-1).quote.original, '11')
-    assert.equal(after.at(-1).text, '离线回复')
+    assert.equal(latest(after), '14')
+    assert.equal(after.at(-2).quote.original, '11')
+    assert.equal(after.at(-2).text, '离线回复')
     assert.equal(await send(async () => {}), false)
     assert.equal(await page.evaluate(() => window.sends), 1)
     await channel.release(id)

@@ -212,6 +212,37 @@ export async function imSnapshot(
       )
       const normal = (m: Message) =>
         m.isStrangerMessage === false && m.serverStatus === 0 && m.isNormalMsg && !m.isRecalled
+      const ownMarker = (node: Element, selector: string) => {
+        const marker = node.querySelector(selector)
+        return (
+          !!marker &&
+          visible(marker) &&
+          marker.closest('[data-message-server-id]') === node &&
+          !marker.closest('.MessageBoxRefContainerrefContainer')
+        )
+      }
+      // Douyin can attribute a chat streak to the account that triggered it,
+      // with both isFromMe and isNormalMsg set, even before the notice renders.
+      const notice = (node: Element, m: Message) => {
+        if (m.type === 110) return true // Web-unsupported spark gift
+        if (m.type === 7) return false
+        if (m.type === 1) {
+          try {
+            if (
+              typeof m.content === 'string' &&
+              m.content.length <= 65536 &&
+              JSON.parse(m.content)?.scene === 'continued_chat'
+            )
+              return true
+          } catch {}
+          if (
+            node.classList.contains('messageMessageBoxisFullRowCenterMessage') &&
+            ownMarker(node, '.messageMessageBoxfullRowContent .SystemNormalSystemcontainer')
+          )
+            return true
+        }
+        return ownMarker(node, '.MessageItemUnsuportunsupport .MessageItemUnsuporttips')
+      }
       const decode = (
         m: Message | Card,
         message: string,
@@ -346,18 +377,8 @@ export async function imSnapshot(
         }
         if (!index || !/^\d{1,20}$/.test(index)) return null
         const stamp = msg.createdAt instanceof Date ? msg.createdAt.getTime() : NaN
-        // A web-unsupported card (e.g. the spark gift) can appear on either side.
-        // Retain its position even when it is the only row, never its contents.
-        const marker = node.querySelector('.MessageItemUnsuportunsupport .MessageItemUnsuporttips')
-        const ignored =
-          (group && !normal(msg)) ||
-          (normal(msg) &&
-            (msg.type === 110 ||
-              (!!marker &&
-                visible(marker) &&
-                marker.closest('[data-message-server-id]') === node &&
-                !marker.closest('.MessageBoxRefContainerrefContainer') &&
-                msg.type !== 7)))
+        // Keep the position of notices on either side, never their contents.
+        const ignored = normal(msg) ? notice(node, msg) : group
         // A stranger-marked or recalled row contributes only its position.
         const { text = '', media } = !ignored && normal(msg) ? decode(msg, msg.serverId, !msg.isFromMe) : {}
         const reference = text && (group || !msg.isFromMe) ? quoted(node, msg) : undefined

@@ -210,6 +210,28 @@ test('direct mentions and replies to me outrank talk, interjections cannot cance
   assert.equal(h.state.groups[0].until, 0)
 })
 
+test('an outgoing spark after a confirmed group reply preserves pending mentions and manual takeover', async (t) => {
+  const h = await setup(t)
+  h.rows[id].push(direct(2), direct(3))
+  await h.tick()
+  assert.equal(h.sends.length, 1)
+  assert.equal(h.state.positions[id].unanswered.length, 1)
+  h.rows[id].push(item(5, '聊天火花', undefined, me, { ignored: true }))
+  await h.tick(9000)
+  await h.tick(9000)
+  assert.equal(h.state.groups[0].until, 0)
+  assert.deepEqual(
+    h.sends.map((s) => s.anchor),
+    ['2', '3'],
+  )
+  assert.equal(h.state.positions[id].unanswered, undefined)
+  assert.doesNotMatch(JSON.stringify(h.memory.range(owner, id, 0, 999, 9999).lines), /聊天火花/)
+  h.rows[id].push(direct(7), item(8, '', undefined, me))
+  await h.tick()
+  assert.ok(h.state.groups[0].until > 0)
+  assert.equal(h.sends.length, 2)
+})
+
 test('ordinary messages wait six seconds, may be skipped and only the chosen media is opened', async (t) => {
   const h = await setup(t, {
     reply: ({ group }) => (group === 'select' ? { action: 'select', target: 2 } : undefined),

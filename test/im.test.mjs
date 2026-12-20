@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { JSDOM } from 'jsdom'
 import { AwaitingReceipt, ChatLoading, webProfile, imSnapshot } from '../lib/im.js'
-import { latest, receipt } from '../lib/browser.js'
+import { latest, possibleOutgoing, receipt } from '../lib/browser.js'
 import { Notice } from '../lib/state.js'
 
 const origin = 'https://www.douyin.com'
@@ -276,6 +276,54 @@ test('web-only placeholders preserve the cursor without hiding real speech or an
   assert.equal(rows[2].text, '暂不支持该消息类型展示')
   gift.message.sender = peer.uid
   await assert.rejects(read(), /单聊/)
+})
+
+test('continued-chat notices keep their place without taking over either chat, even before rendering', async (t) => {
+  for (const group of [false, true]) {
+    const { page, props, add } = fixture(t)
+    const id = '9223372036854700000'
+    if (group) props.curConversation = { id, type: 2, isMember: true }
+    const current = group ? { id: 'group:' + id } : peer
+    const append = (i, extra) => add(i, { ...(group && { conversationType: 2, conversationId: id }), ...extra })
+    const me = { isFromMe: true, sender: owner }
+    const text = '已连续互聊 3 天，点亮 “聊天火花”'
+    const notice = { type: 1, content: JSON.stringify({ aweType: 255, scene: 'continued_chat', tips: text }) }
+    const spark = append(1, { ...notice, ...me })
+    append(2, notice)
+    const manual = append(3, { ...me, content: JSON.stringify({ text, scene: 'continued_chat' }) })
+    append(4, { ...me, type: 27 })
+    append(5, { ...me, type: 1, content: 'invalid' })
+    append(6, { ...me, type: 1, content: '{"scene":"unknown"}' })
+    const { rows } = await imSnapshot(page, current, owner, false)
+    assert.deepEqual(
+      Array.from(rows, (r) => r.ignored),
+      [true, true, false, false, false, false],
+    )
+    assert.equal(rows[0].raw, spark.message.serverId)
+    assert.equal(rows[0].side, 'out')
+    assert.equal(rows[0].text, '')
+    assert.equal(rows[1].text, '')
+    assert.equal(rows[2].text, text)
+    assert.equal(rows[2].raw, manual.message.serverId)
+    assert.deepEqual(Array.from(rows, possibleOutgoing), [false, false, true, true, true, true])
+    spark.message.sender = peer.uid
+    await assert.rejects(imSnapshot(page, current, owner, false), /群聊|单聊/)
+  }
+})
+
+test('only the row’s own centered system notice can substitute for missing notice metadata', async (t) => {
+  const { add, read } = fixture(t)
+  const system =
+    '<div class="messageMessageBoxfullRowContent"><div class="SystemNormalSystemcontainer">提示</div></div>'
+  for (const n of [1, 2, 3, 4]) {
+    const { row } = add(n, { type: n === 4 ? 7 : 1, isFromMe: true, sender: owner, content: '{}' })
+    if (n !== 2) row.classList.add('messageMessageBoxisFullRowCenterMessage')
+    row.innerHTML = n === 3 ? '<div class="MessageBoxRefContainerrefContainer">' + system + '</div>' : system
+  }
+  assert.deepEqual(
+    Array.from((await read()).rows, (r) => r.ignored),
+    [true, false, false, false],
+  )
 })
 
 test('Douyin stickers distinguish built-in names from favorites without leaking metadata', async (t) => {
