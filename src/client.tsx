@@ -19,6 +19,8 @@ import {
   type Settings,
   type Catalog,
   type View,
+  type StatsRange,
+  type StatsSummary,
 } from './shared.js'
 
 async function call<T>(body?: unknown): Promise<T> {
@@ -168,6 +170,9 @@ export function Panel({ updates }: { updates: Updates }) {
   const dirty = React.useRef(new Set<Tab>())
   const [cat, catalog] = React.useState<Catalog>({ workspaces: [], models: [] })
   const [efforts, setEfforts] = React.useState<Choice[]>([])
+  const [statsRange, setStatsRange] = React.useState<StatsRange>('24h')
+  const [stats, setStats] = React.useState<StatsSummary>({ received: 0, sent: 0, calls: 0, tokens: 0 })
+  const [statsError, setStatsError] = React.useState('')
   const [notice, setNotice] = React.useState<Notice>()
   const report = (text: string) => setNotice({ kind: 'error', text })
   const error = notice?.kind === 'error' ? notice.text : ''
@@ -229,6 +234,28 @@ export function Panel({ updates }: { updates: Updates }) {
       done = true
     }
   }, [s.model, s.provider])
+  React.useEffect(() => {
+    if (tab !== 'logs') return
+    let done = false
+    let timer = 0
+    const load = async () => {
+      try {
+        const next = await call<StatsSummary>({ op: 'statistics', range: statsRange })
+        if (!done) {
+          setStats(next)
+          setStatsError('')
+        }
+      } catch (e) {
+        if (!done) setStatsError((e as Error).message)
+      }
+    }
+    void load()
+    timer = window.setInterval(load, 5000)
+    return () => {
+      done = true
+      window.clearInterval(timer)
+    }
+  }, [tab, statsRange])
   const run: Run = async (data, success = '') => {
     const { op } = data as { op: string }
     sequence.current++
@@ -262,6 +289,18 @@ export function Panel({ updates }: { updates: Updates }) {
     try {
       const d = await call<{ action: string; text?: string }>({ op: 'trial', settings: s, input })
       reply(d.text ?? (d.action === 'skip' ? '这条消息可以不回复。' : '这条消息建议由本人处理。'))
+    } catch (e) {
+      report((e as Error).message)
+    } finally {
+      loading(false)
+    }
+  }
+  const openLogFile = async () => {
+    loading(true)
+    setNotice(undefined)
+    try {
+      await call({ op: 'openLogs' })
+      setNotice({ kind: 'success', text: '已打开运行记录日志文件。' })
     } catch (e) {
       report((e as Error).message)
     } finally {
@@ -856,18 +895,22 @@ export function Panel({ updates }: { updates: Updates }) {
               </div>
             </>
           )}
-          {(tab === 'config' || tab === 'reply') && (
+          {(tab === 'config' || tab === 'reply' || tab === 'logs') && (
             <div className="save">
-              {!s.persona.trim() && <small>请在「运行配置」中填写性格，或采用 AI 生成的性格。</small>}
+              {tab !== 'logs' && !s.persona.trim() && (
+                <small>请在「运行配置」中填写性格，或采用 AI 生成的性格。</small>
+              )}
               {s.role !== v.settings.role && <small>保存新角色会取消待发回复，保留原有的对话记忆。</small>}
               <div className="bar">
                 <span className="muted grow">
                   {changed &&
                     (dirty.current.size > 1
-                      ? '运行配置、自动回复 · '
+                      ? '多项设置 · '
                       : dirty.current.has('config')
                         ? '运行配置 · '
-                        : '自动回复 · ')}
+                        : dirty.current.has('logs')
+                          ? '统计 · '
+                          : '自动回复 · ')}
                   {!changed
                     ? '设置已同步'
                     : running
@@ -889,7 +932,7 @@ export function Panel({ updates }: { updates: Updates }) {
                 )}
                 <button
                   className="main"
-                  disabled={!changed || busy || !s.persona.trim()}
+                  disabled={!changed || busy || (tab !== 'logs' && !s.persona.trim())}
                   onClick={() =>
                     run({ op: 'configure', settings: s, revision: revision.current }, '设置已保存')
                   }
@@ -901,13 +944,23 @@ export function Panel({ updates }: { updates: Updates }) {
           )}
           {tab === 'logs' && (
             <div className="box">
-              <h3>今日统计</h3>
+              <div className="bar">
+                <h3 className="grow">运行统计</h3>
+                <label>
+                  统计范围
+                  <select value={statsRange} onChange={(e) => setStatsRange(e.target.value as StatsRange)}>
+                    <option value="24h">近24小时</option>
+                    <option value="3d">近3天</option>
+                    <option value="7d">近7天</option>
+                  </select>
+                </label>
+              </div>
               <div className="numbers">
                 {Object.entries({
-                  今日收到: v.stats.received,
-                  已回复: v.stats.sent,
-                  模型调用: v.stats.calls,
-                  'Token 用量': v.stats.tokens,
+                  收到消息: stats.received,
+                  已回复: stats.sent,
+                  模型调用: stats.calls,
+                  'Token 用量': stats.tokens,
                 }).map(([label, n]) => (
                   <div key={label}>
                     <small>{label}</small>
@@ -915,17 +968,27 @@ export function Panel({ updates }: { updates: Updates }) {
                   </div>
                 ))}
               </div>
-              <div className="row">
-                <h3>运行记录</h3>
-                <small>仅保留本次运行的最近 25 条记录，不记录聊天正文。</small>
-              </div>
-              {!v.logs.length && <p className="muted empty">暂无运行记录</p>}
-              {v.logs.map((log, i) => (
-                <div className="log" key={i}>
-                  <small>{time(log.at)}</small>
-                  <span>{log.message}</span>
+              {statsError && <small role="status">{statsError}</small>}
+              <div className="row grid">
+                <label>
+                  日志文件上限（MB）
+                  <input
+                    type="number"
+                    min={1}
+                    max={100000}
+                    value={s.logMaxMb}
+                    onChange={(e) => update('logMaxMb', Number(e.target.value))}
+                  />
+                </label>
+                <div>
+                  <small>默认 500 MB。达到上限后会自动删除最旧的日志内容。</small>
+                  <div className="bar" style={{ marginTop: 8 }}>
+                    <button type="button" disabled={busy} onClick={() => void openLogFile()}>
+                      打开运行记录日志文件
+                    </button>
+                  </div>
                 </div>
-              ))}
+              </div>
             </div>
           )}
         </SettingsTabs>

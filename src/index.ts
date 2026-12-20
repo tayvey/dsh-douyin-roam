@@ -4,6 +4,7 @@ import type {} from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import { DouyinBrowser } from './browser.js'
 import { DshModels, type Models } from './model.js'
+import { RunLogStore } from './runlog.js'
 import { maxAiNameLength, maxFriendSelection, maxRequirementsLength, name, route } from './shared.js'
 import {
   aiName,
@@ -27,6 +28,8 @@ const action = z.union([
     op: z.enum(['catalog', 'connect', 'manual', 'start', 'pause', 'stop', 'prepareUpdate', 'logout']),
   }),
   z.strictObject({ op: z.literal('forgetAll'), revision: z.number().int().nonnegative() }),
+  z.strictObject({ op: z.literal('statistics'), range: z.enum(['24h', '3d', '7d']) }),
+  z.strictObject({ op: z.literal('openLogs') }),
   z.strictObject({ op: z.literal('efforts'), provider: z.string().max(512), model: z.string().max(512) }),
   z.strictObject({ op: z.literal('configure'), settings, revision: z.number().int().nonnegative() }),
   z.strictObject({ op: z.literal('setBrowser'), browser: browserChoice, previous: browserChoice }),
@@ -100,6 +103,10 @@ export function controller(engine: Roam, models: Models) {
       )
         throw new Notice('账号或设置已变化，请重新确认要清空的记忆。')
       switch (a.op) {
+        case 'statistics':
+          return json(engine.statistics(a.range))
+        case 'openLogs':
+          return json(await engine.openLogs())
         case 'catalog':
           return json(await models.catalog())
         case 'efforts':
@@ -152,11 +159,23 @@ export async function apply(ctx: Context) {
     tables: {},
   })
   const models = new DshModels(ctx)
+  const state = structuredClone(domain.global.get())
+  const runLog = new RunLogStore(state.settings.logMaxMb, (error) =>
+    ctx.logger.warn('抖音漫游运行记录写入失败 ' + String(error)),
+  )
+  try {
+    await runLog.setMaxMb(state.settings.logMaxMb)
+  } catch (error) {
+    ctx.logger.warn('抖音漫游运行记录上限设置失败 ' + String(error))
+  }
   const engine = new Roam(
-    structuredClone(domain.global.get()),
+    state,
     (s) => domain.global.set(s),
     new DouyinBrowser(),
     models,
+    Date.now,
+    undefined,
+    runLog,
   )
   let closed = false,
     timer: ReturnType<typeof setTimeout> | undefined

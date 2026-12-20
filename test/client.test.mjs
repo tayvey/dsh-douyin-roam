@@ -98,6 +98,8 @@ async function renderSettings(
         models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider', vision }],
       })
     if (data.op === 'efforts') return Response.json([{ id: 'lite', name: 'Lite' }])
+    if (data.op === 'statistics') return Response.json({ received: 5, sent: 3, calls: 4, tokens: 120 })
+    if (data.op === 'openLogs') return Response.json({ path: '/tmp/run.log' })
     if (data.op === 'writePersona') return writePersona(data)
     if (data.op === 'trial') return Response.json({ action: 'reply', text: '试聊结果' })
     if (data.op === 'setBrowser') {
@@ -309,7 +311,7 @@ test('the reply tab shows the actual interruption reason instead of asking a sig
   assert.doesNotMatch(reply.textContent, /请先登录抖音账号/)
 })
 
-test('top navigation separates login, configuration, friends, replies and usage without triggering actions', async (t) => {
+test('top navigation separates login, configuration, friends, replies and statistics without triggering actions', async (t) => {
   const { tab, ops, checks, click } = await renderSettings(t, {
     phase: 'ready',
     account: '示例账号',
@@ -320,7 +322,7 @@ test('top navigation separates login, configuration, friends, replies and usage 
   const tabs = [...document.querySelectorAll('[role=tablist] [role=tab]')]
   assert.deepEqual(
     tabs.map((el) => el.textContent),
-    ['账号登录', '运行配置', '指定好友', '指定群聊', '自动回复', '运行记录'],
+    ['账号登录', '运行配置', '指定好友', '指定群聊', '自动回复', '统计'],
   )
   assert.equal(tabs[0].getAttribute('aria-selected'), 'true')
   const account = await tab('账号登录')
@@ -352,13 +354,15 @@ test('top navigation separates login, configuration, friends, replies and usage 
   assert.equal(reply.querySelector('input[type=time]'), null)
   assert.doesNotMatch(reply.textContent, /静默|回复上限/)
   assert.doesNotMatch(reply.textContent, /今日收到|已在原会话确认回复/)
-  const logs = await tab('运行记录')
-  assert.match(logs.textContent, /今日收到.*已回复.*模型调用.*Token 用量.*已在原会话确认回复/)
-  assert.doesNotMatch(logs.textContent, /退出|我同意|清空全部记忆/)
+  const stats = await tab('统计')
+  assert.match(stats.textContent, /运行统计.*近24小时.*收到消息.*已回复.*模型调用.*Token 用量/)
+  assert.match(stats.textContent, /日志文件上限（MB）.*默认 500 MB.*打开运行记录日志文件/)
+  assert.doesNotMatch(stats.textContent, /已在原会话确认回复/)
+  assert.doesNotMatch(stats.textContent, /退出|我同意|清空全部记忆/)
   assert.doesNotMatch((await tab('账号登录')).textContent, /确认清除并退出/)
   assert.deepEqual(
     ops.filter((o) => o.op).map((o) => o.op),
-    ['catalog'],
+    ['catalog', 'statistics'],
   )
   assert.deepEqual(checks, [firstTags])
 })
@@ -477,7 +481,7 @@ test('friend picker searches locally, distinguishes namesakes, and only submits 
   assert.equal(choices().length, 0)
   assert.doesNotMatch(panel.textContent, /阿澈/)
   await click('选择互关好友')
-  await tab('运行记录')
+  await tab('统计')
   await tab('指定好友')
   assert.equal(choices().length, 0)
   assert.doesNotMatch(panel.textContent, /阿澈/)

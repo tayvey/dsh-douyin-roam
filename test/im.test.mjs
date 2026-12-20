@@ -630,10 +630,18 @@ test('group snapshots use verified membership, exact IDs, structured mentions an
   append(7, { isNormalMsg: false, mentionedUsers: [owner], sender: '0' })
   append(8, { mentionedUsers: ['-1'] })
   append(9, { mentionedUsers: ['all'] })
+  append(10, {
+    content: JSON.stringify({ text: '我没@任何人，只是在说@天市' }),
+    mentionedUsers: [],
+  })
+  append(11, {
+    content: JSON.stringify({ text: '群友想问 @天市 总结一下这个视频' }),
+    mentionedUsers: ['42'],
+  })
   const { rows } = await read()
   assert.deepEqual(
     Array.from(rows, (r) => r.group.mention),
-    [undefined, 'me', 'other', 'all', undefined, undefined, 'me', 'all', 'all'],
+    [undefined, 'me', 'other', 'all', undefined, undefined, 'me', 'all', 'all', undefined, 'other'],
   )
   assert.equal(rows[1].quote.side, 'out')
   assert.equal(rows[1].quote.sender, owner)

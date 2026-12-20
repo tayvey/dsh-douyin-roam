@@ -31,6 +31,7 @@ import {
 import { videoInfo } from './video.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
 import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
+import { RunLogStore, type RunLogCategory, type RunLogLevel } from './runlog.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
   assistantLabel,
@@ -45,7 +46,10 @@ import {
   type PersonaRequest,
   type Phase,
   type Settings,
+  type StatsRange,
+  type StatsSummary,
   type View,
+  states,
 } from './shared.js'
 
 type GroupSource = { row: Bubble; key: string; signature: string }
@@ -69,6 +73,7 @@ type Batch = {
   controller?: AbortController
 }
 const minute = 60000
+const statsBucketMs = 5 * minute
 const restoreGrace = 6000
 const receiptGrace = 15000
 const retryDelay = (attempt: number) => [5000, 15000, 60000][attempt] ?? 180000
@@ -241,6 +246,7 @@ export class Roam {
     private models: Models,
     private clock = Date.now,
     private memory = ChatMemory.local(state.memoryId),
+    private runLog?: RunLogStore,
   ) {}
   private today() {
     if (this.state.stats.day !== day(this.clock())) this.state.stats = freshStats(this.clock())
@@ -272,17 +278,84 @@ export class Roam {
       withDraft: [...this.waiting.keys()].filter((id) => this.waiting.get(id) === 'draft'),
     })
   }
-  private log(message: string) {
-    this.logs.unshift({ at: this.clock(), message })
-    this.logs.length = Math.min(this.logs.length, 25)
+  statistics(range: StatsRange): StatsSummary {
+    const now = this.clock()
+    const duration =
+      range === '7d' ? 7 * 24 * 60 * minute : range === '3d' ? 3 * 24 * 60 * minute : 24 * 60 * minute
+    const from = now - duration
+    const totals: StatsSummary = { received: 0, sent: 0, calls: 0, tokens: 0 }
+    for (const bucket of this.state.statsBuckets ?? []) {
+      if (bucket.at + statsBucketMs <= from || bucket.at > now) continue
+      totals.received += bucket.received
+      totals.sent += bucket.sent
+      totals.calls += bucket.calls
+      totals.tokens += bucket.tokens
+    }
+    return totals
+  }
+  private recordStat(metric: keyof StatsSummary, count = 1) {
+    if (!Number.isFinite(count) || count <= 0) return
+    this.today()[metric] += count
+    if (metric === 'received') this.log('收到一条新消息，已计入统计。', 'message', 'debug', {}, false)
+    const now = this.clock()
+    const at = Math.floor(now / statsBucketMs) * statsBucketMs
+    const buckets = (this.state.statsBuckets ??= []).filter((bucket) => bucket.at >= at - 7 * 24 * 60 * minute)
+    let bucket = buckets.find((item) => item.at === at)
+    if (!bucket) {
+      bucket = { at, received: 0, sent: 0, calls: 0, tokens: 0 }
+      buckets.push(bucket)
+    }
+    bucket[metric] += count
+  }
+  private log(
+    message: string,
+    category?: RunLogCategory,
+    level?: RunLogLevel,
+    details: Record<string, string | number | boolean> = {},
+    persistOnly = false,
+  ) {
+    const at = this.clock()
+    const safeMessage = message.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').slice(0, 1200)
+    const resolvedCategory =
+      category ??
+      (/模型|Token|压缩|画面.*交给模型/.test(safeMessage)
+        ? 'model'
+        : /发送|回复|回执/.test(safeMessage)
+          ? 'send'
+          : /消息|来信|单聊|群聊|表情|语音|视频|引用/.test(safeMessage)
+            ? 'message'
+            : /浏览器|登录|连接|会话|窗口/.test(safeMessage)
+              ? 'browser'
+              : 'runtime')
+    const resolvedLevel = level ?? (/失败|错误|异常|未能|无法/.test(safeMessage) ? 'warn' : 'info')
+    this.runLog?.append({
+      at,
+      level: resolvedLevel,
+      category: resolvedCategory,
+      message: safeMessage,
+      details: { phase: this.phase, revision: this.state.revision, ...details },
+    })
+    if (!persistOnly) {
+      this.logs.unshift({ at, message: safeMessage })
+      this.logs.length = Math.min(this.logs.length, 25)
+    }
   }
   private logNoReply(action: 'skip' | 'human') {
     this.log(action === 'human' ? '此消息建议由本人处理。' : '本轮未回复。')
   }
   private status(phase: Phase, note: string) {
     if (phase === 'error') this.resetBrowser()
+    const previous = this.phase
     this.phase = phase
     this.note = note
+    if (previous !== phase)
+      this.log(
+        `运行状态从「${states[previous]}」切换为「${states[phase]}」。${note}`,
+        'state',
+        phase === 'error' ? 'error' : 'info',
+        { from: previous, to: phase },
+        true,
+      )
   }
   private save() {
     const copy = structuredClone(this.state)
@@ -374,6 +447,7 @@ export class Roam {
       await this.writes
     } finally {
       this.memory.close()
+      await this.runLog?.flush()
     }
   }
   async control(op: 'connect' | 'manual' | 'start' | 'pause' | 'stop' | 'logout' | 'prepareUpdate') {
@@ -592,15 +666,25 @@ export class Roam {
   }
   async configure(settings: Settings, revision: number) {
     if (this.state.revision !== revision) throw new Notice('配置已更新，请刷新设置再保存。')
-    if (settings.model || settings.provider || settings.workspace) await this.models.check(settings)
+    const previousSettings = this.state.settings
+    const onlyLogLimitChanged =
+      settings.logMaxMb !== previousSettings.logMaxMb &&
+      Object.keys(settings).every(
+        (key) =>
+          key === 'logMaxMb' || settings[key as keyof Settings] === previousSettings[key as keyof Settings],
+      )
+    if (!onlyLogLimitChanged && (settings.model || settings.provider || settings.workspace))
+      await this.models.check(settings)
     if (revision !== this.state.revision) throw new Notice('配置已变更，请刷新。')
-    const refresh = this.phase === 'running' || (this.phase === 'ready' && this.state.autoReply)
+    const refresh =
+      !onlyLogLimitChanged && (this.phase === 'running' || (this.phase === 'ready' && this.state.autoReply))
     if (refresh) {
       for (const id of Object.keys(this.state.positions)) this.historyOnly(id)
       this.cancelWork()
       this.status('ready', '设置已更改，正在重新核对账号和模型。')
     }
     const epoch = this.epoch
+    if (settings.logMaxMb !== previousSettings.logMaxMb) await this.runLog?.setMaxMb(settings.logMaxMb)
     this.state.settings = settings
     this.state.revision++
     await this.save()
@@ -614,6 +698,10 @@ export class Roam {
           if (epoch === this.epoch) this.fail(e)
         }
       })
+  }
+  async openLogs() {
+    if (!this.runLog) throw new Notice('日志文件服务尚未启动。')
+    return this.runLog.open()
   }
   private friendAccess(revision: number) {
     const epoch = this.epoch
@@ -849,7 +937,7 @@ export class Roam {
         continue
       if (recent) additions.push(entry.line)
       if (historyOnly || row.side !== 'in') continue
-      if (recent) this.today().received++
+      if (recent) this.recordStat('received')
       if (forOthers) continue
       if (!entry.direct && !resuming && row.time && now - row.time > 5 * minute) continue
       available.push(entry)
@@ -1013,7 +1101,7 @@ export class Roam {
           additions.push({ key: r.key, who: r.side === 'in' ? '好友' : '本账号手动发送', text: r.text })
         continue
       }
-      if (!retry.includes(r)) this.today().received++
+      if (!retry.includes(r)) this.recordStat('received')
       if (
         (!r.text && !r.media) ||
         r.text.length > 1500 ||
@@ -1151,8 +1239,21 @@ export class Roam {
     const valid = () => !ctrl.signal.aborted && epoch === this.epoch && this.alive && this.batches.get(id) === b
     const s = this.state.settings
     const usage: Usage = (metric, n) => {
-      if (valid()) this.today()[metric] += n
+      if (valid()) {
+        this.recordStat(metric, n)
+        this.log('模型用量已计入统计。', 'model', 'debug', { metric, count: n }, true)
+      }
     }
+    this.log(
+      '开始生成本轮回复。',
+      'model',
+      'debug',
+      {
+        conversationType: isGroup(id) ? 'group' : 'direct',
+        mediaCount: b.media.length,
+      },
+      true,
+    )
     const generate = async () => {
       if (b.group && !b.group.direct) {
         // Only numbered, eligible entries can be selected. No media is opened in this pass.
@@ -1355,6 +1456,16 @@ export class Roam {
     try {
       let ok: string | GroupReceipt | false
       try {
+        this.log(
+          '开始向原会话提交回复。',
+          'send',
+          'debug',
+          {
+            conversationType: isGroup(id) ? 'group' : 'direct',
+            mediaCount: media.length,
+          },
+          true,
+        )
         ok = await this.browser.send(
           id,
           s.account,
@@ -1401,7 +1512,7 @@ export class Roam {
         const key = digest(s.account, id, typeof ok === 'string' ? ok : ok.id)
         this.markSeen([key])
         if (prefix) s.disclosed.push(id)
-        this.today().sent++
+        this.recordStat('sent')
         this.log('已在原会话确认回复。')
         if (current()) {
           const line: MemoryLine = { key, who: '我', text: sentText(s.account, id, body, target?.sender) }
@@ -1482,7 +1593,7 @@ export class Roam {
         }
         this.markSeen([key])
         if (pending.prefixed && !s.disclosed.includes(id)) s.disclosed.push(id)
-        this.today().sent++
+        this.recordStat('sent')
       }
       this.log('已自动确认迟到的发送回执，继续回复新消息。')
     } else {

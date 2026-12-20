@@ -27,6 +27,7 @@ const settingsFields = modelSelection.extend({
   persona: personaText,
   merge: bounded(12),
   takeover: bounded(1440, 1),
+  logMaxMb: bounded(100000, 1).default(defaults.logMaxMb),
   // Accept retired fields from saved profiles and older settings panels.
   history: z.union([z.boolean(), bounded(40)]).optional(),
   quietFrom: z.string().optional(),
@@ -70,6 +71,13 @@ const stats = z.object({
   sent: z.number(),
   calls: z.number(),
   tokens: z.number(),
+})
+const statsBucket = z.object({
+  at: z.number().int().nonnegative(),
+  received: z.number().nonnegative(),
+  sent: z.number().nonnegative(),
+  calls: z.number().nonnegative(),
+  tokens: z.number().nonnegative(),
 })
 export const schema = z
   .object({
@@ -129,26 +137,52 @@ export const schema = z
     ),
     disclosed: z.array(id).default([]),
     stats,
+    statsBuckets: z.array(statsBucket).optional(),
     roaming: z.boolean().optional(),
     autoReply: z.boolean().optional(),
     resume: z.boolean().optional(),
   })
-  .transform(({ settings: { mode, restore, history, ...settings }, resume, roaming, autoReply, ...state }) => {
-    // Start from the current message when upgrading a profile that skipped memory.
-    // Keep the database, but don't backfill the interval the user excluded.
-    if (history === false || history === 0) state.positions = {}
-    // Older profiles cannot distinguish an idle browser from an explicit stop.
-    const legacyRunning = resume === true && restore === true
-    const permitted = !!state.account && (mode === undefined || mode === 'auto')
-    return {
-      ...state,
-      // Older profiles already have a unique directory ID. Keep it when logout rotates the browser directory.
-      memoryId: state.memoryId ?? state.directory,
-      settings,
-      roaming: !!state.account && (roaming ?? (permitted && legacyRunning)),
-      autoReply: permitted && (autoReply ?? legacyRunning),
-    }
-  })
+  .transform(
+    ({
+      settings: { mode, restore, history, ...settings },
+      resume,
+      roaming,
+      autoReply,
+      statsBuckets,
+      ...state
+    }) => {
+      // Start from the current message when upgrading a profile that skipped memory.
+      // Keep the database, but don't backfill the interval the user excluded.
+      if (history === false || history === 0) state.positions = {}
+      // Older profiles cannot distinguish an idle browser from an explicit stop.
+      const legacyRunning = resume === true && restore === true
+      const permitted = !!state.account && (mode === undefined || mode === 'auto')
+      const now = Date.now()
+      const migratedStats =
+        !statsBuckets &&
+        state.stats.day === day(now) &&
+        (state.stats.received || state.stats.sent || state.stats.calls || state.stats.tokens)
+          ? [
+              {
+                at: Math.floor(now / (5 * 60000)) * (5 * 60000),
+                received: state.stats.received,
+                sent: state.stats.sent,
+                calls: state.stats.calls,
+                tokens: state.stats.tokens,
+              },
+            ]
+          : []
+      return {
+        ...state,
+        statsBuckets: statsBuckets ?? migratedStats,
+        // Older profiles already have a unique directory ID. Keep it when logout rotates the browser directory.
+        memoryId: state.memoryId ?? state.directory,
+        settings,
+        roaming: !!state.account && (roaming ?? (permitted && legacyRunning)),
+        autoReply: permitted && (autoReply ?? legacyRunning),
+      }
+    },
+  )
 export type State = z.infer<typeof schema>
 export function day(now: number) {
   const d = new Date(now)
@@ -173,6 +207,7 @@ export function initial(): State {
     pending: {},
     disclosed: [],
     stats: freshStats(Date.now()),
+    statsBuckets: [],
     roaming: false,
     autoReply: false,
   }

@@ -27,6 +27,7 @@ export interface Settings extends ModelSelection {
   persona: string
   merge: number
   takeover: number
+  logMaxMb: number
 }
 export const defaults: Settings = {
   workspace: '',
@@ -40,6 +41,7 @@ export const defaults: Settings = {
     '随和、有好奇心，像朋友一样说话。对方分享趣事时一起乐，吐槽时先听听，不急着给建议。通常用一两句短句接话，偶尔开点善意的玩笑，不必每次都追问。表情适量，不主动自我介绍，不用客服式开场白或落款。',
   merge: 4,
   takeover: 30,
+  logMaxMb: 500,
 }
 export type Contact = Choice & { enabled: boolean; until: number }
 export type Choice = { id: string; name: string; members?: number }
@@ -58,6 +60,8 @@ export function formatReply(prefix: string, body: string) {
   return body.startsWith(prefix) ? body : prefix + body
 }
 export type Stats = { day: string; received: number; sent: number; calls: number; tokens: number }
+export type StatsRange = '24h' | '3d' | '7d'
+export type StatsSummary = { received: number; sent: number; calls: number; tokens: number }
 export type Phase =
   | 'stopped'
   | 'starting'
