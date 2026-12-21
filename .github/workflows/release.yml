@@ -1,0 +1,27 @@
+name: 发布插件
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 创建 GitHub 预发布
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          body: |
+            本版本新增群聊一次性定时发送。群友明确指定未来时间时，模型按本机时区创建任务，到点后在指定群聊单独发送。任务会持久化并核对发送回执，避免重复发送。关闭自动回复会取消未执行任务，错过时间超过 5 分钟则跳过。
+
+            本版本同时修正统计数据写入和旧日志迁移，并修复私聊发送成功但输入框残留时无法确认回执的问题。
+
+            本版本安装地址
+            github:tayvey/dsh-douyin-roam#${{ github.sha }}
