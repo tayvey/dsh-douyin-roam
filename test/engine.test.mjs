@@ -2090,6 +2090,16 @@ test('retired reply limits and quiet hours disappear on upgrade without losing u
 test('model decisions reject sensitive replies and recipient overrides', () => {
   assert.deepEqual(decode('{"action":"reply","text":"验证码123"}'), { action: 'human' })
   assert.deepEqual(decode('{"action":"reply","text":"hello","peer":"other"}'), { action: 'human' })
+  assert.deepEqual(
+    decode(
+      '{"action":"schedule","at":"2026-12-23T00:00:00+08:00","text":"到点发送","ack":"记下了"}',
+    ),
+    { action: 'schedule', at: '2026-12-23T00:00:00+08:00', text: '到点发送', ack: '记下了' },
+  )
+  assert.deepEqual(
+    decode('{"action":"schedule","at":"2026-12-23T00:00:00Z","text":"验证码123","ack":"记下了"}'),
+    { action: 'human' },
+  )
   assert.deepEqual(decode('{"action":"skip"}'), { action: 'skip' })
 })
 test('stale generation cannot supersede a newer message', async () => {

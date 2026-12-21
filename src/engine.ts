@@ -77,7 +77,10 @@ const statsBucketMs = 5 * minute
 const restoreGrace = 6000
 const receiptGrace = 15000
 const retryDelay = (attempt: number) => [5000, 15000, 60000][attempt] ?? 180000
+const scheduleLateness = 5 * minute
+const scheduleReceiptWindow = 2 * minute
 type PendingReply = Exclude<State['pending'][string], string>
+type ScheduledTask = State['scheduled'][number]
 const optOut = /别再?自动回|不要自动回|停止自动回|别回了|别再发了|别用AI回/i
 
 function incoming(row: Bubble, member?: (sender: string) => string) {
@@ -299,7 +302,10 @@ export class Roam {
     if (metric === 'received') this.log('收到一条新消息，已计入统计。', 'message', 'debug', {}, false)
     const now = this.clock()
     const at = Math.floor(now / statsBucketMs) * statsBucketMs
-    const buckets = (this.state.statsBuckets ??= []).filter((bucket) => bucket.at >= at - 7 * 24 * 60 * minute)
+    this.state.statsBuckets = (this.state.statsBuckets ?? []).filter(
+      (bucket) => bucket.at >= at - 7 * 24 * 60 * minute,
+    )
+    const buckets = this.state.statsBuckets
     let bucket = buckets.find((item) => item.at === at)
     if (!bucket) {
       bucket = { at, received: 0, sent: 0, calls: 0, tokens: 0 }
@@ -385,6 +391,37 @@ export class Roam {
       delete position.recentMedia
     }
   }
+  private cancelScheduled(id?: string, note = '自动回复已暂停') {
+    let count = 0
+    for (const task of this.state.scheduled) {
+      if (task.status !== 'scheduled' || (id && task.conversation !== id)) continue
+      task.status = 'cancelled'
+      task.note = note
+      count++
+    }
+    if (count)
+      this.log(
+        `已取消 ${count} 个尚未执行的定时任务。`,
+        'send',
+        'info',
+        { count, ...(id && { conversation: id }) },
+      )
+  }
+  private cancelDueSchedules(id: string, note: string) {
+    let count = 0
+    for (const task of this.state.scheduled) {
+      if (task.conversation !== id || task.status !== 'scheduled' || task.at > this.clock()) continue
+      task.status = 'cancelled'
+      task.note = note
+      count++
+    }
+    if (count)
+      this.log(`会话暂停期间有 ${count} 个定时任务到点，已跳过。`, 'send', 'info', {
+        count,
+        conversation: id,
+      })
+    return count > 0
+  }
   private retryFriend(id: string, detail: string) {
     this.cancel(id)
     this.listening.delete(id)
@@ -457,6 +494,7 @@ export class Roam {
       for (const id of Object.keys(this.state.positions)) this.historyOnly(id)
     if (op === 'pause') {
       this.state.autoReply = false
+      this.cancelScheduled(undefined, '用户已关闭自动回复')
       if (!this.active && this.phase !== 'running') {
         if (this.phase === 'ready') this.status('ready', '后台已连接，AI 回复已暂停。')
         return this.save()
@@ -797,6 +835,9 @@ export class Roam {
     this.late.delete(id)
     this.historyOnly(id)
     if (action === 'forget') this.memory.clear(this.state.account, id)
+    if (action === 'forget' || action === 'remove' || action === 'resolve')
+      this.cancelScheduled(id, action === 'remove' ? '会话已从指定名单移除' : '会话或记忆已由用户重置')
+    if (action === 'forget') this.state.scheduled = this.state.scheduled.filter((task) => task.conversation !== id)
     // Re-adding resumes saved context but never imports messages from outside the list.
     if (action === 'forget' || action === 'remove') delete this.state.positions[id]
     if (resolving) {
@@ -824,6 +865,8 @@ export class Roam {
     if (!this.state.account) throw new Notice('请先确认要清空记忆的抖音账号。')
     for (const id of this.batches.keys()) this.cancel(id)
     this.memory.clear(this.state.account)
+    this.cancelScheduled(undefined, '用户已清空聊天记忆')
+    this.state.scheduled = []
     this.state.positions = {}
     this.listening.clear()
     this.retrying.clear()
@@ -847,7 +890,7 @@ export class Roam {
     const state = this.state
     try {
       const result = await generate(ctrl.signal, (metric, n) => {
-        if (this.state === state) this.today()[metric] += n
+        if (this.state === state) this.recordStat(metric, n)
       })
       ctrl.signal.throwIfAborted()
       return result
@@ -871,6 +914,228 @@ export class Roam {
     const remaining = b.group ? position.unanswered?.filter((key) => !b.keys.includes(key)) : undefined
     if (remaining?.length) position.unanswered = remaining
     else delete position.unanswered
+  }
+  private createSchedule(id: string, b: Batch, plan: { at: string; text: string; ack: string }) {
+    if (!b.group) return 'invalid' as const
+    const at = Date.parse(plan.at)
+    const text = replyText(plan.text)
+    const ack = replyText(plan.ack)
+    const now = this.clock()
+    if (
+      !Number.isFinite(at) ||
+      at <= now ||
+      at - now > 365 * 24 * 60 * minute ||
+      !text ||
+      !ack ||
+      text.length > 300 ||
+      ack.length > 300 ||
+      sensitive(text) ||
+      sensitive(ack)
+    )
+      return 'invalid' as const
+    const taskId = digest('schedule', this.state.account, id, b.firstKey)
+    if (this.state.scheduled.some((task) => task.id === taskId)) return 'duplicate' as const
+    const task: ScheduledTask = {
+      id: taskId,
+      account: this.state.account,
+      conversation: id,
+      source: b.firstKey,
+      at,
+      text,
+      status: 'scheduled',
+      createdAt: now,
+    }
+    this.state.scheduled.push(task)
+    this.finishBatch(id, b)
+    this.log(
+      '已创建一次性定时消息。',
+      'send',
+      'info',
+      { task: taskId, conversation: id, scheduledAt: new Date(at).toISOString() },
+    )
+    return 'created' as const
+  }
+  private scheduledReceipt(task: ScheduledTask, text: string) {
+    const actual = replyText(text)
+    return actual === task.text || actual === assistantLabel + task.text
+  }
+  private confirmSchedule(task: ScheduledTask, messageId: string, sentText = task.text) {
+    if (!this.state.scheduled.includes(task)) return
+    task.status = 'sent'
+    delete task.note
+    const key = digest(task.account, task.conversation, messageId)
+    if (!this.state.seen.includes(key)) {
+      this.markSeen([key])
+      this.recordStat('sent')
+      this.memory.append(task.account, task.conversation, [{ key, who: '我', text: task.text }])
+    }
+    if (sentText.startsWith(assistantLabel) && !this.state.disclosed.includes(task.conversation))
+      this.state.disclosed.push(task.conversation)
+    this.log('定时消息已在原会话确认发送。', 'send', 'info', {
+      task: task.id,
+      conversation: task.conversation,
+    })
+  }
+  private async reconcileSchedule(f: Contact, rows: Bubble[]) {
+    const task = this.state.scheduled.find(
+      (entry) => entry.conversation === f.id && entry.status === 'sending',
+    )
+    if (!task) return
+    if (task.account !== this.state.account) {
+      task.status = 'cancelled'
+      task.note = '当前登录账号已变化'
+      await this.save()
+      return
+    }
+    const index = task.anchor ? rows.findIndex((row) => row.id === task.anchor) : -1
+    const sent =
+      index < 0
+        ? undefined
+        : rows
+            .slice(index + 1)
+            .find((row) => row.side === 'out' && this.scheduledReceipt(task, row.text))
+    if (sent) {
+      this.confirmSchedule(task, sent.id, sent.text)
+      await this.save()
+      return
+    }
+    if (this.clock() - (task.attemptAt ?? task.createdAt) >= scheduleReceiptWindow) {
+      task.status = 'uncertain'
+      task.note = '发送后未能在原会话确认回执，已停止重试以避免重复发送'
+      this.log('定时消息发送结果无法确认，已停止重试以避免重复发送。', 'send', 'warn', {
+        task: task.id,
+        conversation: f.id,
+      })
+      await this.save()
+    }
+  }
+  private async runScheduled(f: Contact, rows: Bubble[]) {
+    if (this.batches.has(f.id) || this.state.pending[f.id]) return
+    const task = this.state.scheduled
+      .filter(
+        (entry) =>
+          entry.conversation === f.id &&
+          entry.status === 'scheduled' &&
+          entry.account === this.state.account,
+      )
+      .sort((a, b) => a.at - b.at)[0]
+    if (!task || task.at > this.clock() || (task.retryAt && task.retryAt > this.clock())) return
+    if (this.clock() - task.at > scheduleLateness) {
+      task.status = 'failed'
+      task.note = '插件在指定时间后超过 5 分钟才恢复，已跳过过期消息'
+      this.log('定时任务已过期，未补发。', 'send', 'warn', {
+        task: task.id,
+        conversation: f.id,
+      })
+      await this.save()
+      return
+    }
+    if (
+      !this.active ||
+      !this.state.autoReply ||
+      this.phase !== 'running' ||
+      !f.enabled ||
+      f.until > this.clock()
+    ) {
+      task.status = 'cancelled'
+      task.note = '发送时自动回复未启用或会话已暂停'
+      this.log('定时任务未发送，因为自动回复或该会话已暂停。', 'send', 'info', {
+        task: task.id,
+        conversation: f.id,
+      })
+      await this.save()
+      return
+    }
+    const epoch = this.epoch
+    const valid = () =>
+      epoch === this.epoch &&
+      this.active &&
+      this.state.autoReply &&
+      this.phase === 'running' &&
+      this.state.account === task.account &&
+      this.state.scheduled.includes(task) &&
+      (task.status === 'scheduled' || task.status === 'sending') &&
+      this.targets().some((target) => target.id === f.id && target.enabled && target.until <= this.clock())
+    try {
+      if (!(await this.browser.hasSession())) return await this.awaitLogin('login')
+      if (!valid()) return
+      const expected = rows.findLast((row) => !row.ignored)?.id ?? 'empty'
+      const prefix = this.state.disclosed.includes(f.id) ? '' : firstReplyPrefix(this.state.settings)
+      const text = formatReply(prefix, task.text)
+      let prepared = false
+      let sent: string | GroupReceipt | false
+      try {
+        sent = await this.browser.send(
+          f.id,
+          task.account,
+          expected,
+          text,
+          valid,
+          async () => {
+            prepared = true
+            task.status = 'sending'
+            task.attemptAt = this.clock()
+            task.anchor = expected
+            delete task.retryAt
+            await this.save()
+          },
+        )
+      } catch (error) {
+        if (error instanceof LoginRequired && !prepared) return await this.awaitLogin(error.kind)
+        if (error instanceof AccountUnavailable) {
+          if (prepared) {
+            task.status = 'uncertain'
+            task.note = '提交后账号状态变化，发送结果无法确认'
+            await this.save()
+          }
+          throw error
+        }
+        if (prepared || error instanceof SendUnconfirmed) {
+          task.status = 'uncertain'
+          task.note = '提交后未能确认发送结果，已停止重试'
+          this.log('定时消息提交后未收到回执，已停止重试以避免重复发送。', 'send', 'warn', {
+            task: task.id,
+            conversation: f.id,
+          })
+          await this.save()
+          return
+        }
+        task.retryAt = this.clock() + retryDelay(1)
+        task.note = error instanceof Notice ? error.message.slice(0, 240) : '浏览器暂时未能发送'
+        this.log('定时消息发送前核对失败，将在稍后重试。', 'send', 'warn', {
+          task: task.id,
+          conversation: f.id,
+          retryAt: task.retryAt,
+        })
+        await this.save()
+        return
+      }
+      if (typeof sent === 'string') {
+        this.confirmSchedule(task, sent, text)
+        await this.save()
+        return
+      }
+      if (prepared) {
+        task.status = 'uncertain'
+        task.note = '提交后未能确认发送结果，已停止重试'
+        this.log('定时消息提交后未收到回执，已停止重试以避免重复发送。', 'send', 'warn', {
+          task: task.id,
+          conversation: f.id,
+        })
+      } else {
+        task.retryAt = this.clock() + retryDelay(1)
+        task.note = '会话在发送前发生变化'
+        this.log('定时消息发送前会话发生变化，将在稍后复核。', 'send', 'warn', {
+          task: task.id,
+          conversation: f.id,
+          retryAt: task.retryAt,
+        })
+      }
+      await this.save()
+    } catch (error) {
+      if (error instanceof LoginRequired) return await this.awaitLogin(error.kind)
+      if (epoch === this.epoch && this.alive) this.fail(error)
+    }
   }
   private async observeGroup(f: Contact, rows: Bubble[], confirmed?: MemoryLine) {
     const { id } = f
@@ -1348,23 +1613,46 @@ export class Roam {
         this.queue(async () => {
           if (!valid() || !this.allowed(id)) return
           try {
+            let response = result
+            if (result?.action === 'schedule') {
+              const scheduled = this.createSchedule(id, b, result)
+              if (scheduled === 'created') {
+                await this.save()
+                response = { action: 'reply', text: result.ack }
+              } else if (scheduled === 'duplicate') {
+                this.log('该群聊的这条消息已经创建过定时任务。', 'send', 'info', {
+                  conversation: id,
+                })
+                this.finishBatch(id, b)
+                await this.save()
+                return
+              } else {
+                this.log('模型给出的定时时间或内容未通过检查，请求对方补充明确时间。', 'send', 'warn', {
+                  conversation: id,
+                })
+                response = {
+                  action: 'reply',
+                  text: '我没能确认具体发送时间，能再说一下日期和几点吗？',
+                }
+              }
+            }
             // Persist an intentional skip together with usage. A reload must not
             // mistake the model's decision for an interrupted generation.
-            if (!result || result.action !== 'reply' || sensitive(result.text)) {
-              if (result?.action === 'optOut') {
+            if (!response || response.action !== 'reply' || sensitive(response.text)) {
+              if (response?.action === 'optOut') {
                 if (b.target) {
                   const group = this.state.groups.find((g) => g.id === id)!
                   group.muted = [...(group.muted ?? []), digest(this.state.account, id, b.target.sender)]
                   this.log('群成员要求停止自动回复，已停止回应该成员。')
                 } else this.optOut(this.targets().find((f) => f.id === id)!)
-              } else this.logNoReply(result?.action === 'human' ? restrictedAction(s.role) : 'skip')
+              } else this.logNoReply(response?.action === 'human' ? restrictedAction(s.role) : 'skip')
               this.finishBatch(id, b)
               await this.save()
               return
             }
             await this.save()
             if (!valid() || !this.allowed(id)) return
-            await this.deliver(id, b, result, valid)
+            await this.deliver(id, b, response, valid)
           } finally {
             if (this.batches.get(id) === b) {
               this.batches.delete(id)
@@ -1704,6 +1992,8 @@ export class Roam {
             if (retry && this.clock() < retry.at) continue
             if (!this.active || !f.enabled || f.until > this.clock()) {
               this.listening.delete(f.id)
+              if (f.until > this.clock() && this.cancelDueSchedules(f.id, '定时时间到时正在手动接管会话'))
+                await this.save()
               continue
             }
             let rows: Bubble[]
@@ -1779,6 +2069,8 @@ export class Roam {
             this.loadingSince.delete(f.id)
             if (this.waiting.delete(f.id) || retry?.at)
               this.log(group ? '群聊已核对，已恢复监听。' : '单聊已核对，已恢复监听。')
+            await this.reconcileSchedule(f, rows)
+            if (epoch !== this.epoch) return
             await this.observe(f, rows, receipt === true ? undefined : receipt)
             if (epoch !== this.epoch) return
             const b = this.batches.get(f.id)
@@ -1787,6 +2079,7 @@ export class Roam {
               else this.retrying.delete(f.id)
             }
             if (b && !b.controller && b.due <= this.clock() && this.allowed(f.id)) this.generate(f.id, b)
+            await this.runScheduled(f, rows)
           }
           if (this.active && !this.hasTarget()) {
             this.cancelWork()

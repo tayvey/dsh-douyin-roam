@@ -758,6 +758,19 @@ try {
   assert.equal((await modernEditor.innerText()).trim(), '')
   assert.equal(await modern.evaluate(() => window.clicks), 2)
   assert.equal((await channel.read(uid)).at(-1).text, '更晚的消息')
+  // A receipt can arrive while the editor still shows the submitted text.
+  // Confirm the outgoing bubble first, then clear only our unchanged draft.
+  await button.evaluate((el) => {
+    el.onclick = () => {
+      const editor = document.querySelector('[contenteditable]')
+      window.add(10, editor.innerText, true)
+      window.clicks++
+    }
+  })
+  const residualDraftReceipt = await sendTest('确认后清理残留草稿')
+  assert.ok(residualDraftReceipt)
+  assert.equal((await modernEditor.innerText()).trim(), '')
+  assert.equal(await modern.evaluate(() => window.clicks), 4)
   await button.evaluate((el) => {
     el.onclick = () => {
       const editor = document.querySelector('[contenteditable]')
@@ -769,7 +782,7 @@ try {
   const summary = '1.  画面\r\n\r\n  2.\t结尾\u200b有彩蛋😃'
   assert.ok(await sendTest(summary))
   assert.equal((await channel.read(uid)).at(-1).text.replaceAll('\r', ''), '1. 画面\n2. 结尾有彩蛋😃')
-  assert.equal(await modern.evaluate(() => window.clicks), 3)
+  assert.equal(await modern.evaluate(() => window.clicks), 4)
   await assert.rejects(
     sendTest(summary, () => modernEditor.fill('')),
     SendSkipped,
@@ -777,7 +790,7 @@ try {
   assert.equal(await sendTest(summary, () => modernEditor.fill('本人正在写')), false)
   assert.equal(await modernEditor.innerText(), '本人正在写')
   await modernEditor.fill('')
-  assert.equal(await modern.evaluate(() => window.clicks), 3)
+  assert.equal(await modern.evaluate(() => window.clicks), 4)
   // A temporary loss of the header blocks cleanup. Recheck the same field
   // after recovery, even when a person has replaced it with identical text.
   const title = modern.locator('h2')

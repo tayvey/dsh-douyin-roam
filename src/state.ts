@@ -35,6 +35,20 @@ const settingsFields = modelSelection.extend({
   hourly: z.number().optional(),
   daily: z.number().optional(),
 })
+const scheduledTask = z.strictObject({
+  id,
+  account: id,
+  conversation: id,
+  source: id,
+  at: z.number().positive(),
+  text: z.string().trim().min(1).max(300),
+  status: z.enum(['scheduled', 'sending', 'sent', 'uncertain', 'cancelled', 'failed']),
+  createdAt: z.number().nonnegative(),
+  retryAt: z.number().nonnegative().optional(),
+  attemptAt: z.number().nonnegative().optional(),
+  anchor: id.optional(),
+  note: z.string().max(240).optional(),
+})
 
 function migrateSettings<T extends z.infer<typeof settingsFields>>({
   quietFrom,
@@ -135,9 +149,11 @@ export const schema = z
         }),
       ]),
     ),
+    scheduled: z.array(scheduledTask).default([]),
     disclosed: z.array(id).default([]),
     stats,
     statsBuckets: z.array(statsBucket).optional(),
+    statsBucketsVersion: z.number().int().nonnegative().optional(),
     roaming: z.boolean().optional(),
     autoReply: z.boolean().optional(),
     resume: z.boolean().optional(),
@@ -149,6 +165,7 @@ export const schema = z
       roaming,
       autoReply,
       statsBuckets,
+      statsBucketsVersion,
       ...state
     }) => {
       // Start from the current message when upgrading a profile that skipped memory.
@@ -175,6 +192,7 @@ export const schema = z
       return {
         ...state,
         statsBuckets: statsBuckets ?? migratedStats,
+        statsBucketsVersion: statsBucketsVersion ?? 0,
         // Older profiles already have a unique directory ID. Keep it when logout rotates the browser directory.
         memoryId: state.memoryId ?? state.directory,
         settings,
@@ -205,9 +223,11 @@ export function initial(): State {
     groups: [],
     seen: [],
     pending: {},
+    scheduled: [],
     disclosed: [],
     stats: freshStats(Date.now()),
     statsBuckets: [],
+    statsBucketsVersion: 1,
     roaming: false,
     autoReply: false,
   }

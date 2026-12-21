@@ -68,8 +68,9 @@ async function setup(t, options = {}) {
     },
     async send(id, account, anchor, text, valid, prepare, refs, quotes, target) {
       assert.equal(account, owner)
-      assert.ok(target)
-      if (!valid() || !matchesGroupTarget(rows[id], anchor, target)) return false
+      if (target) assert.ok(matchesGroupTarget(rows[id], anchor, target))
+      else assert.equal(rows[id].at(-1)?.id ?? 'empty', anchor)
+      if (!valid() || (target && !matchesGroupTarget(rows[id], anchor, target))) return false
       await prepare()
       if (!valid()) return false
       const event = { id, anchor, text }
@@ -83,7 +84,10 @@ async function setup(t, options = {}) {
         return { id: row.id, messages: rows[id].slice() }
       }
       if (options.send) return options.send(event, echo)
-      return echo()
+      if (target) return echo()
+      const row = item(Number(rows[id].at(-1).id) + 1, text, undefined, me)
+      rows[id].push(row)
+      return row.id
     },
   }
   const models = {
@@ -256,6 +260,52 @@ test('ordinary messages wait six seconds, may be skipped and only the chosen med
   h.rows[id].push(direct(7))
   await h.tick()
   assert.match(JSON.stringify(h.calls.at(-1).history), /测试转写/)
+})
+
+test('an explicit group schedule persists, sends once at its due time, and pauses cancel future tasks', async (t) => {
+  const h = await setup(t, {
+    reply: ({ group }) =>
+      group === 'direct'
+        ? {
+            action: 'schedule',
+            at: new Date(Date.now() + 60000).toISOString(),
+            text: '零点发新年快乐',
+            ack: '好，到时我在群里发。',
+          }
+        : undefined,
+  })
+  h.rows[id].push(direct(2))
+  await h.tick()
+  assert.equal(h.state.scheduled.length, 1)
+  assert.equal(h.state.scheduled[0].status, 'scheduled')
+  assert.equal(h.sends.length, 1)
+  assert.equal(h.sends[0].text, '好，到时我在群里发。')
+  const saved = schema.parse(h.saved)
+  assert.equal(saved.scheduled[0].text, '零点发新年快乐')
+
+  await h.tick(h.state.scheduled[0].at - h.state.scheduled[0].createdAt)
+  assert.equal(h.state.scheduled[0].status, 'sent')
+  assert.equal(h.sends.length, 2)
+  assert.equal(h.sends[1].text, '零点发新年快乐')
+  await h.tick()
+  assert.equal(h.sends.length, 2)
+
+  const later = await setup(t, {
+    reply: ({ group }) =>
+      group === 'direct'
+        ? {
+            action: 'schedule',
+            at: new Date(Date.now() + 60000).toISOString(),
+            text: '稍后发送',
+            ack: '记下了。',
+          }
+        : undefined,
+  })
+  later.rows[id].push(direct(2))
+  await later.tick()
+  assert.equal(later.state.scheduled[0].status, 'scheduled')
+  await later.engine.control('pause')
+  assert.equal(later.state.scheduled[0].status, 'cancelled')
 })
 
 test('strict selection rejects invented targets and private mode remains distinct', async (t) => {

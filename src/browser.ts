@@ -891,13 +891,14 @@ export class DouyinBrowser implements Channel {
     if (who.kind !== 'ready' || who.id !== account)
       throw new AccountUnavailable('无法核对原账号身份，停止发送。')
     if (!valid()) return false
-    if (isGroup(id) !== !!target) return false
-    const peer = target
+    if (!isGroup(id) && target) return false
+    const peer = target || isGroup(id)
       ? undefined
       : await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
     if (!valid()) return false
     const chat = await sendCheck('打开会话', () => this.chat(id, false, peer))
-    if (!target && chat.peer.uid && !peer?.uid) throw new SendSkipped('未能重新取得好友身份信息')
+    if (!target && !isGroup(id) && chat.peer.uid && !peer?.uid)
+      throw new SendSkipped('未能重新取得好友身份信息')
     await chat.reading
     if (!valid() || chat !== this.chats.get(id)) return false
     const { page } = chat
@@ -918,9 +919,10 @@ export class DouyinBrowser implements Channel {
         e?.target === expected && e.group === id && e.sender === target.sender && (!automatic || e.automatic)
       )
     }
-    if (target) {
+    if (isGroup(id)) {
       const state = await groupEditor(page)
-      if (!state || state.target || state.draft) return false
+      if (!state) throw new ChatLoading('群聊输入框尚未就绪')
+      if (state.target || state.draft) throw new DraftPresent('检测到未发送的群聊内容或引用，请先处理。')
     }
     const input = page.locator(editor).filter({ visible: true })
     const send = page.locator(sendButton).filter({ visible: true })
@@ -1007,16 +1009,17 @@ export class DouyinBrowser implements Channel {
         await wait(350)
         try {
           const after = await snapshot(page, chat.peer, this.owner)
-          if (after.draft) continue
           const result = receipt(final.messages, after.messages, text)
           if (result) {
             if (target) {
               const quote = after.messages.find((r) => r.id === result)?.quote
               if (!quote || quote === 'unavailable' || quote.original !== expected) continue
             }
+            if (after.draft) await cleanup()
             confirmed = true
             return target ? { id: result, messages: after.messages } : result
           }
+          if (after.draft) continue
         } catch (e) {
           if (e instanceof ChatLoading) continue
           throw new SendUnconfirmed('提交后无法核对原会话')

@@ -18,6 +18,7 @@ import {
   reason,
   schema,
   settings,
+  day,
 } from './state.js'
 import { Roam } from './engine.js'
 
@@ -167,6 +168,28 @@ export async function apply(ctx: Context) {
     await runLog.setMaxMb(state.settings.logMaxMb)
   } catch (error) {
     ctx.logger.warn('抖音漫游运行记录上限设置失败 ' + String(error))
+  }
+  if (state.statsBucketsVersion < 1) {
+    try {
+      const now = Date.now()
+      const currentDay = day(now)
+      const recovered = (await runLog.recoverStats()).filter((bucket) => day(bucket.at) !== currentDay)
+      if (state.stats.day === currentDay) {
+        recovered.push({
+          at: Math.floor(now / (5 * 60 * 1000)) * (5 * 60 * 1000),
+          received: state.stats.received,
+          sent: state.stats.sent,
+          calls: state.stats.calls,
+          tokens: state.stats.tokens,
+        })
+      }
+      state.statsBuckets = recovered.sort((a, b) => a.at - b.at)
+      state.statsBucketsVersion = 1
+      await domain.global.set(state)
+      ctx.logger.info('已根据运行日志恢复最近 7 天的统计数据')
+    } catch (error) {
+      ctx.logger.warn('抖音漫游统计恢复失败 ' + String(error))
+    }
   }
   const engine = new Roam(
     state,

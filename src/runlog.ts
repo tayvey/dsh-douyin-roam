@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
 import { dataRoot, Notice } from './state.js'
 
 export type RunLogLevel = 'debug' | 'info' | 'warn' | 'error'
@@ -15,8 +16,17 @@ export type RunLogEntry = {
   message: string
   details?: Record<string, string | number | boolean>
 }
+export type RecoveredStatsBucket = {
+  at: number
+  received: number
+  sent: number
+  calls: number
+  tokens: number
+}
 
 const mib = 1024 * 1024
+const statsBucketMs = 5 * 60 * 1000
+const statsWindowMs = 7 * 24 * 60 * 60 * 1000
 
 function launch(command: string, args: string[]) {
   return new Promise<void>((resolve, reject) => {
@@ -149,6 +159,43 @@ export class RunLogStore {
 
   async flush() {
     await this.pending
+  }
+
+  async recoverStats(now = Date.now()): Promise<RecoveredStatsBucket[]> {
+    await this.enqueue(() => this.initialize())
+    await this.flush()
+    const from = now - statsWindowMs
+    const buckets = new Map<number, RecoveredStatsBucket>()
+    const input = createReadStream(this.file, { encoding: 'utf8' })
+    const lines = createInterface({ input, crlfDelay: Infinity })
+    for await (const line of lines) {
+      let entry: RunLogEntry
+      try {
+        entry = JSON.parse(line) as RunLogEntry
+      } catch {
+        continue
+      }
+      if (!Number.isFinite(entry.at) || entry.at < from || entry.at > now) continue
+      let metric: keyof Omit<RecoveredStatsBucket, 'at'> | undefined
+      let count = 1
+      if (entry.category === 'message' && entry.message === '收到一条新消息，已计入统计。') metric = 'received'
+      else if (entry.category === 'send' && entry.message === '已在原会话确认回复。') metric = 'sent'
+      else if (entry.category === 'model' && entry.message === '模型用量已计入统计。') {
+        if (entry.details?.metric === 'calls' || entry.details?.metric === 'tokens') {
+          metric = entry.details.metric
+          count = typeof entry.details.count === 'number' ? entry.details.count : 0
+        }
+      }
+      if (!metric || !Number.isFinite(count) || count <= 0) continue
+      const at = Math.floor(entry.at / statsBucketMs) * statsBucketMs
+      let bucket = buckets.get(at)
+      if (!bucket) {
+        bucket = { at, received: 0, sent: 0, calls: 0, tokens: 0 }
+        buckets.set(at, bucket)
+      }
+      bucket[metric] += count
+    }
+    return [...buckets.values()].sort((a, b) => a.at - b.at)
   }
 
   async open() {
