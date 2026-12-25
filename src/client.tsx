@@ -23,17 +23,29 @@ import {
   type StatsSummary,
 } from './shared.js'
 
-async function call<T>(body?: unknown): Promise<T> {
+async function call<T>(requestBody?: unknown): Promise<T> {
   const res = await window.fetch(new URL(route.slice(1), document.baseURI), {
     cache: 'no-store',
     mode: 'same-origin',
-    ...(body
-      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    ...(requestBody
+      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(requestBody) }
       : {}),
   })
-  const data = await res.json()
-  if (!res.ok) throw new Error(data.error || '操作失败')
-  return data
+  const body = await res.text()
+  let data: unknown
+  try {
+    data = JSON.parse(body)
+  } catch {
+    throw new Error(res.ok ? 'DSH 返回了无法识别的数据。' : '暂时无法连接 DSH 宿主，请检查插件是否已加载。')
+  }
+  if (!res.ok) {
+    const message =
+      data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+        ? data.error
+        : '操作失败'
+    throw new Error(message)
+  }
+  return data as T
 }
 const css = `
 .dy-roam{

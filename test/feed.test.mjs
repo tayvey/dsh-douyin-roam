@@ -25,8 +25,15 @@ test('feed defaults are disabled and a configured window persists', () => {
   assert.match(feedWindow(saved.settings.feedWindows, afternoon)?.key ?? '', /12:00-14:00$/)
   assert.equal(feedWindow(saved.settings.feedWindows, new Date(2026, 11, 22, 15).valueOf()), undefined)
   const { feedWindows: _feedWindows, ...oldSettings } = defaults
-  const legacy = schema.parse({ ...initial(), settings: { ...oldSettings, feedFrom: '12:00', feedTo: '14:00' } })
+  const legacy = schema.parse({
+    ...initial(),
+    friends: [{ id: 'friend-123', name: '好友', enabled: true, until: 0 }],
+    settings: { ...oldSettings, feedFrom: '12:00', feedTo: '14:00', feedShare: true },
+  })
   assert.deepEqual(legacy.settings.feedWindows, [{ from: '12:00', to: '14:00' }])
+  assert.equal('feedShare' in legacy.settings, false)
+  assert.equal(legacy.friends[0].enabled, true)
+  assert.equal(legacy.friends[0].shareEnabled, false)
 })
 
 test('feed model output is strict, bounds share targets, and rejects unsafe comments', () => {

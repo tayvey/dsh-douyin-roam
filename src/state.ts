@@ -39,6 +39,8 @@ const settingsFields = modelSelection.extend({
   feedLike: z.boolean().default(defaults.feedLike),
   feedFavorite: z.boolean().default(defaults.feedFavorite),
   feedComment: z.boolean().default(defaults.feedComment),
+  // Accepted only to migrate alpha.20's global sharing toggle into per-contact permissions.
+  feedShare: z.boolean().optional(),
   // Accept retired fields from saved profiles and older settings panels.
   history: z.union([z.boolean(), bounded(40)]).optional(),
   quietFrom: z.string().optional(),
@@ -91,6 +93,7 @@ function migrateSettings<T extends z.infer<typeof settingsFields>>({
   daily,
   feedFrom,
   feedTo,
+  feedShare: _feedShare,
   ...s
 }: T) {
   const feedWindows =
