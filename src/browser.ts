@@ -15,8 +15,9 @@ import {
   type GroupInfo,
   type WebProfile,
 } from './im.js'
-import { MediaChanged, readVisual, type MediaRef, type Visual, type Voice } from './media.js'
+import { MediaChanged, readVisual, type MediaRef, type MediaPart, type Visual, type Voice } from './media.js'
 import { readVoice } from './voice.js'
+import { readClip, type VideoPart } from './video.js'
 import type { BrowserChoice, BrowserKind, MutualList } from './shared.js'
 import { dataRoot, digest, Notice, profileId } from './state.js'
 
@@ -24,6 +25,9 @@ export { FriendUnavailable }
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
+export type FeedItem = { id: string; title?: string; video: VideoPart }
+export type FeedAction = 'like' | 'favorite' | 'comment' | 'share'
+export type FeedActionResult = { status: 'success' | 'skipped' | 'failed'; note?: string }
 export type Bubble = {
   id: string
   side: 'in' | 'out' | 'unknown'
@@ -109,6 +113,9 @@ export interface Channel {
   ): Promise<string | GroupReceipt | false>
   release(id?: string): Promise<void>
   reopenIfEmpty(id: string): Promise<boolean>
+  feedRead(signal: AbortSignal, vision?: boolean): Promise<FeedItem>
+  feedNext(signal: AbortSignal): Promise<void>
+  feedAction(action: FeedAction, payload: { comment?: string; target?: string }, signal: AbortSignal): Promise<FeedActionResult>
   alive(): boolean
 }
 export function browserPath(choice?: BrowserChoice) {
@@ -131,6 +138,33 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const lastMessage = (messages: Bubble[]) => messages.findLast((m) => !m.ignored)
 export const latest = (messages: Bubble[]) => lastMessage(messages)?.id ?? 'empty'
 export const possibleOutgoing = (m: Bubble) => !m.ignored && m.side !== 'in'
+const feedRootSelector = '[data-e2e="feed-active-video"][data-e2e-vid], [data-e2e-vid]'
+const feedActionLabels: Record<FeedAction, string[]> = {
+  like: ['点赞', '取消点赞'],
+  favorite: ['收藏', '取消收藏'],
+  comment: ['评论'],
+  share: ['分享'],
+}
+async function feedIdentity(page: Page) {
+  return page.evaluate((selector) => {
+    const visible = (el: Element) => !!el.getClientRects().length
+    const roots = [...document.querySelectorAll<HTMLElement>(selector)].filter(visible)
+    const root = roots.find((el) => el.matches('[data-e2e="feed-active-video"]')) ?? roots.find((el) => el.querySelector('video'))
+    if (!root) return
+    const id = root.getAttribute('data-e2e-vid')
+    if (!id || !/^\d{6,22}$/.test(id)) return
+    const key = Object.keys(root).find((item) => item.startsWith('__reactFiber$'))
+    type Work = { awemeId?: string; desc?: string; stats?: Record<string, unknown> }
+    type Fiber = { return?: Fiber; memoizedProps?: { awemeInfo?: Work; item?: Work } }
+    let fiber = key ? (root as unknown as Record<string, Fiber>)[key] : undefined
+    let work: Work | undefined
+    for (let i = 0; fiber && i < 16; i++, fiber = fiber.return) {
+      work = fiber.memoizedProps?.awemeInfo ?? fiber.memoizedProps?.item
+      if (work?.awemeId) break
+    }
+    return { id, title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined }
+  }, feedRootSelector)
+}
 
 // The send action has not been attempted. The caller can safely release any reservation.
 export class SendSkipped extends Notice {}
@@ -463,6 +497,7 @@ async function readySnapshot(page: Page, peer: Peer, owner?: string, catchUp = f
 export class DouyinBrowser implements Channel {
   private context?: BrowserContext
   private home?: Page
+  private feed?: Page
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
@@ -511,6 +546,7 @@ export class DouyinBrowser implements Channel {
     this.selfData = new WeakMap()
     this.owner = undefined
     this.chats.clear()
+    this.feed = undefined
     this.home = undefined
     if (ctx) await ctx.close()
   }
@@ -1031,5 +1067,100 @@ export class DouyinBrowser implements Channel {
       if (confirmed || this.chats.get(id) !== chat) await release()
       else if (!(await cleanup())) chat.cleanup = cleanup
     }
+  }
+  private async feedPage(signal: AbortSignal) {
+    if (!this.context) throw new AccountUnavailable('浏览器已关闭。')
+    let page = this.feed
+    if (!page || page.isClosed()) {
+      page = await this.context.newPage()
+      this.feed = page
+    }
+    signal.throwIfAborted()
+    const pathname = new URL(page.url()).pathname
+    if (pathname !== '/' && pathname !== '/jingxuan')
+      await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
+    if (await blocked(page)) throw new LoginRequired('verify')
+    if (!(await this.hasSession())) throw new LoginRequired('login')
+    return page
+  }
+  async feedRead(signal: AbortSignal, vision = true): Promise<FeedItem> {
+    const page = await this.feedPage(signal)
+    const deadline = Date.now() + 9000
+    let info: Awaited<ReturnType<typeof feedIdentity>>
+    while (Date.now() < deadline) {
+      signal.throwIfAborted()
+      info = await feedIdentity(page)
+      if (info) break
+      await wait(180)
+    }
+    if (!info) throw new ChatLoading('推荐流尚未加载出作品')
+    const root = page.locator('[data-e2e-vid="' + info.id + '"]:visible').first()
+    const ref: MediaRef = { kind: 'share', message: 'feed:' + info.id, item: info.id, title: info.title }
+    const video = await readClip(page, root, ref, signal, vision)
+    if (!video) throw new MediaChanged()
+    return { id: info.id, ...(info.title && { title: info.title }), video }
+  }
+  async feedNext(signal: AbortSignal) {
+    const page = await this.feedPage(signal)
+    const before = (await feedIdentity(page))?.id
+    await page.mouse.wheel(0, Math.max(500, (page.viewportSize()?.height ?? 840) * 0.82))
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      signal.throwIfAborted()
+      const after = (await feedIdentity(page))?.id
+      if (after && after !== before) return
+      await wait(180)
+    }
+    throw new ChatLoading('推荐流未能切换到下一条作品')
+  }
+  async feedAction(action: FeedAction, payload: { comment?: string; target?: string }, signal: AbortSignal) {
+    const page = await this.feedPage(signal)
+    const root = page.locator('[data-e2e="feed-active-video"]:visible, [data-e2e-vid]:visible').filter({ has: page.locator('video') }).first()
+    if ((await root.count()) !== 1) return { status: 'failed' as const, note: '未找到唯一的当前作品' }
+    signal.throwIfAborted()
+    if (action === 'like' || action === 'favorite') {
+      const result = await root.evaluate((element, labels) => {
+        const visible = (el: Element) => !!el.getClientRects().length
+        const nodes = [...element.querySelectorAll<HTMLElement>('button,[role="button"],[aria-label],[title]')].filter(visible)
+        const wanted = nodes.filter((node) => {
+          const text = [node.getAttribute('aria-label'), node.getAttribute('title'), node.innerText]
+            .filter(Boolean)
+            .join(' ')
+          return labels.some((label) => text.includes(label))
+        })
+        if (wanted.length !== 1) return { found: false, active: false }
+        const node = wanted[0]!
+        const text = [node.getAttribute('aria-label'), node.getAttribute('title'), node.innerText].filter(Boolean).join(' ')
+        const active = node.getAttribute('aria-pressed') === 'true' || /取消|已(?:点|收)/.test(text) || /active|selected|liked|collected/i.test(node.className)
+        if (!active) node.click()
+        return { found: true, active }
+      }, feedActionLabels[action])
+      if (!result.found) return { status: 'failed' as const, note: '未找到唯一的' + (action === 'like' ? '点赞' : '收藏') + '控件' }
+      return { status: result.active ? ('skipped' as const) : ('success' as const), ...(result.active && { note: '当前作品已经执行过该操作' }) }
+    }
+    const labels = feedActionLabels[action]
+    const button = page.locator('button,[role="button"],[aria-label],[title]').filter({ visible: true }).filter({ hasText: new RegExp(labels.join('|')) })
+    if ((await button.count()) !== 1) return { status: 'failed' as const, note: '未找到唯一的' + (action === 'comment' ? '评论' : '分享') + '控件' }
+    await button.click()
+    if (action === 'comment') {
+      const text = payload.comment?.trim()
+      if (!text) return { status: 'skipped' as const, note: '模型没有生成评论' }
+      const input = page.locator('textarea:visible,[contenteditable="true"]:visible').last()
+      if ((await input.count()) !== 1) return { status: 'failed' as const, note: '未找到评论输入框' }
+      await input.fill(text)
+      const publish = page.locator('button,[role="button"]').filter({ visible: true }).filter({ hasText: /发布|发送|评论/ })
+      if ((await publish.count()) !== 1) return { status: 'failed' as const, note: '未找到评论发布按钮' }
+      await publish.click()
+      return { status: 'success' as const }
+    }
+    const target = payload.target?.trim()
+    if (!target) return { status: 'failed' as const, note: '没有分享目标' }
+    const recipient = page.getByText(target, { exact: true }).filter({ visible: true })
+    if ((await recipient.count()) !== 1) return { status: 'failed' as const, note: '未找到分享目标' }
+    await recipient.click()
+    const send = page.locator('button,[role="button"]').filter({ visible: true }).filter({ hasText: /发送|分享/ })
+    if ((await send.count()) !== 1) return { status: 'failed' as const, note: '未找到分享发送按钮' }
+    await send.click()
+    return { status: 'success' as const }
   }
 }

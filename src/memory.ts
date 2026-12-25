@@ -92,6 +92,7 @@ export class ChatMemory {
         if (
           who !== '好友' &&
           who !== '我' &&
+          who !== '刷流' &&
           who !== '本账号手动发送' &&
           !(typeof who === 'string' && who.startsWith('群友'))
         )
@@ -104,6 +105,20 @@ export class ChatMemory {
         tokens += cost
       }
       return { lines, tokens, more: false }
+    })
+  }
+  context(account: string, id: string, budget: number) {
+    return this.access((db) => {
+      const summary = db
+        .prepare('SELECT through_seq, body FROM summaries WHERE owner = ? AND peer = ?')
+        .get(account, digest(id)) as { through_seq?: number; body?: string } | undefined
+      const through = summary && typeof summary.body === 'string' && !sensitive(summary.body) ? Number(summary.through_seq) : 0
+      const chunk = this.range(account, id, through, Number.MAX_SAFE_INTEGER, budget)
+      return {
+        summary: through ? summary?.body : undefined,
+        through,
+        ...chunk,
+      }
     })
   }
   saveSummary(account: string, id: string, through: number, summary: string) {

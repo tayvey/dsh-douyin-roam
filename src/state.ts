@@ -28,6 +28,14 @@ const settingsFields = modelSelection.extend({
   merge: bounded(12),
   takeover: bounded(1440, 1),
   logMaxMb: bounded(100000, 1).default(defaults.logMaxMb),
+  feedFrom: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/).default(defaults.feedFrom),
+  feedTo: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/).default(defaults.feedTo),
+  feedMaxVideos: bounded(100000).default(defaults.feedMaxVideos),
+  feedDedupDays: bounded(3650, 1).default(defaults.feedDedupDays),
+  feedLike: z.boolean().default(defaults.feedLike),
+  feedFavorite: z.boolean().default(defaults.feedFavorite),
+  feedComment: z.boolean().default(defaults.feedComment),
+  feedShare: z.boolean().default(defaults.feedShare),
   // Accept retired fields from saved profiles and older settings panels.
   history: z.union([z.boolean(), bounded(40)]).optional(),
   quietFrom: z.string().optional(),
@@ -48,6 +56,29 @@ const scheduledTask = z.strictObject({
   attemptAt: z.number().nonnegative().optional(),
   anchor: id.optional(),
   note: z.string().max(240).optional(),
+})
+const feedRecent = z.strictObject({
+  id,
+  at: z.number().nonnegative(),
+  summary: z.string().max(100),
+  actions: z.array(
+    z.strictObject({
+      action: z.enum(['like', 'favorite', 'comment', 'share']),
+      status: z.enum(['success', 'skipped', 'failed']),
+      target: id.optional(),
+      note: z.string().max(240).optional(),
+    }),
+  ).max(40),
+  status: z.enum(['processed', 'failed']),
+})
+const feedState = z.strictObject({
+  seen: z.array(z.strictObject({ id, at: z.number().nonnegative() })).default([]),
+  recent: z.array(feedRecent).default([]),
+  window: id.optional(),
+  sessionStartedAt: z.number().nonnegative().optional(),
+  sessionCount: bounded(100000).default(0),
+  pausedWindow: id.optional(),
+  lastError: z.string().max(240).optional(),
 })
 
 function migrateSettings<T extends z.infer<typeof settingsFields>>({
@@ -150,6 +181,7 @@ export const schema = z
       ]),
     ),
     scheduled: z.array(scheduledTask).default([]),
+    feed: feedState.default({ seen: [], recent: [], sessionCount: 0 }),
     disclosed: z.array(id).default([]),
     stats,
     statsBuckets: z.array(statsBucket).optional(),
@@ -224,6 +256,7 @@ export function initial(): State {
     seen: [],
     pending: {},
     scheduled: [],
+    feed: { seen: [], recent: [], sessionCount: 0 },
     disclosed: [],
     stats: freshStats(Date.now()),
     statsBuckets: [],

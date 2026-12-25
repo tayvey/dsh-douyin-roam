@@ -24,13 +24,14 @@ import {
   MediaFailure,
   mediaFeedback,
   mediaLabels,
+  describeMedia,
   withoutFrames,
   type MediaRef,
   type MediaPart,
 } from './media.js'
 import { videoInfo } from './video.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
-import { ContextOverflow, type Models, restrictedAction, sensitive, type Usage } from './model.js'
+import { ContextOverflow, type FeedDecision, type Line, type Models, restrictedAction, sensitive, type Usage } from './model.js'
 import { RunLogStore, type RunLogCategory, type RunLogLevel } from './runlog.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
@@ -50,6 +51,10 @@ import {
   type StatsSummary,
   type View,
   states,
+  feedWindow,
+  type FeedAction,
+  type FeedActionResult,
+  type FeedRecent,
 } from './shared.js'
 
 type GroupSource = { row: Bubble; key: string; signature: string }
@@ -81,6 +86,8 @@ const scheduleLateness = 5 * minute
 const scheduleReceiptWindow = 2 * minute
 type PendingReply = Exclude<State['pending'][string], string>
 type ScheduledTask = State['scheduled'][number]
+type FeedOpResult = { status: 'success' | 'skipped' | 'failed'; note?: string }
+const feedMemoryId = '__douyin_roam_feed__'
 const optOut = /别再?自动回|不要自动回|停止自动回|别回了|别再发了|别用AI回/i
 
 function incoming(row: Bubble, member?: (sender: string) => string) {
@@ -234,6 +241,7 @@ export class Roam {
   private epoch = 0
   private alive = true
   private active = false
+  private feedActive = false
   private retries = 0
   private reconnectAt = 0
   private lastPoll = 0
@@ -242,6 +250,7 @@ export class Roam {
   private sessionBrowser?: BrowserChoice
   private activeBrowser?: BrowserKind
   private preview?: AbortController
+  private feedController?: AbortController
   constructor(
     private state: State,
     private persist: (s: State) => Promise<void>,
@@ -254,6 +263,31 @@ export class Roam {
   private today() {
     if (this.state.stats.day !== day(this.clock())) this.state.stats = freshStats(this.clock())
     return this.state.stats
+  }
+  private feedWindow() {
+    return feedWindow(this.state.settings.feedFrom, this.state.settings.feedTo, this.clock())
+  }
+  private feedConfigured() {
+    return !!this.state.settings.feedFrom && !!this.state.settings.feedTo
+  }
+  private feedCanRun() {
+    const window = this.feedWindow()
+    return !!window && this.state.feed.pausedWindow !== window.key
+  }
+  private feedView(): View['feed'] {
+    const window = this.feedWindow()
+    return {
+      configured: this.feedConfigured(),
+      inWindow: !!window,
+      running: this.feedActive && !!window && this.state.feed.pausedWindow !== window.key,
+      paused: !!window && this.state.feed.pausedWindow === window.key,
+      ...(window && { window: window.key }),
+      sessionStartedAt: this.state.feed.sessionStartedAt,
+      sessionCount: this.state.feed.sessionCount,
+      limit: this.state.settings.feedMaxVideos,
+      recent: this.state.feed.recent.slice(0, 20),
+      ...(this.state.feed.lastError && { lastError: this.state.feed.lastError }),
+    }
   }
   view(): View {
     const s = this.state
@@ -279,6 +313,7 @@ export class Roam {
       waiting: [...this.waiting.keys()].filter((id) => this.waiting.get(id) === 'loading'),
       retrying: [...this.retrying].filter(([, r]) => r.at > 0).map(([id]) => id),
       withDraft: [...this.waiting.keys()].filter((id) => this.waiting.get(id) === 'draft'),
+      feed: this.feedView(),
     })
   }
   statistics(range: StatsRange): StatsSummary {
@@ -422,6 +457,265 @@ export class Roam {
       })
     return count > 0
   }
+  private feedUsage: Usage = (metric, count) => {
+    this.recordStat(metric, count)
+    this.log('模型用量已计入统计。', 'model', 'debug', { metric, count }, true)
+  }
+  private feedSeen(id: string) {
+    return this.state.feed.seen.some((item) => item.id === id)
+  }
+  private trimFeedSeen() {
+    const cutoff = this.clock() - this.state.settings.feedDedupDays * 24 * 60 * minute
+    this.state.feed.seen = this.state.feed.seen.filter((item) => item.at >= cutoff)
+  }
+  private async compactFeed(signal: AbortSignal) {
+    const memory = this.memory.context(this.state.account, feedMemoryId, 1000000)
+    const capacity = await this.models.contextWindow(this.state.settings, signal)
+    const window = capacity && Number.isSafeInteger(capacity) && capacity > 0 ? capacity : 8192
+    const budget = Math.floor(window * 0.62)
+    const tokens = memory.tokens + (memory.summary ? Math.ceil(memory.summary.length / 2) : 0)
+    if (tokens < budget * 0.7) return memory
+    if (!memory.lines.length) return memory
+    const target = Math.max(600, Math.floor(budget * 0.4))
+    let used = 0
+    const prefix: Line[] = []
+    for (const line of memory.lines) {
+      const cost = Math.ceil(JSON.stringify(line.line).length / 2) + 1
+      if (prefix.length && used + cost > Math.max(600, tokens - budget * 0.35)) break
+      prefix.push(line.line)
+      used += cost
+      if (used >= target) break
+    }
+    if (!prefix.length) throw new SummaryFailure('刷流上下文接近上限，DSH 尚未完成压缩，已暂停自动刷流。')
+    const summary = await this.models.summarize(
+      this.state.settings,
+      prefix,
+      signal,
+      this.feedUsage,
+      memory.summary,
+      false,
+    )
+    if (!summary || sensitive(summary)) throw new SummaryFailure('刷流上下文压缩结果无效，已暂停自动刷流。')
+    this.memory.saveSummary(this.state.account, feedMemoryId, memory.lines[prefix.length - 1]!.seq, summary)
+    return this.memory.context(this.state.account, feedMemoryId, 1000000)
+  }
+  private async processFeedItem(signal: AbortSignal, expectedEpoch: number) {
+    const item = await this.browser.feedRead(signal, true)
+    if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
+    this.trimFeedSeen()
+    if (this.feedSeen(item.id)) {
+      this.log('推荐流作品已在去重期内处理，已跳过。', 'feed', 'debug', { work: digest(item.id).slice(0, 16) }, true)
+      await this.browser.feedNext(signal)
+      return
+    }
+    const context = await this.compactFeed(signal)
+    if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
+    const candidateList = this.state.settings.feedShare ? this.targets() : []
+    const shareCandidates = candidateList.map(({ id, name }) => ({
+      id,
+      name: `${isGroup(id) ? '群聊' : '好友'}「${name}」`,
+    }))
+    const input = JSON.stringify({
+      作品ID: digest(item.id).slice(0, 16),
+      文案: item.video.video.caption ?? item.title,
+      抖音AI总结: item.video.video.aiSummary,
+      互动数据: item.video.video.stats,
+      字幕: item.video.video.subtitles,
+      弹幕: item.video.video.danmaku,
+      评论: item.video.video.comments,
+      时长秒: item.video.video.duration,
+      抽帧情况: item.video.video.sampling,
+      作品资料是否不足: !item.video.video.aiSummary && !item.title && !item.video.frames.length,
+    })
+    this.log('开始分析推荐流作品。', 'model', 'debug', {
+      work: digest(item.id).slice(0, 16),
+      mediaCount: item.video.frames.length,
+    }, true)
+    const feedContext: Line[] = [
+      ...(context.summary ? [{ who: '刷流' as const, text: '早期刷流记录摘要：' + context.summary }] : []),
+      ...context.lines.map((entry) => entry.line),
+    ]
+    let decision: FeedDecision
+    try {
+      decision = await this.models.feed(
+        this.state.settings,
+        feedContext,
+        input,
+        signal,
+        this.feedUsage,
+        { visual: item.video, candidates: shareCandidates, maxTokens: 1024 },
+      )
+    } catch (error) {
+      if (!(error instanceof MediaFailure)) {
+        const note = error instanceof Error ? error.message.slice(0, 200) : '模型调用失败'
+        this.state.feed.recent.unshift({ id: item.id, at: this.clock(), summary: '模型未能完成判断', actions: [], status: 'failed' })
+        this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
+        this.state.feed.lastError = note
+        this.memory.append(this.state.account, feedMemoryId, [
+          { key: digest('feed-work', this.state.account, item.id), who: '刷流', text: '作品处理失败：' + note },
+        ])
+        await this.save()
+        throw error
+      }
+      this.log('当前模型未能接收推荐流画面，改用作品文字资料判断。', 'feed', 'warn')
+      decision = await this.models.feed(
+        this.state.settings,
+        feedContext,
+        input,
+        signal,
+        this.feedUsage,
+        { visual: withoutFrames(item.video), candidates: shareCandidates, maxTokens: 1024 },
+      )
+    }
+    if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
+    const actions: FeedActionResult[] = []
+    const runAction = async (action: FeedAction, payload: { comment?: string; target?: string } = {}): Promise<FeedOpResult> => {
+      try {
+        const result = await this.browser.feedAction(action, payload, signal)
+        actions.push({ action, ...result, ...(payload.target && { target: digest(payload.target).slice(0, 16) }) })
+        return result
+      } catch (error) {
+        signal.throwIfAborted()
+        const result = { status: 'failed' as const, note: error instanceof Error ? error.message.slice(0, 200) : '操作失败' }
+        actions.push({ action, ...result })
+        return result
+      }
+    }
+    if (decision.like && this.state.settings.feedLike) await runAction('like')
+    else actions.push({ action: 'like', status: 'skipped', note: this.state.settings.feedLike ? '模型未选择点赞' : '点赞权限已关闭' })
+    if (decision.favorite && this.state.settings.feedFavorite) await runAction('favorite')
+    else actions.push({ action: 'favorite', status: 'skipped', note: this.state.settings.feedFavorite ? '模型未选择收藏' : '收藏权限已关闭' })
+    if (decision.comment && this.state.settings.feedComment) await runAction('comment', { comment: decision.comment })
+    else actions.push({ action: 'comment', status: 'skipped', note: this.state.settings.feedComment ? '模型未生成评论' : '评论权限默认关闭' })
+    if (this.state.settings.feedShare && decision.shareTargets.length) {
+      for (const index of decision.shareTargets) {
+        const target = candidateList[index - 1]
+        if (!target || !this.targets().some((entry) => entry.id === target.id)) {
+          actions.push({ action: 'share', status: 'failed', note: '分享目标已移除' })
+          continue
+        }
+        const result = await runAction('share', { target: target.name })
+        if (result.status === 'success')
+          this.memory.append(this.state.account, target.id, [
+            {
+              key: digest('feed-share', this.state.account, item.id, target.id),
+              who: '本账号手动发送',
+              text: `分享了一个抖音视频：${decision.summary}`,
+            },
+          ])
+      }
+    } else actions.push({ action: 'share', status: 'skipped', note: this.state.settings.feedShare ? '模型未选择分享对象' : '分享权限默认关闭' })
+    const at = this.clock()
+    this.state.feed.seen.push({ id: item.id, at })
+    this.state.feed.sessionCount++
+    const record: FeedRecent = {
+      id: item.id,
+      at,
+      summary: decision.summary,
+      actions,
+      status: 'processed',
+    }
+    this.state.feed.recent.unshift(record)
+    this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
+    this.state.feed.lastError = undefined
+    this.memory.append(this.state.account, feedMemoryId, [
+      {
+        key: digest('feed-work', this.state.account, item.id),
+        who: '刷流',
+        text: JSON.stringify({ 作品: item.video.video.caption ?? item.title, 总结: decision.summary, 动作: actions }),
+      },
+    ])
+    this.log('推荐流作品已完成处理。', 'feed', 'info', {
+      work: digest(item.id).slice(0, 16),
+      actions: actions.filter((action) => action.status === 'success').length,
+      failures: actions.filter((action) => action.status === 'failed').length,
+    })
+    await this.save()
+    if (this.state.settings.feedMaxVideos && this.state.feed.sessionCount >= this.state.settings.feedMaxVideos) {
+      this.state.feed.pausedWindow = this.state.feed.window
+      this.feedActive = false
+      this.log('已达到本时间窗的视频数量上限，刷流已停止。', 'feed', 'info')
+      await this.save()
+      return
+    }
+    if (!this.feedCanRun()) {
+      this.feedActive = false
+      await this.save()
+      return
+    }
+    await this.browser.feedNext(signal)
+  }
+  private beginFeedWindow() {
+    const window = this.feedWindow()
+    if (!window || !this.feedCanRun()) {
+      this.feedActive = false
+      return
+    }
+    if (this.state.feed.window !== window.key) {
+      this.state.feed.window = window.key
+      this.state.feed.sessionStartedAt = this.clock()
+      this.state.feed.sessionCount = 0
+      this.state.feed.pausedWindow = undefined
+      this.state.feed.lastError = undefined
+      this.log('进入自动刷流时间窗，开始处理推荐视频。', 'feed', 'info', {
+        window: window.key,
+        start: window.start,
+        end: window.end,
+      })
+    }
+    this.feedActive = true
+  }
+  private async runFeed() {
+    this.beginFeedWindow()
+    if (!this.feedActive || !this.feedCanRun()) return
+    const epoch = this.epoch
+    const controller = new AbortController()
+    this.feedController = controller
+    try {
+      await this.processFeedItem(controller.signal, epoch)
+    } catch (error) {
+      if (epoch !== this.epoch || controller.signal.aborted) return
+      if (error instanceof LoginRequired) return await this.awaitLogin(error.kind)
+      if (error instanceof SummaryFailure) {
+        this.feedActive = false
+        this.state.feed.lastError = error.message.slice(0, 240)
+        await this.save()
+        return
+      }
+      this.state.feed.lastError = error instanceof Notice ? error.message.slice(0, 240) : '推荐流处理失败'
+      this.log(this.state.feed.lastError + '，将继续复查。', 'feed', 'warn')
+      await this.save()
+      if (this.feedActive && this.feedCanRun()) {
+        try {
+          await this.browser.feedNext(controller.signal)
+        } catch {
+          this.feedActive = false
+        }
+      }
+    } finally {
+      if (this.feedController === controller) this.feedController = undefined
+    }
+  }
+  async stopFeed() {
+    const window = this.feedWindow()
+    if (!window) throw new Notice('当前不在自动刷流时间窗内。')
+    this.state.feed.pausedWindow = window.key
+    this.feedActive = false
+    this.feedController?.abort()
+    this.feedController = undefined
+    this.log('已停止本时间窗的自动刷流，下一时间窗会自动恢复。', 'feed', 'info')
+    await this.save()
+  }
+  async clearFeedMemory() {
+    if (!this.state.account) throw new Notice('请先确认要清空刷流记忆的抖音账号。')
+    this.feedController?.abort()
+    this.feedController = undefined
+    this.memory.clear(this.state.account, feedMemoryId)
+    this.state.feed = { seen: [], recent: [], sessionCount: 0 }
+    this.feedActive = this.feedCanRun()
+    this.log('已清空当前账号的刷流上下文和作品去重记录。', 'feed', 'info')
+    await this.save()
+  }
   private retryFriend(id: string, detail: string) {
     this.cancel(id)
     this.listening.delete(id)
@@ -442,6 +736,7 @@ export class Roam {
     this.epoch++
     this.reconnectAt = 0
     this.active = false
+    this.feedActive = false
     for (const id of this.batches.keys()) this.cancel(id)
     this.listening.clear()
     this.waiting.clear()
@@ -450,6 +745,8 @@ export class Roam {
     this.late.clear()
     this.preview?.abort()
     this.preview = undefined
+    this.feedController?.abort()
+    this.feedController = undefined
   }
   private allowed(id: string) {
     const f = this.targets().find((f) => f.id === id)
@@ -490,6 +787,7 @@ export class Roam {
   async control(op: 'connect' | 'manual' | 'start' | 'pause' | 'stop' | 'logout' | 'prepareUpdate') {
     const login = needsLogin(this.phase, this.state.account)
     const takingOver = this.phase === 'manualLogin' || this.phase === 'manual'
+    const preserveFeed = op === 'pause' && this.feedActive && this.feedCanRun()
     if (op === 'pause' || op === 'stop' || (op === 'manual' && !login && !takingOver))
       for (const id of Object.keys(this.state.positions)) this.historyOnly(id)
     if (op === 'pause') {
@@ -549,7 +847,8 @@ export class Roam {
           )
         } else if (op === 'pause') {
           await this.browser.release()
-          if (!this.browser.alive()) this.status('stopped', '已暂停')
+          if (preserveFeed && this.browser.alive()) await this.identify(true)
+          else if (!this.browser.alive()) this.status('stopped', '已暂停')
           else this.status('ready', '已暂停，待发内容已取消。')
         } else if (op === 'start') {
           await this.browser.release()
@@ -673,27 +972,43 @@ export class Roam {
       if (epoch !== this.epoch) return
     }
     this.checked = this.clock()
-    if (this.state.autoReply && !this.hasTarget()) {
+    const feedReady = this.feedCanRun()
+    if (this.state.autoReply && !this.hasTarget() && !feedReady) {
       this.active = false
+      this.feedActive = false
       this.status('ready', '自动回复已开启，正在等待添加可回复的好友或群聊。')
       return
     }
-    if (this.state.autoReply && !this.active) {
+    if ((this.state.autoReply || feedReady) && !this.active) {
       try {
         await this.models.check(this.state.settings)
       } catch (e) {
         if (epoch !== this.epoch) return
-        if (this.state.autoReply) this.waitForModel(e)
+        if (this.state.autoReply || feedReady) this.waitForModel(e)
         else this.status('ready', '后台已连接，AI 回复已暂停。')
         return
       }
       if (epoch !== this.epoch) return
       // The switch, settings or friend list may have changed during the check.
-      this.active = this.state.autoReply
+      this.feedActive = this.feedCanRun()
+      this.active = (this.state.autoReply && this.hasTarget()) || this.feedActive
     }
-    if (this.active && this.state.autoReply) {
-      this.status('running', '自动回复已启用，仅处理指定好友和群聊。')
-    } else this.status('ready', '后台已连接，AI 回复已暂停。开启后只处理新消息。')
+    this.feedActive = this.feedCanRun()
+    this.active = (this.state.autoReply && this.hasTarget()) || this.feedActive
+    if (this.active) {
+      this.status(
+        'running',
+        this.state.autoReply && this.feedActive
+          ? '自动回复和自动刷流已启用。'
+          : this.state.autoReply
+            ? '自动回复已启用，仅处理指定好友和群聊。'
+            : '自动刷流已启用。',
+      )
+    } else
+      this.status(
+        'ready',
+        this.feedConfigured() ? '后台已连接，AI 回复和自动刷流均未运行。' : '后台已连接，AI 回复已暂停。',
+      )
   }
   private waitForModel(error: unknown) {
     this.cancelWork()
@@ -705,6 +1020,15 @@ export class Roam {
   async configure(settings: Settings, revision: number) {
     if (this.state.revision !== revision) throw new Notice('配置已更新，请刷新设置再保存。')
     const previousSettings = this.state.settings
+    const feedChanged =
+      settings.feedFrom !== previousSettings.feedFrom ||
+      settings.feedTo !== previousSettings.feedTo ||
+      settings.feedMaxVideos !== previousSettings.feedMaxVideos ||
+      settings.feedDedupDays !== previousSettings.feedDedupDays ||
+      settings.feedLike !== previousSettings.feedLike ||
+      settings.feedFavorite !== previousSettings.feedFavorite ||
+      settings.feedComment !== previousSettings.feedComment ||
+      settings.feedShare !== previousSettings.feedShare
     const onlyLogLimitChanged =
       settings.logMaxMb !== previousSettings.logMaxMb &&
       Object.keys(settings).every(
@@ -723,7 +1047,19 @@ export class Roam {
     }
     const epoch = this.epoch
     if (settings.logMaxMb !== previousSettings.logMaxMb) await this.runLog?.setMaxMb(settings.logMaxMb)
+    if (feedChanged) {
+      this.feedController?.abort()
+      this.feedController = undefined
+      this.feedActive = false
+      this.state.feed.window = undefined
+      this.state.feed.pausedWindow = undefined
+      this.state.feed.sessionCount = 0
+    }
     this.state.settings = settings
+    if (feedChanged) {
+      this.beginFeedWindow()
+      this.active = (this.state.autoReply && this.hasTarget()) || this.feedActive
+    }
     this.state.revision++
     await this.save()
     if (refresh)
@@ -1964,7 +2300,10 @@ export class Roam {
           if (!session) return await this.awaitLogin('login')
           if (this.phase === 'ready') {
             this.retries = 0
-            if (this.state.autoReply && this.hasTarget() && this.clock() - this.checked >= 30000)
+            if (
+              this.feedCanRun() ||
+              ((this.state.autoReply && this.hasTarget()) && this.clock() - this.checked >= 30000)
+            )
               await this.identify(true)
             return
           }
@@ -1984,7 +2323,7 @@ export class Roam {
             if (epoch !== this.epoch) return
             await this.identify(true)
           }
-          for (const f of this.targets()) {
+          for (const f of this.state.autoReply ? this.targets() : []) {
             if (epoch !== this.epoch) return
             const group = isGroup(f.id)
             const pending = this.state.pending[f.id]
@@ -2081,9 +2420,13 @@ export class Roam {
             if (b && !b.controller && b.due <= this.clock() && this.allowed(f.id)) this.generate(f.id, b)
             await this.runScheduled(f, rows)
           }
-          if (this.active && !this.hasTarget()) {
+          if (this.feedActive && this.feedCanRun()) await this.runFeed()
+          if (this.active && !this.hasTarget() && !this.feedCanRun()) {
             this.cancelWork()
-            this.status('ready', '自动回复已开启，正在等待添加可回复的好友或群聊。')
+            this.status(
+              'ready',
+              this.state.autoReply ? '自动回复已开启，正在等待添加可回复的好友或群聊。' : '当前不在自动刷流时间窗内。',
+            )
             await this.browser.release()
           }
           if (epoch === this.epoch) this.retries = 0

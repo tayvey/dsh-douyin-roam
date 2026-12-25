@@ -156,6 +156,7 @@ type Notice =
   | { kind: 'error' | 'success'; text: string }
   | { kind: 'logout'; account: string }
   | { kind: 'forget'; revision: number; friend?: Choice }
+  | { kind: 'feedClear'; revision: number }
 export function Panel({ updates }: { updates: Updates }) {
   const takeoverHint = React.useId()
   const replyHint = React.useId()
@@ -316,7 +317,8 @@ export function Panel({ updates }: { updates: Updates }) {
   const login = needsLogin(v.phase, v.account)
   const confirmLogout = notice?.kind === 'logout' && notice.account === v.account
   const forget = notice?.kind === 'forget' && notice.revision === v.revision ? notice : undefined
-  const confirm = confirmLogout || forget
+  const feedClear = notice?.kind === 'feedClear' && notice.revision === v.revision
+  const confirm = confirmLogout || forget || feedClear
   const message = notice?.kind === 'success' ? notice.text : ''
   const connectLabel =
     v.phase === 'manual' ? '恢复后台' : v.phase === 'unconfirmed' ? '重新核对账号' : '开始抖音漫游'
@@ -406,6 +408,8 @@ export function Panel({ updates }: { updates: Updates }) {
                           : '将清空当前账号的全部本机记忆，包括已移除的好友和群聊'}
                         ，并取消相应的待发回复。此操作无法撤销，不影响抖音聊天记录，也不会删除 DSH 附件。
                       </>
+                    ) : feedClear ? (
+                      '将清空当前账号的刷流上下文、作品去重记录和最近刷流列表。此操作无法撤销，不影响好友和群聊记忆。'
                     ) : (
                       '将关闭专用浏览器，清除本机登录、好友名单、群聊名单和账号设置。保留本机聊天记忆和浏览器选择。此操作无法撤销，不影响其他设备。'
                     )}
@@ -415,6 +419,7 @@ export function Panel({ updates }: { updates: Updates }) {
                       className="main danger"
                       disabled={busy}
                       onClick={() => {
+                        if (feedClear) return run({ op: 'clearFeedMemory', revision: v.revision }, '已清空当前账号的刷流记忆')
                         if (!forget) return run({ op: 'logout' })
                         const { friend, revision } = forget
                         return friend
@@ -430,7 +435,7 @@ export function Panel({ updates }: { updates: Updates }) {
                           : run({ op: 'forgetAll', revision }, '已清空当前账号的全部本机记忆')
                       }}
                     >
-                      {forget ? '确认清空' : '确认清除并退出'}
+                      {feedClear || forget ? '确认清空' : '确认清除并退出'}
                     </button>
                     <button autoFocus onClick={() => setNotice(undefined)}>
                       取消
@@ -781,6 +786,90 @@ export function Panel({ updates }: { updates: Updates }) {
               })}
             </div>
           )}
+          {tab === 'feed' && (
+            <>
+              <div className="box">
+                <div className="bar">
+                  <div className="grow">
+                    <h3>推荐流自动刷流</h3>
+                    <p className="muted">在指定时间窗内读取推荐视频，先用抖音 AI 总结，缺少总结时固定抽取 20 帧，再由所选模型决定互动。</p>
+                  </div>
+                  {v.feed.running && (
+                    <button type="button" disabled={busy} onClick={() => run({ op: 'stopFeed' }, '已停止本时间窗的自动刷流')}>
+                      停止本次刷流
+                    </button>
+                  )}
+                </div>
+                <div className="grid">
+                  <label>
+                    开始时间
+                    <input type="time" value={s.feedFrom} onChange={(e) => update('feedFrom', e.target.value)} />
+                  </label>
+                  <label>
+                    结束时间
+                    <input type="time" value={s.feedTo} onChange={(e) => update('feedTo', e.target.value)} />
+                  </label>
+                  <label>
+                    每个时间窗最多处理视频数
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={s.feedMaxVideos || ''}
+                      placeholder="不限制"
+                      onChange={(e) => update('feedMaxVideos', Number(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label>
+                    作品去重保留天数
+                    <input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      value={s.feedDedupDays}
+                      onChange={(e) => update('feedDedupDays', Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+                <small>
+                  未填写完整时间窗时自动刷流停用。视频数量上限留空或填 0 时，会一直处理到时间窗结束。起止时间相同表示全天运行，支持跨午夜时间窗。
+                </small>
+              </div>
+              <div className="box">
+                <h3>允许模型执行的互动</h3>
+                <div className="grid rules">
+                  {([
+                    ['feedLike', '点赞', '允许模型逐条决定是否点赞，已点赞作品不会重复点击。'],
+                    ['feedFavorite', '收藏', '允许模型逐条决定是否收藏，已收藏作品不会重复点击。'],
+                    ['feedComment', '评论', '允许模型生成并直接发布一条不超过 100 字的评论。'],
+                    ['feedShare', '分享', '允许模型选择名单中的好友或群聊发送抖音原生作品卡片。'],
+                  ] as const).map(([key, label, hint]) => (
+                    <label className="check" key={key}>
+                      <input type="checkbox" checked={s[key]} onChange={(e) => update(key, e.target.checked)} />
+                      <span>{label}<small>{hint}</small></span>
+                    </label>
+                  ))}
+                </div>
+                <small>评论和分享默认关闭。分享目标使用「指定好友」和「指定群聊」中已经配置的对象，暂时停用的对象也可能被模型选择。</small>
+              </div>
+              <div className="box">
+                <div className="bar"><h3 className="grow">本次刷流状态</h3><span className="muted">{v.feed.running ? '运行中' : v.feed.paused ? '本时间窗已停止' : v.feed.inWindow ? '等待启动' : '不在时间窗内'}</span></div>
+                <div className="numbers">
+                  <div><small>本时间窗已处理</small><strong>{v.feed.sessionCount.toLocaleString('zh-CN')}{v.feed.limit ? ' / ' + v.feed.limit : ''}</strong></div>
+                  <div><small>最近记录</small><strong>{v.feed.recent.length}</strong></div>
+                </div>
+                {v.feed.lastError && <p className="guide" role="status">{v.feed.lastError}</p>}
+                {!!v.feed.recent.length && (
+                  <div className="row">
+                    {v.feed.recent.slice(0, 8).map((item) => (
+                      <p className="muted" key={item.id + item.at}>{new Date(item.at).toLocaleString('zh-CN')} · {item.summary} · {item.actions.filter((a) => a.status === 'success').length} 个动作成功</p>
+                    ))}
+                  </div>
+                )}
+                <button type="button" disabled={busy || !v.account} onClick={() => setNotice({ kind: 'feedClear', revision: v.revision })}>清空刷流记忆</button>
+              </div>
+            </>
+          )}
           {tab === 'reply' && (
             <>
               <div className="box">
@@ -895,7 +984,7 @@ export function Panel({ updates }: { updates: Updates }) {
               </div>
             </>
           )}
-          {(tab === 'config' || tab === 'reply' || tab === 'logs') && (
+          {(tab === 'config' || tab === 'reply' || tab === 'feed' || tab === 'logs') && (
             <div className="save">
               {tab !== 'logs' && !s.persona.trim() && (
                 <small>请在「运行配置」中填写性格，或采用 AI 生成的性格。</small>
@@ -910,6 +999,8 @@ export function Panel({ updates }: { updates: Updates }) {
                         ? '运行配置 · '
                         : dirty.current.has('logs')
                           ? '统计 · '
+                          : dirty.current.has('feed')
+                            ? '自动刷流 · '
                           : '自动回复 · ')}
                   {!changed
                     ? '设置已同步'

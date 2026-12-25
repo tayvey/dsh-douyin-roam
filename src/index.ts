@@ -31,6 +31,8 @@ const action = z.union([
   z.strictObject({ op: z.literal('forgetAll'), revision: z.number().int().nonnegative() }),
   z.strictObject({ op: z.literal('statistics'), range: z.enum(['24h', '3d', '7d']) }),
   z.strictObject({ op: z.literal('openLogs') }),
+  z.strictObject({ op: z.literal('stopFeed') }),
+  z.strictObject({ op: z.literal('clearFeedMemory'), revision: z.number().int().nonnegative() }),
   z.strictObject({ op: z.literal('efforts'), provider: z.string().max(512), model: z.string().max(512) }),
   z.strictObject({ op: z.literal('configure'), settings, revision: z.number().int().nonnegative() }),
   z.strictObject({ op: z.literal('setBrowser'), browser: browserChoice, previous: browserChoice }),
@@ -99,7 +101,7 @@ export function controller(engine: Roam, models: Models) {
       if (!parsed.success) throw new Notice('请检查填写内容后重试。')
       const a = parsed.data
       if (
-        (a.op === 'forgetAll' || (a.op === 'friend' && a.action === 'forget')) &&
+        (a.op === 'forgetAll' || a.op === 'clearFeedMemory' || (a.op === 'friend' && a.action === 'forget')) &&
         a.revision !== engine.view().revision
       )
         throw new Notice('账号或设置已变化，请重新确认要清空的记忆。')
@@ -108,6 +110,12 @@ export function controller(engine: Roam, models: Models) {
           return json(engine.statistics(a.range))
         case 'openLogs':
           return json(await engine.openLogs())
+        case 'stopFeed':
+          await engine.stopFeed()
+          break
+        case 'clearFeedMemory':
+          await engine.clearFeedMemory()
+          break
         case 'catalog':
           return json(await models.catalog())
         case 'efforts':

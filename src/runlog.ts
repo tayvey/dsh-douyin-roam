@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline'
 import { dataRoot, Notice } from './state.js'
 
 export type RunLogLevel = 'debug' | 'info' | 'warn' | 'error'
-export type RunLogCategory = 'state' | 'browser' | 'message' | 'model' | 'send' | 'storage' | 'runtime'
+export type RunLogCategory = 'state' | 'browser' | 'message' | 'model' | 'send' | 'feed' | 'storage' | 'runtime'
 export type RunLogEntry = {
   at: number
   level: RunLogLevel

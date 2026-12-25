@@ -322,7 +322,7 @@ test('top navigation separates login, configuration, friends, replies and statis
   const tabs = [...document.querySelectorAll('[role=tablist] [role=tab]')]
   assert.deepEqual(
     tabs.map((el) => el.textContent),
-    ['账号登录', '运行配置', '指定好友', '指定群聊', '自动回复', '统计'],
+    ['账号登录', '运行配置', '指定好友', '指定群聊', '自动回复', '自动刷流', '统计'],
   )
   assert.equal(tabs[0].getAttribute('aria-selected'), 'true')
   const account = await tab('账号登录')
@@ -628,10 +628,10 @@ test('left, right, Home and End activate the focused tab and wrap within the nav
   const tabs = [...document.querySelectorAll('[role=tab]')]
   tabs[0].focus()
   for (const [key, index] of [
-    ['ArrowLeft', 5],
+    ['ArrowLeft', 6],
     ['ArrowRight', 0],
     ['ArrowRight', 1],
-    ['End', 5],
+    ['End', 6],
     ['Home', 0],
   ]) {
     await act(async () => {
