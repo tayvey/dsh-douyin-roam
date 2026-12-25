@@ -545,8 +545,9 @@ export class Roam {
   private async processFeedItem(signal: AbortSignal, expectedEpoch: number) {
     const item = await this.browser.feedRead(signal, true)
     if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
-    if (item.advertisement) {
-      this.log('推荐流识别到广告，未交给模型，直接跳过。', 'feed', 'info', {
+    if (item.advertisement || item.livestream) {
+      const skippedKind = item.advertisement ? '广告' : '直播'
+      this.log(`推荐流识别到${skippedKind}，未交给模型，直接跳过。`, 'feed', 'info', {
         work: digest(item.id).slice(0, 16),
       })
       this.state.feed.seen.push({ id: item.id, at: this.clock() })
@@ -554,7 +555,7 @@ export class Roam {
       this.state.feed.recent.unshift({
         id: item.id,
         at: this.clock(),
-        summary: '广告，已跳过',
+        summary: skippedKind + '，已跳过',
         actions: [],
         status: 'processed',
       })
@@ -755,6 +756,14 @@ export class Roam {
         this.feedActive = false
         this.feedRetryAt = this.clock() + 30000
         this.state.feed.lastError = '推荐流页面需要验证，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
+        this.log(this.state.feed.lastError, 'feed', 'warn')
+        await this.save()
+        return
+      }
+      if (error instanceof ChatLoading) {
+        this.feedActive = false
+        this.feedRetryAt = this.clock() + 30000
+        this.state.feed.lastError = '推荐流页面暂时无法读取，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
         this.log(this.state.feed.lastError, 'feed', 'warn')
         await this.save()
         return

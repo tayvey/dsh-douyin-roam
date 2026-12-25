@@ -24,8 +24,9 @@ import { dataRoot, digest, Notice, profileId } from './state.js'
 export { FriendUnavailable }
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
+type FeedIdentity = { id: string; title?: string; advertisement: boolean; livestream: boolean }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
-export type FeedItem = { id: string; title?: string; advertisement?: boolean; video?: VideoPart }
+export type FeedItem = { id: string; title?: string; advertisement?: boolean; livestream?: boolean; video?: VideoPart }
 export type FeedAction = 'like' | 'favorite' | 'comment' | 'share'
 export type FeedActionResult = { status: 'success' | 'skipped' | 'failed'; note?: string }
 export type Bubble = {
@@ -145,7 +146,7 @@ const feedActionLabels: Record<FeedAction, string[]> = {
   comment: ['评论'],
   share: ['分享'],
 }
-async function feedIdentity(page: Page) {
+async function feedIdentity(page: Page): Promise<FeedIdentity | undefined> {
   return page.evaluate((selector) => {
     const visible = (el: Element) => !!el.getClientRects().length
     const roots = [...document.querySelectorAll<HTMLElement>(selector)].filter(visible)
@@ -154,7 +155,16 @@ async function feedIdentity(page: Page) {
     const id = root.getAttribute('data-e2e-vid')
     if (!id || !/^\d{6,22}$/.test(id)) return
     const key = Object.keys(root).find((item) => item.startsWith('__reactFiber$'))
-    type Work = { awemeId?: string; desc?: string; stats?: Record<string, unknown> }
+    type Work = {
+      awemeId?: string
+      desc?: string
+      stats?: Record<string, unknown>
+      isAds?: boolean
+      rawAdData?: unknown
+      cellRoom?: unknown
+      liveRoom?: unknown
+      liveRoomId?: unknown
+    }
     type Fiber = { return?: Fiber; memoizedProps?: { awemeInfo?: Work; item?: Work } }
     let fiber = key ? (root as unknown as Record<string, Fiber>)[key] : undefined
     let work: Work | undefined
@@ -163,8 +173,17 @@ async function feedIdentity(page: Page) {
       if (work?.awemeId) break
     }
     const text = root.innerText?.slice(0, 1200) || ''
-    const advertisement = /(?:^|[\s·])广告(?:$|[\s·])/.test(text)
-    return { id, title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined, advertisement }
+    const visibleText = (selector: string, pattern: RegExp) =>
+      [...root.querySelectorAll<HTMLElement>(selector)].some(
+        (el) => visible(el) && pattern.test((el.innerText || el.textContent || '').trim()),
+      )
+    const advertisement = work?.isAds === true || !!work?.rawAdData || visibleText('span,div', /^广告$/)
+    const livestream =
+      !!work?.cellRoom ||
+      !!work?.liveRoom ||
+      !!work?.liveRoomId ||
+      visibleText('span,div', /^(?:直播中|正在直播|进入直播间|直播回放)$/)
+    return { id, title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined, advertisement, livestream }
   }, feedRootSelector)
 }
 
@@ -1078,12 +1097,49 @@ export class DouyinBrowser implements Channel {
       this.feed = page
     }
     signal.throwIfAborted()
-    const pathname = new URL(page.url()).pathname
-    if (pathname !== '/' && pathname !== '/jingxuan')
-      await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
-    if (await blocked(page)) throw new LoginRequired('verify')
+    const url = new URL(page.url())
+    if (url.origin !== base || url.pathname !== '/' || url.searchParams.get('recommend') !== '1')
+      await page.goto(base + '/?recommend=1&from_nav=1', { waitUntil: 'domcontentloaded' })
     if (!(await this.hasSession())) throw new LoginRequired('login')
+    // Do not use the account-wide blocked() detector on the background feed
+    // page. Douyin can leave a stale captcha iframe or challenge marker in a
+    // feed card even while the visible takeover page is usable. The feed is
+    // considered readable only when feedIdentity/feedRead can find a work.
+    await this.dismissFeedGuide(page, signal)
     return page
+  }
+  private async dismissFeedGuide(page: Page, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const result = await page.evaluate(() => {
+      const visible = (el: Element) => el.getClientRects().length > 0
+      const root = document.querySelector('.recommend-slidelist')
+      if (!root || new URL(location.href).searchParams.get('recommend') !== '1') return { found: false }
+      const masks = [...root.querySelectorAll<HTMLElement>('[data-e2e="recommend-guide-mask"]')].filter(visible)
+      if (!masks.length) return { found: false }
+      if (masks.length !== 1) return { found: true, dismissed: false }
+      const mask = masks[0]!
+      const text = (mask.innerText || '').replace(/\s+/g, ' ')
+      const buttons = [...mask.querySelectorAll<HTMLButtonElement>('button')].filter(
+        (button) => visible(button) && button.innerText.trim() === '我知道了',
+      )
+      if (
+        !text.includes('查看更多推荐视频') ||
+        !text.includes('键盘上下键') ||
+        buttons.length !== 1 ||
+        mask.closest('.componentsRightPanelwrapper, [role="dialog"], [aria-modal="true"]')
+      )
+        return { found: true, dismissed: false }
+      buttons[0]!.click()
+      return { found: true, dismissed: true }
+    })
+    signal.throwIfAborted()
+    if (result.found && !result.dismissed) throw new ChatLoading('推荐流的操作引导尚未能安全关闭')
+    if (result.dismissed) {
+      await page
+        .locator('.recommend-slidelist [data-e2e="recommend-guide-mask"]')
+        .waitFor({ state: 'detached', timeout: 1500 })
+        .catch(() => {})
+    }
   }
   async feedRead(signal: AbortSignal, vision = true): Promise<FeedItem> {
     const page = await this.feedPage(signal)
@@ -1096,7 +1152,13 @@ export class DouyinBrowser implements Channel {
       await wait(180)
     }
     if (!info) throw new ChatLoading('推荐流尚未加载出作品')
-    if (info.advertisement) return { id: info.id, ...(info.title && { title: info.title }), advertisement: true }
+    if (info.advertisement || info.livestream)
+      return {
+        id: info.id,
+        ...(info.title && { title: info.title }),
+        ...(info.advertisement && { advertisement: true }),
+        ...(info.livestream && { livestream: true }),
+      }
     const root = page.locator('[data-e2e-vid="' + info.id + '"]:visible').first()
     const ref: MediaRef = { kind: 'share', message: 'feed:' + info.id, item: info.id, title: info.title }
     const video = await readClip(page, root, ref, signal, vision)
@@ -1106,7 +1168,7 @@ export class DouyinBrowser implements Channel {
   async feedNext(signal: AbortSignal) {
     const page = await this.feedPage(signal)
     const before = (await feedIdentity(page))?.id
-    await page.mouse.wheel(0, Math.max(500, (page.viewportSize()?.height ?? 840) * 0.82))
+    await page.keyboard.press('ArrowDown')
     const deadline = Date.now() + 8000
     while (Date.now() < deadline) {
       signal.throwIfAborted()

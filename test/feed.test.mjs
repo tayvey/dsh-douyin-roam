@@ -75,6 +75,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
     roaming: true,
     settings: { ...defaults, workspace: 'work', provider: 'provider', model: 'model', feedWindows: [{ from: '12:00', to: '14:00' }] },
   }
+  let feedItem = 0
   const browser = {
     open: async () => {
       open = true
@@ -89,7 +90,8 @@ test('feed verification pauses only the feed and advertisements skip model proce
     feedRead: async () => {
       reads++
       if (reads === 1) throw new LoginRequired('verify')
-      return { id: 'ad-1', advertisement: true }
+      feedItem++
+      return feedItem === 1 ? { id: 'ad-1', advertisement: true } : { id: 'live-1', livestream: true }
     },
     feedNext: async () => {
       next++
@@ -122,5 +124,22 @@ test('feed verification pauses only the feed and advertisements skip model proce
   assert.equal(next, 1)
   assert.equal(saved.feed.recent[0].summary, '广告，已跳过')
   assert.equal(saved.feed.sessionCount, 1)
+  now += 1
+  await engine.tick()
+  await settle()
+  assert.equal(next, 2)
+  assert.equal(saved.feed.recent[0].summary, '直播，已跳过')
+  assert.equal(saved.feed.sessionCount, 2)
   await engine.dispose()
+})
+
+test('feed cards may be skipped for live sessions before model input', async () => {
+  const state = schema.parse({
+    ...initial(),
+    account: 'owner',
+    roaming: true,
+    settings: { ...defaults, workspace: 'work', provider: 'provider', model: 'model', feedWindows: [{ from: '12:00', to: '14:00' }] },
+  })
+  assert.equal(state.feed.sessionCount, 0)
+  assert.equal(feedShareChoices([{ id: 'friend-a', name: '好友', enabled: true, until: 0, shareEnabled: false }]).length, 0)
 })

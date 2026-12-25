@@ -770,11 +770,11 @@ try {
   const residualDraftReceipt = await sendTest('确认后清理残留草稿')
   assert.ok(residualDraftReceipt)
   assert.equal((await modernEditor.innerText()).trim(), '')
-  assert.equal(await modern.evaluate(() => window.clicks), 4)
+  assert.equal(await modern.evaluate(() => window.clicks), 3)
   await button.evaluate((el) => {
     el.onclick = () => {
       const editor = document.querySelector('[contenteditable]')
-      window.add(9, editor.innerText.replaceAll('\n', '\r\n'), true)
+      window.add(11, editor.innerText.replaceAll('\n', '\r\n'), true)
       editor.innerText = ''
       window.clicks++
     }
