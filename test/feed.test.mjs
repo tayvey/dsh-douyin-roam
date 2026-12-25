@@ -3,6 +3,9 @@ import test from 'node:test'
 import { decodeFeed } from '../lib/model.js'
 import { defaults, feedShareChoices, feedWindow } from '../lib/shared.js'
 import { initial, schema } from '../lib/state.js'
+import { Roam } from '../lib/engine.js'
+import { LoginRequired } from '../lib/browser.js'
+import { setImmediate as settle } from 'node:timers/promises'
 
 test('feed defaults are disabled and a configured window persists', () => {
   const state = schema.parse(initial())
@@ -58,4 +61,66 @@ test('only contacts with an explicit sharing permission become feed share candid
     { id: 'group:123456', name: '群聊', enabled: true, until: 0, shareEnabled: true },
   ]
   assert.deepEqual(feedShareChoices(contacts).map((item) => item.id), ['friend-b', 'group:123456'])
+})
+
+test('feed verification pauses only the feed and advertisements skip model processing', async () => {
+  let now = new Date(2026, 11, 25, 13).valueOf()
+  let open = false
+  let reads = 0
+  let next = 0
+  const state = {
+    ...initial(),
+    account: 'owner',
+    accountName: '账号',
+    roaming: true,
+    settings: { ...defaults, workspace: 'work', provider: 'provider', model: 'model', feedWindows: [{ from: '12:00', to: '14:00' }] },
+  }
+  const browser = {
+    open: async () => {
+      open = true
+    },
+    close: async () => {
+      open = false
+    },
+    alive: () => open,
+    hasSession: async () => true,
+    identity: async () => ({ kind: 'ready', id: 'owner', label: '账号' }),
+    release: async () => {},
+    feedRead: async () => {
+      reads++
+      if (reads === 1) throw new LoginRequired('verify')
+      return { id: 'ad-1', advertisement: true }
+    },
+    feedNext: async () => {
+      next++
+    },
+    feedAction: async () => ({ status: 'skipped' }),
+    groups: async () => ({ items: [], partial: false }),
+    mutuals: async () => ({ items: [], partial: false }),
+    inspect: async () => '好友',
+    read: async () => [],
+    media: async () => undefined,
+    send: async () => false,
+    reopenIfEmpty: async () => false,
+    erase: async () => {},
+  }
+  const models = { check: async () => {}, contextWindow: async () => 8192 }
+  let saved = state
+  const engine = new Roam(state, async (value) => (saved = value), browser, models, () => now)
+  await engine.control('connect')
+  await engine.control('start')
+  await engine.tick()
+  await settle()
+  assert.equal(engine.view().phase, 'running')
+  assert.equal(engine.view().feed.running, false)
+  assert.match(engine.view().feed.lastError, /验证/)
+  now += 30000
+  await engine.tick()
+  await settle()
+  assert.equal(engine.view().phase, 'running')
+  assert.equal(reads, 2)
+  assert.equal(next, 1)
+  assert.equal(saved.feed.recent[0].summary, '广告，已跳过')
+  assert.equal(saved.feed.sessionCount, 1)
+  await engine.dispose()
 })

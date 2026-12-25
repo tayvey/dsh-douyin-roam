@@ -253,6 +253,7 @@ export class Roam {
   private activeBrowser?: BrowserKind
   private preview?: AbortController
   private feedController?: AbortController
+  private feedRetryAt = 0
   constructor(
     private state: State,
     private persist: (s: State) => Promise<void>,
@@ -544,6 +545,31 @@ export class Roam {
   private async processFeedItem(signal: AbortSignal, expectedEpoch: number) {
     const item = await this.browser.feedRead(signal, true)
     if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
+    if (item.advertisement) {
+      this.log('推荐流识别到广告，未交给模型，直接跳过。', 'feed', 'info', {
+        work: digest(item.id).slice(0, 16),
+      })
+      this.state.feed.seen.push({ id: item.id, at: this.clock() })
+      this.state.feed.sessionCount++
+      this.state.feed.recent.unshift({
+        id: item.id,
+        at: this.clock(),
+        summary: '广告，已跳过',
+        actions: [],
+        status: 'processed',
+      })
+      this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
+      this.recordFeedStats([], 1)
+      await this.save()
+      if (this.state.settings.feedMaxVideos && this.state.feed.sessionCount >= this.state.settings.feedMaxVideos) {
+        this.state.feed.pausedWindow = this.state.feed.window
+        this.feedActive = false
+        return
+      }
+      await this.browser.feedNext(signal)
+      return
+    }
+    if (!item.video) throw new MediaChanged()
     this.trimFeedSeen()
     if (this.feedSeen(item.id)) {
       this.log('推荐流作品已在去重期内处理，已跳过。', 'feed', 'debug', { work: digest(item.id).slice(0, 16) }, true)
@@ -715,6 +741,7 @@ export class Roam {
     this.feedActive = true
   }
   private async runFeed() {
+    if (this.clock() < this.feedRetryAt) return
     this.beginFeedWindow()
     if (!this.feedActive || !this.feedCanRun()) return
     const epoch = this.epoch
@@ -724,7 +751,14 @@ export class Roam {
       await this.processFeedItem(controller.signal, epoch)
     } catch (error) {
       if (epoch !== this.epoch || controller.signal.aborted) return
-      if (error instanceof LoginRequired) return await this.awaitLogin(error.kind)
+      if (error instanceof LoginRequired) {
+        this.feedActive = false
+        this.feedRetryAt = this.clock() + 30000
+        this.state.feed.lastError = '推荐流页面需要验证，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
+        this.log(this.state.feed.lastError, 'feed', 'warn')
+        await this.save()
+        return
+      }
       if (error instanceof SummaryFailure) {
         this.feedActive = false
         this.state.feed.lastError = error.message.slice(0, 240)
@@ -752,6 +786,7 @@ export class Roam {
     this.feedActive = false
     this.feedController?.abort()
     this.feedController = undefined
+    this.feedRetryAt = 0
     this.log('已停止本时间窗的自动刷流，下一时间窗会自动恢复。', 'feed', 'info')
     await this.save()
   }
@@ -2498,7 +2533,7 @@ export class Roam {
             if (b && !b.controller && b.due <= this.clock() && this.allowed(f.id)) this.generate(f.id, b)
             await this.runScheduled(f, rows)
           }
-          if (this.feedActive && this.feedCanRun()) await this.runFeed()
+          if (this.feedCanRun()) await this.runFeed()
           if (this.active && !this.hasTarget() && !this.feedCanRun()) {
             this.cancelWork()
             this.status(

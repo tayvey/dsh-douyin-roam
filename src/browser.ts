@@ -25,7 +25,7 @@ export { FriendUnavailable }
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
-export type FeedItem = { id: string; title?: string; video: VideoPart }
+export type FeedItem = { id: string; title?: string; advertisement?: boolean; video?: VideoPart }
 export type FeedAction = 'like' | 'favorite' | 'comment' | 'share'
 export type FeedActionResult = { status: 'success' | 'skipped' | 'failed'; note?: string }
 export type Bubble = {
@@ -162,7 +162,9 @@ async function feedIdentity(page: Page) {
       work = fiber.memoizedProps?.awemeInfo ?? fiber.memoizedProps?.item
       if (work?.awemeId) break
     }
-    return { id, title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined }
+    const text = root.innerText?.slice(0, 1200) || ''
+    const advertisement = /(?:^|[\s·])广告(?:$|[\s·])/.test(text)
+    return { id, title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined, advertisement }
   }, feedRootSelector)
 }
 
@@ -1094,6 +1096,7 @@ export class DouyinBrowser implements Channel {
       await wait(180)
     }
     if (!info) throw new ChatLoading('推荐流尚未加载出作品')
+    if (info.advertisement) return { id: info.id, ...(info.title && { title: info.title }), advertisement: true }
     const root = page.locator('[data-e2e-vid="' + info.id + '"]:visible').first()
     const ref: MediaRef = { kind: 'share', message: 'feed:' + info.id, item: info.id, title: info.title }
     const video = await readClip(page, root, ref, signal, vision)

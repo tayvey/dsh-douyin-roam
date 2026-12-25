@@ -19,9 +19,7 @@ jobs:
           make_latest: false
           generate_release_notes: false
           body: |
-            修复升级后仍保存 alpha.20 全局刷流分享设置时，插件因旧配置字段无法加载的问题。升级会丢弃旧全局分享开关，现有会话的刷流分享权限保持关闭。
-
-            DSH 宿主不可用时，设置页会显示连接提示，不再把纯文本错误误报为 JSON 解析异常。
+            推荐流广告会在模型判断和互动前直接跳过。推荐流页面遇到验证时只暂停刷流并自动复查，不再误暂停聊天回复或要求重新接管账号。
 
             本版本安装地址
             github:tayvey/dsh-douyin-roam#${{ github.sha }}
