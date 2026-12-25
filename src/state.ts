@@ -39,7 +39,6 @@ const settingsFields = modelSelection.extend({
   feedLike: z.boolean().default(defaults.feedLike),
   feedFavorite: z.boolean().default(defaults.feedFavorite),
   feedComment: z.boolean().default(defaults.feedComment),
-  feedShare: z.boolean().default(defaults.feedShare),
   // Accept retired fields from saved profiles and older settings panels.
   history: z.union([z.boolean(), bounded(40)]).optional(),
   quietFrom: z.string().optional(),
@@ -119,6 +118,7 @@ const friend = z.strictObject({
   name: id,
   enabled: z.boolean(),
   until: z.number().nonnegative(),
+  shareEnabled: z.boolean().default(false),
 })
 const stats = z.object({
   day: id,
@@ -133,6 +133,15 @@ const statsBucket = z.object({
   sent: z.number().nonnegative(),
   calls: z.number().nonnegative(),
   tokens: z.number().nonnegative(),
+})
+const feedStatsBucket = z.strictObject({
+  at: z.number().int().nonnegative(),
+  videos: z.number().nonnegative().default(0),
+  likes: z.number().nonnegative().default(0),
+  favorites: z.number().nonnegative().default(0),
+  comments: z.number().nonnegative().default(0),
+  shares: z.number().nonnegative().default(0),
+  failures: z.number().nonnegative().default(0),
 })
 export const schema = z
   .object({
@@ -195,6 +204,7 @@ export const schema = z
     disclosed: z.array(id).default([]),
     stats,
     statsBuckets: z.array(statsBucket).optional(),
+    feedStatsBuckets: z.array(feedStatsBucket).default([]),
     statsBucketsVersion: z.number().int().nonnegative().optional(),
     roaming: z.boolean().optional(),
     autoReply: z.boolean().optional(),
@@ -208,6 +218,7 @@ export const schema = z
       autoReply,
       statsBuckets,
       statsBucketsVersion,
+      feedStatsBuckets,
       ...state
     }) => {
       // Start from the current message when upgrading a profile that skipped memory.
@@ -234,6 +245,7 @@ export const schema = z
       return {
         ...state,
         statsBuckets: statsBuckets ?? migratedStats,
+        feedStatsBuckets,
         statsBucketsVersion: statsBucketsVersion ?? 0,
         // Older profiles already have a unique directory ID. Keep it when logout rotates the browser directory.
         memoryId: state.memoryId ?? state.directory,
@@ -270,6 +282,7 @@ export function initial(): State {
     disclosed: [],
     stats: freshStats(Date.now()),
     statsBuckets: [],
+    feedStatsBuckets: [],
     statsBucketsVersion: 1,
     roaming: false,
     autoReply: false,

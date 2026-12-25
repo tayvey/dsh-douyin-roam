@@ -52,6 +52,7 @@ import {
   type View,
   states,
   feedWindow,
+  feedShareChoices,
   validFeedSchedules,
   type FeedAction,
   type FeedActionResult,
@@ -322,7 +323,13 @@ export class Roam {
     const duration =
       range === '7d' ? 7 * 24 * 60 * minute : range === '3d' ? 3 * 24 * 60 * minute : 24 * 60 * minute
     const from = now - duration
-    const totals: StatsSummary = { received: 0, sent: 0, calls: 0, tokens: 0 }
+    const totals: StatsSummary = {
+      received: 0,
+      sent: 0,
+      calls: 0,
+      tokens: 0,
+      feed: { videos: 0, likes: 0, favorites: 0, comments: 0, shares: 0, failures: 0 },
+    }
     for (const bucket of this.state.statsBuckets ?? []) {
       if (bucket.at + statsBucketMs <= from || bucket.at > now) continue
       totals.received += bucket.received
@@ -330,9 +337,20 @@ export class Roam {
       totals.calls += bucket.calls
       totals.tokens += bucket.tokens
     }
+    const feedFrom = now - duration
+    for (const bucket of this.state.feedStatsBuckets ?? []) {
+      if (bucket.at + statsBucketMs <= feedFrom || bucket.at > now) continue
+      totals.feed.videos += bucket.videos
+      totals.feed.likes += bucket.likes
+      totals.feed.favorites += bucket.favorites
+      totals.feed.comments += bucket.comments
+      totals.feed.shares += bucket.shares
+      totals.feed.failures += bucket.failures
+    }
     return totals
   }
   private recordStat(metric: keyof StatsSummary, count = 1) {
+    if (metric === 'feed') return
     if (!Number.isFinite(count) || count <= 0) return
     this.today()[metric] += count
     if (metric === 'received') this.log('收到一条新消息，已计入统计。', 'message', 'debug', {}, false)
@@ -348,6 +366,29 @@ export class Roam {
       buckets.push(bucket)
     }
     bucket[metric] += count
+  }
+  private recordFeedStats(actions: FeedActionResult[], videoCount = 1, extraFailures = 0) {
+    const now = this.clock()
+    const at = Math.floor(now / statsBucketMs) * statsBucketMs
+    this.state.feedStatsBuckets = (this.state.feedStatsBuckets ?? []).filter(
+      (bucket) => bucket.at >= at - 7 * 24 * 60 * minute,
+    )
+    let bucket = this.state.feedStatsBuckets.find((item) => item.at === at)
+    if (!bucket) {
+      bucket = { at, videos: 0, likes: 0, favorites: 0, comments: 0, shares: 0, failures: 0 }
+      this.state.feedStatsBuckets.push(bucket)
+    }
+    bucket.videos += videoCount
+    bucket.failures += extraFailures
+    for (const action of actions) {
+      if (action.status === 'failed') bucket.failures++
+      else if (action.status === 'success') {
+        if (action.action === 'like') bucket.likes++
+        else if (action.action === 'favorite') bucket.favorites++
+        else if (action.action === 'comment') bucket.comments++
+        else if (action.action === 'share') bucket.shares++
+      }
+    }
   }
   private log(
     message: string,
@@ -511,7 +552,7 @@ export class Roam {
     }
     const context = await this.compactFeed(signal)
     if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
-    const candidateList = this.state.settings.feedShare ? this.targets() : []
+    const candidateList = feedShareChoices(this.targets())
     const shareCandidates = candidateList.map(({ id, name }) => ({
       id,
       name: `${isGroup(id) ? '群聊' : '好友'}「${name}」`,
@@ -552,6 +593,7 @@ export class Roam {
         this.state.feed.recent.unshift({ id: item.id, at: this.clock(), summary: '模型未能完成判断', actions: [], status: 'failed' })
         this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
         this.state.feed.lastError = note
+        this.recordFeedStats([], 0, 1)
         this.memory.append(this.state.account, feedMemoryId, [
           { key: digest('feed-work', this.state.account, item.id), who: '刷流', text: '作品处理失败：' + note },
         ])
@@ -588,7 +630,7 @@ export class Roam {
     else actions.push({ action: 'favorite', status: 'skipped', note: this.state.settings.feedFavorite ? '模型未选择收藏' : '收藏权限已关闭' })
     if (decision.comment && this.state.settings.feedComment) await runAction('comment', { comment: decision.comment })
     else actions.push({ action: 'comment', status: 'skipped', note: this.state.settings.feedComment ? '模型未生成评论' : '评论权限默认关闭' })
-    if (this.state.settings.feedShare && decision.shareTargets.length) {
+    if (candidateList.length && decision.shareTargets.length) {
       for (const index of decision.shareTargets) {
         const target = candidateList[index - 1]
         if (!target || !this.targets().some((entry) => entry.id === target.id)) {
@@ -605,7 +647,12 @@ export class Roam {
             },
           ])
       }
-    } else actions.push({ action: 'share', status: 'skipped', note: this.state.settings.feedShare ? '模型未选择分享对象' : '分享权限默认关闭' })
+    } else
+      actions.push({
+        action: 'share',
+        status: 'skipped',
+        note: candidateList.length ? '模型未选择分享对象' : '没有会话允许接收刷流分享',
+      })
     const at = this.clock()
     this.state.feed.seen.push({ id: item.id, at })
     this.state.feed.sessionCount++
@@ -616,6 +663,7 @@ export class Roam {
       actions,
       status: 'processed',
     }
+    this.recordFeedStats(actions)
     this.state.feed.recent.unshift(record)
     this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
     this.state.feed.lastError = undefined
@@ -728,8 +776,8 @@ export class Roam {
       this.log(
         detail +
           (isGroup(id)
-            ? '，仅暂停该群并自动复查。可在「指定群聊」查看。'
-            : '，仅暂停这位好友并自动复查。可在「指定好友」查看。'),
+            ? '，仅暂停该群并自动复查。可在「指定会话」查看。'
+            : '，仅暂停这位好友并自动复查。可在「指定会话」查看。'),
       )
   }
   // Releasing runtime resources (including DSH shutdown) must not change either saved switch.
@@ -1027,8 +1075,7 @@ export class Roam {
       settings.feedDedupDays !== previousSettings.feedDedupDays ||
       settings.feedLike !== previousSettings.feedLike ||
       settings.feedFavorite !== previousSettings.feedFavorite ||
-      settings.feedComment !== previousSettings.feedComment ||
-      settings.feedShare !== previousSettings.feedShare
+      settings.feedComment !== previousSettings.feedComment
     const onlyLogLimitChanged =
       settings.logMaxMb !== previousSettings.logMaxMb &&
       Object.keys(settings).every(
@@ -1108,7 +1155,7 @@ export class Roam {
     const additions = ids.map((id) => {
       const choice = list.items.find((g) => g.id === id)
       if (!choice) throw new Notice('未能核对全部所选群聊，已取消添加。请刷新列表。')
-      return { ...choice, enabled: true, until: 0 }
+      return { ...choice, enabled: true, until: 0, shareEnabled: false }
     })
     return this.queue(async () => {
       if (!valid()) throw new Notice('运行状态已变化，已取消添加。')
@@ -1138,7 +1185,7 @@ export class Roam {
       if (!valid()) throw new Notice('账号或运行状态已变化，已取消添加。')
       try {
         const name = await this.browser.inspect(id)
-        additions.push({ name, id, enabled: true, until: 0 })
+        additions.push({ name, id, enabled: true, until: 0, shareEnabled: false })
       } catch (e) {
         if (ids.length === 1) throw e
         throw new Notice('本次未添加好友。主页尾号 ' + id.slice(-6) + ' 核验失败。' + reason(e))
@@ -1196,6 +1243,37 @@ export class Roam {
     }
     await this.save()
     await this.queue(() => this.browser.release(id))
+  }
+  async contactPermission(id: string, permission: 'reply' | 'share', enabled: boolean, revision: number) {
+    return this.queue(async () => {
+      if (revision !== this.state.revision) throw new Notice('账号或设置已变化，请刷新后重试。')
+      const contact = this.targets().find((item) => item.id === id)
+      if (!contact) throw new Notice(isGroup(id) ? '群聊不存在。' : '好友不存在。')
+      if (permission === 'share') {
+        contact.shareEnabled = enabled
+        await this.save()
+        return
+      }
+      if (this.submitting === id || this.state.pending[id])
+        throw new Notice('正在核对该会话的发送结果，请稍后再修改自动回复权限。')
+      if (contact.enabled === enabled) return
+      contact.enabled = enabled
+      contact.until = 0
+      this.cancel(id)
+      this.retrying.delete(id)
+      this.waiting.delete(id)
+      this.loadingSince.delete(id)
+      this.historyOnly(id)
+      this.listening.delete(id)
+      const shouldRun = (this.state.autoReply && this.hasTarget()) || this.feedCanRun()
+      this.active = shouldRun
+      const resumeReplying = enabled && this.state.autoReply && this.hasTarget() && this.phase === 'ready'
+      if (!shouldRun && this.phase === 'running')
+        this.status('ready', '当前没有允许自动回复的会话，正在等待添加或重新允许会话。')
+      await this.save()
+      await this.browser.release(id)
+      if (resumeReplying) await this.identify(true)
+    })
   }
   async forgetAll() {
     if (!this.state.account) throw new Notice('请先确认要清空记忆的抖音账号。')
@@ -2383,8 +2461,8 @@ export class Roam {
                       : '单聊有未发送的草稿，请先处理。仅暂停这位好友。'
                     : e.message +
                         (group
-                          ? '，正在自动重试。可在「指定群聊」查看。'
-                          : '，正在自动重试。可在「指定好友」查看。'),
+                          ? '，正在自动重试。可在「指定会话」查看。'
+                          : '，正在自动重试。可在「指定会话」查看。'),
                 )
               }
               // A stale local sending placeholder can outlive the server request.

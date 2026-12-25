@@ -89,6 +89,7 @@ const css = `
 .dy-roam .success{color:#13a178}
 .dy-roam textarea{resize:vertical;line-height:1.65}
 .dy-roam .numbers{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px 16px;background:var(--soft);border-radius:10px}
+.dy-roam .feed-numbers{grid-template-columns:repeat(auto-fit,minmax(76px,1fr))}
 .dy-roam .numbers strong{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
 .dy-roam .log{display:grid;grid-template-columns:auto 1fr;gap:16px;align-items:baseline}
 .dy-roam .log small{font-variant-numeric:tabular-nums}
@@ -173,7 +174,13 @@ export function Panel({ updates }: { updates: Updates }) {
   const [cat, catalog] = React.useState<Catalog>({ workspaces: [], models: [] })
   const [efforts, setEfforts] = React.useState<Choice[]>([])
   const [statsRange, setStatsRange] = React.useState<StatsRange>('24h')
-  const [stats, setStats] = React.useState<StatsSummary>({ received: 0, sent: 0, calls: 0, tokens: 0 })
+  const [stats, setStats] = React.useState<StatsSummary>({
+    received: 0,
+    sent: 0,
+    calls: 0,
+    tokens: 0,
+    feed: { videos: 0, likes: 0, favorites: 0, comments: 0, shares: 0, failures: 0 },
+  })
   const [statsError, setStatsError] = React.useState('')
   const [notice, setNotice] = React.useState<Notice>()
   const report = (text: string) => setNotice({ kind: 'error', text })
@@ -334,10 +341,9 @@ export function Panel({ updates }: { updates: Updates }) {
     setNotice(undefined)
     setTab(next)
   }
-  const group = tab === 'groups'
   const groups = v.groups ?? []
-  const contacts = group ? groups : v.friends
-  const hasReplyTarget = [...v.friends, ...groups].some((f) => f.enabled)
+  const contacts = [...v.friends, ...groups]
+  const hasReplyTarget = contacts.some((f) => f.enabled)
   const pendingChats = v.uncertain.filter(
     (id) => !v.withDraft?.includes(id) && !v.waiting?.includes(id) && !v.retrying?.includes(id),
   )
@@ -347,10 +353,7 @@ export function Panel({ updates }: { updates: Updates }) {
     </button>
   )
   const links = (ids: string[]) => (
-    <>
-      {ids.some((id) => !isGroup(id)) && goTo('friends', '查看指定好友')}{' '}
-      {ids.some(isGroup) && goTo('groups', '查看指定群聊')}
-    </>
+    ids.length ? goTo('contacts', '查看指定会话') : null
   )
   const connectionHint = (
     <>
@@ -680,14 +683,11 @@ export function Panel({ updates }: { updates: Updates }) {
               {answer && <div className="bubble">{answer}</div>}
             </div>
           )}
-          {(tab === 'friends' || group) && (
+          {tab === 'contacts' && (
             <div className="box">
               <div className="bar">
                 <h3 className="grow">
-                  {group ? '指定群聊' : '指定好友'}{' '}
-                  <small>
-                    {contacts.length} {group ? '个群' : '人'}
-                  </small>
+                  指定会话 <small>{v.friends.length} 位好友 · {groups.length} 个群聊</small>
                 </h3>
                 {v.account && (
                   <button disabled={busy} onClick={() => setNotice({ kind: 'forget', revision: v.revision })}>
@@ -696,36 +696,39 @@ export function Panel({ updates }: { updates: Updates }) {
                 )}
               </div>
               <p className="muted">
-                {group ? (
-                  <>
-                    仅处理名单内的新群消息。有人 @ 你或引用你的消息时，AI 会优先引用原消息回复。其他消息等待约 6
-                    秒，由 AI
-                    选择一条接话或保持沉默。选中提问后，会一起读取同一人连发的表情、动图、图片、语音和视频。有引用时以引用内容为准。
-                    群友之间的对话也会作为上下文交给所选模型。即使没有接话，判断是否参与也会消耗模型额度。移除群聊会保留本机记忆。
-                  </>
-                ) : (
-                  <>
-                    {v.autoReply
-                      ? '自动回复已开启。新好友的单聊核对完成后，AI 只回复之后收到的新消息。'
-                      : '打开「自动回复」后，AI 会回复名单中好友的新私信。'}
-                    移除好友会保留本机记忆，重新添加后可接着聊。
-                  </>
-                )}
+                每个好友和群聊可分别允许自动回复及自动刷流分享。移除会话会保留本机记忆，重新添加后可接着聊。
               </p>
               {ready || running ? (
-                <FriendPicker
-                  key={tab + ':' + v.account + ':' + v.revision}
-                  group={group}
-                  friends={contacts}
-                  busy={busy}
-                  revision={v.revision}
-                  load={() => call<MutualList>({ op: group ? 'groups' : 'mutuals', revision: v.revision })}
-                  run={run}
-                />
+                <div className="grid">
+                  <div>
+                    <h3>好友</h3>
+                    <FriendPicker
+                      key={'friends:' + v.account + ':' + v.revision}
+                      friends={v.friends}
+                      busy={busy}
+                      revision={v.revision}
+                      load={() => call<MutualList>({ op: 'mutuals', revision: v.revision })}
+                      run={run}
+                    />
+                  </div>
+                  <div>
+                    <h3>群聊</h3>
+                    <FriendPicker
+                      key={'groups:' + v.account + ':' + v.revision}
+                      group
+                      friends={groups}
+                      busy={busy}
+                      revision={v.revision}
+                      load={() => call<MutualList>({ op: 'groups', revision: v.revision })}
+                      run={run}
+                    />
+                  </div>
+                </div>
               ) : (
                 <p className="guide">{connectionHint}</p>
               )}
               {contacts.map((f) => {
+                const group = isGroup(f.id)
                 const action = (action: 'resume' | 'remove') =>
                   run(
                     group
@@ -749,7 +752,7 @@ export function Panel({ updates }: { updates: Updates }) {
                         ? '正在自动复查发送结果，随后继续回复新消息，不会重发。'
                         : '恢复运行后自动复查发送结果，不会重发。'
                       : !f.enabled
-                        ? '已停止回复。经对方同意后，可移除并重新添加。'
+                        ? '自动回复已关闭。'
                         : held
                           ? f.until > Date.now()
                             ? '本人接管，' + time(f.until) + ' 复查'
@@ -762,12 +765,48 @@ export function Panel({ updates }: { updates: Updates }) {
                 return (
                   <div className="bar row" key={f.id}>
                     <div className="grow">
-                      <strong>{f.name}</strong>{' '}
+                      <strong>{f.name}</strong> <small>{group ? '群聊' : '好友'}</small>{' '}
                       <small>
                         {f.members ? f.members + ' 人 · ' : ''}…{f.id.slice(-6)}
                       </small>
                       {status && <p className="muted">{status}</p>}
                     </div>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        aria-label={`允许对${f.name}自动回复`}
+                        checked={f.enabled}
+                        disabled={busy || pending}
+                        onChange={(e) =>
+                          run({
+                            op: 'contactPermission',
+                            id: f.id,
+                            permission: 'reply',
+                            enabled: e.target.checked,
+                            revision: v.revision,
+                          })
+                        }
+                      />
+                      <span>自动回复</span>
+                    </label>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        aria-label={`允许向${f.name}分享作品`}
+                        checked={!!f.shareEnabled}
+                        disabled={busy}
+                        onChange={(e) =>
+                          run({
+                            op: 'contactPermission',
+                            id: f.id,
+                            permission: 'share',
+                            enabled: e.target.checked,
+                            revision: v.revision,
+                          })
+                        }
+                      />
+                      <span>允许分享</span>
+                    </label>
                     {!pending && held && (
                       <button disabled={busy} onClick={() => action('resume')}>
                         提前恢复
@@ -884,7 +923,6 @@ export function Panel({ updates }: { updates: Updates }) {
                     ['feedLike', '点赞', '允许模型逐条决定是否点赞，已点赞作品不会重复点击。'],
                     ['feedFavorite', '收藏', '允许模型逐条决定是否收藏，已收藏作品不会重复点击。'],
                     ['feedComment', '评论', '允许模型生成并直接发布一条不超过 100 字的评论。'],
-                    ['feedShare', '分享', '允许模型选择名单中的好友或群聊发送抖音原生作品卡片。'],
                   ] as const).map(([key, label, hint]) => (
                     <label className="check" key={key}>
                       <input type="checkbox" checked={s[key]} onChange={(e) => update(key, e.target.checked)} />
@@ -892,7 +930,7 @@ export function Panel({ updates }: { updates: Updates }) {
                     </label>
                   ))}
                 </div>
-                <small>评论和分享默认关闭。分享目标使用「指定好友」和「指定群聊」中已经配置的对象，暂时停用的对象也可能被模型选择。</small>
+                <small>评论默认关闭。分享权限在每个指定会话中单独配置。</small>
               </div>
             </>
           )}
@@ -964,7 +1002,7 @@ export function Panel({ updates }: { updates: Updates }) {
                         goTo('config', '查看运行配置')
                       ) : (
                         <>
-                          {goTo('friends', '查看指定好友')} {goTo('groups', '查看指定群聊')}
+                          {goTo('contacts', '查看指定会话')}
                         </>
                       )}
                     </p>
@@ -975,7 +1013,7 @@ export function Panel({ updates }: { updates: Updates }) {
                   ) : !hasReplyTarget && !v.uncertain.length ? (
                     <p className="guide">
                       {v.friends.length ? '暂无可回复的会话，请检查名单。' : '请先添加互关好友或群聊。'}{' '}
-                      {goTo('friends', '前往指定好友')} {goTo('groups', '前往指定群聊')}
+                      {goTo('contacts', '前往指定会话')}
                     </p>
                   ) : null)}
                 <small id={replyHint}>
@@ -994,7 +1032,7 @@ export function Panel({ updates }: { updates: Updates }) {
                   语音使用抖音自带的「转文字」，只把转写文字交给模型，不播放或上传音频。新消息的语音转写会记入聊天记忆。
                   转写失败、方言或意思不清时，由所选模型结合上文和设定的语气决定怎么回复。接近上下文上限时，DSH
                   会将早期对话发给摘要模型提供方进行压缩，消耗模型额度。
-                  原文和摘要以明文保存在本机，可在「指定好友」或「指定群聊」中手动清空。清空记忆不会删除 DSH
+                  原文和摘要以明文保存在本机，可在「指定会话」中手动清空。清空记忆不会删除 DSH
                   附件。
                 </small>
               </div>
@@ -1107,32 +1145,40 @@ export function Panel({ updates }: { updates: Updates }) {
                     </div>
                   </div>
                 </div>
-              </div>
-              <div className="box">
-                <div className="bar">
-                  <h3 className="grow">本次刷流状态</h3>
-                  <span className="muted">
-                    {v.feed.running ? '运行中' : v.feed.paused ? '本时间窗已停止' : v.feed.inWindow ? '等待启动' : '不在时间窗内'}
-                  </span>
-                </div>
-                <div className="numbers">
-                  <div>
-                    <small>本时间窗已处理</small>
-                    <strong>{v.feed.sessionCount.toLocaleString('zh-CN')}{v.feed.limit ? ' / ' + v.feed.limit : ''}</strong>
+                <div className="row">
+                  <div className="bar">
+                    <h3 className="grow">自动刷流</h3>
+                    <span className="muted">
+                      {v.feed.running ? '运行中' : v.feed.paused ? '本时间段已停止' : v.feed.inWindow ? '等待启动' : '不在时间段内'}
+                    </span>
                   </div>
-                  <div>
-                    <small>最近记录</small>
-                    <strong>{v.feed.recent.length}</strong>
+                  <div className="numbers feed-numbers">
+                    {Object.entries({
+                      处理视频: stats.feed?.videos ?? 0,
+                      点赞: stats.feed?.likes ?? 0,
+                      收藏: stats.feed?.favorites ?? 0,
+                      评论: stats.feed?.comments ?? 0,
+                      分享: stats.feed?.shares ?? 0,
+                      失败: stats.feed?.failures ?? 0,
+                    }).map(([label, count]) => (
+                      <div key={label}>
+                        <small>{label}</small>
+                        <strong>{count.toLocaleString('zh-CN')}</strong>
+                      </div>
+                    ))}
                   </div>
                 </div>
                 {v.feed.lastError && <p className="guide" role="status">{v.feed.lastError}</p>}
                 {!!v.feed.recent.length && (
                   <div className="row">
-                    {v.feed.recent.slice(0, 8).map((item) => (
+                    {v.feed.recent
+                      .filter((item) => item.at >= Date.now() - (statsRange === '7d' ? 7 : statsRange === '3d' ? 3 : 1) * 24 * 60 * 60 * 1000)
+                      .slice(0, 8)
+                      .map((item) => (
                       <p className="muted" key={item.id + item.at}>
                         {new Date(item.at).toLocaleString('zh-CN')} · {item.summary} · {item.actions.filter((a) => a.status === 'success').length} 个动作成功
                       </p>
-                    ))}
+                      ))}
                   </div>
                 )}
                 <button

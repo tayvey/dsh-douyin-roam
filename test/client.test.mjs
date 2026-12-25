@@ -99,7 +99,14 @@ async function renderSettings(
         models: [{ id: 'm', name: 'Chat', provider: 'p', providerName: 'Provider', vision }],
       })
     if (data.op === 'efforts') return Response.json([{ id: 'lite', name: 'Lite' }])
-    if (data.op === 'statistics') return Response.json({ received: 5, sent: 3, calls: 4, tokens: 120 })
+    if (data.op === 'statistics')
+      return Response.json({
+        received: 5,
+        sent: 3,
+        calls: 4,
+        tokens: 120,
+        feed: { videos: 2, likes: 1, favorites: 1, comments: 0, shares: 0, failures: 0 },
+      })
     if (data.op === 'openLogs') return Response.json({ path: '/tmp/run.log' })
     if (data.op === 'writePersona') return writePersona(data)
     if (data.op === 'trial') return Response.json({ action: 'reply', text: '试聊结果' })
@@ -110,16 +117,23 @@ async function renderSettings(
     if (data.op === 'groups') return Response.json({ items: groupList, partial: false })
     if (data.op === 'addGroups')
       state.groups.push(
-        ...groupList.filter((g) => data.ids.includes(g.id)).map((g) => ({ ...g, enabled: true, until: 0 })),
+        ...groupList.filter((g) => data.ids.includes(g.id)).map((g) => ({ ...g, enabled: true, until: 0, shareEnabled: false })),
       )
     if (data.op === 'group' && data.action === 'remove')
       state.groups = state.groups.filter((g) => g.id !== data.id)
     if (data.op === 'mutuals') return mutuals()
     if (data.op === 'addFriends') {
-      state.friends.push(...data.ids.map((id) => ({ id, name: '核验后昵称', enabled: true, until: 0 })))
+      state.friends.push(...data.ids.map((id) => ({ id, name: '核验后昵称', enabled: true, until: 0, shareEnabled: false })))
     }
     if (data.op === 'friend' && data.action === 'remove')
       state.friends = state.friends.filter((f) => f.id !== data.id)
+    if (data.op === 'contactPermission') {
+      const contact = [...state.friends, ...state.groups].find((item) => item.id === data.id)
+      if (contact) {
+        if (data.permission === 'share') contact.shareEnabled = data.enabled
+        else contact.enabled = data.enabled
+      }
+    }
     if (data.op === 'start') {
       state.phase = 'running'
       state.autoReply = true
@@ -237,7 +251,7 @@ test('a slow chat keeps the reply switch on and identifies the waiting friend wi
   const reply = await tab('自动回复')
   assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
   assert.match(reply.textContent, /1 位好友的单聊正在加载/)
-  await click('查看指定好友')
+  await click('查看指定会话')
   const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
   assert.equal(rows.length, 2)
   assert.doesNotMatch(rows[0].textContent, /等待单聊/)
@@ -260,7 +274,7 @@ test('a failed friend check explains automatic recovery and distinguishes uncert
   assert.match(reply.textContent, /2 位好友正在自动复查/)
   assert.match(reply.textContent, /合并回复漏掉的来信.*手动暂停和接管期间的消息不补发/)
   assert.doesNotMatch(reply.textContent, /发送结果待核对/)
-  await click('查看指定好友')
+  await click('查看指定会话')
   const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
   assert.match(rows[0].textContent, /确认互关和单聊/)
   assert.match(rows[1].textContent, /核对发送结果，不会重发/)
@@ -277,7 +291,7 @@ test('pending receipts are checked automatically without a manual confirmation b
   const reply = await tab('自动回复')
   assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
   assert.match(reply.textContent, /1 位好友的发送结果待核对.*不会重发/)
-  await click('查看指定好友')
+  await click('查看指定会话')
   const rows = [...document.querySelectorAll('.bar.row')].filter((el) => el.textContent.includes('friend-'))
   assert.doesNotMatch(rows[0].textContent, /核对发送/)
   assert.match(rows[1].textContent, /正在自动复查发送结果.*不会重发/)
@@ -300,7 +314,7 @@ test('a draft shows which friend needs attention while leaving the switch on', a
   assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
   assert.match(reply.textContent, /草稿，处理后自动复查/)
   assert.doesNotMatch(reply.textContent, /正在自动复查/)
-  await click('查看指定好友')
+  await click('查看指定会话')
   assert.match(document.body.textContent, /测试.*草稿清空后自动复查/)
 })
 
@@ -323,7 +337,7 @@ test('top navigation separates login, configuration, friends, replies and statis
   const tabs = [...document.querySelectorAll('[role=tablist] [role=tab]')]
   assert.deepEqual(
     tabs.map((el) => el.textContent),
-    ['账号登录', '运行配置', '指定好友', '指定群聊', '自动回复', '自动刷流', '统计'],
+    ['账号登录', '运行配置', '指定会话', '自动回复', '自动刷流', '统计'],
   )
   assert.equal(tabs[0].getAttribute('aria-selected'), 'true')
   const account = await tab('账号登录')
@@ -339,9 +353,12 @@ test('top navigation separates login, configuration, friends, replies and statis
   const config = await tab('运行配置')
   assert.ok(config.querySelector('[aria-label="性格"]'))
   assert.doesNotMatch(config.textContent, /我同意|今日收到|本人接管/)
-  const friends = await tab('指定好友')
+  const friends = await tab('指定会话')
   assert.match(friends.textContent, /示例好友/)
   assert.match(friends.textContent, /选择互关好友/)
+  assert.match(friends.textContent, /群聊/)
+  assert.ok(friends.querySelector('[aria-label="允许对示例好友自动回复"]'))
+  assert.ok(friends.querySelector('[aria-label="允许向示例好友分享作品"]'))
   assert.doesNotMatch(friends.textContent, /主页链接|验证并添加/)
   assert.equal(friends.querySelector('[aria-label="好友主页链接"]'), null)
   assert.match(friends.textContent, /清空全部记忆/)
@@ -357,8 +374,9 @@ test('top navigation separates login, configuration, friends, replies and statis
   assert.doesNotMatch(reply.textContent, /今日收到|已在原会话确认回复/)
   const stats = await tab('统计')
   assert.match(stats.textContent, /运行统计.*近24小时.*收到消息.*已回复.*模型调用.*Token 用量/)
+  assert.match(stats.textContent, /处理视频.*2.*点赞.*1.*分享.*0/)
   assert.match(stats.textContent, /日志文件上限（MB）.*默认 500 MB.*打开运行记录日志文件/)
-  assert.match(stats.textContent, /本次刷流状态.*本时间窗已处理.*清空刷流记忆/)
+  assert.match(stats.textContent, /自动刷流.*处理视频.*2.*点赞.*1.*分享.*0.*清空刷流记忆/)
   assert.doesNotMatch(stats.textContent, /已在原会话确认回复/)
   assert.doesNotMatch(stats.textContent, /退出|我同意|清空全部记忆/)
   assert.doesNotMatch((await tab('账号登录')).textContent, /确认清除并退出/)
@@ -438,7 +456,7 @@ test('friend picker searches locally, distinguishes namesakes, and only submits 
     friends: [{ ...items[0], enabled: true, until: 0 }],
     mutuals: () => Response.json({ items, partial: true }),
   })
-  const panel = await tab('指定好友')
+  const panel = await tab('指定会话')
   assert.equal(
     ops.some((x) => x.op === 'mutuals'),
     false,
@@ -472,8 +490,8 @@ test('friend picker searches locally, distinguishes namesakes, and only submits 
       { op: 'addFriends', ids: ['friend-more22', 'friend-other3'], revision: 0 },
     ],
   )
-  assert.match(panel.textContent, /指定好友 3 人/)
-  assert.doesNotMatch(document.body.textContent, /启用|启动|暂停此好友/)
+  assert.match(panel.textContent, /好友.*first1.*more22.*other3/)
+  assert.match(panel.textContent, /自动回复.*允许分享/)
   for (const row of panel.querySelectorAll('.row')) {
     assert.deepEqual(
       [...row.querySelectorAll('button')].map((btn) => btn.textContent),
@@ -484,7 +502,7 @@ test('friend picker searches locally, distinguishes namesakes, and only submits 
   assert.doesNotMatch(panel.textContent, /阿澈/)
   await click('选择互关好友')
   await tab('统计')
-  await tab('指定好友')
+  await tab('指定会话')
   assert.equal(choices().length, 0)
   assert.doesNotMatch(panel.textContent, /阿澈/)
 })
@@ -496,11 +514,11 @@ test('adding the first friend needs only the global switch to start replies', as
     settings: { ...defaults, workspace: 'w', provider: 'p', model: 'm' },
     mutuals: () => Response.json({ items: [{ id: 'friend-a', name: '好友甲' }], partial: false }),
   })
-  const panel = await tab('指定好友')
+  const panel = await tab('指定会话')
   await click('选择互关好友')
   await act(async () => panel.querySelector('.choices input').click())
   await click('添加所选好友')
-  assert.doesNotMatch(panel.textContent, /启用|启动|暂停/)
+  assert.match(panel.textContent, /允许.*自动回复/)
   const reply = await tab('自动回复')
   const toggle = reply.querySelector('[role=switch]')
   assert.equal(toggle.getAttribute('aria-checked'), 'false')
@@ -520,8 +538,8 @@ test('previously stopped friends remain stopped without a per-friend start butto
     phase: 'ready',
     friends: [{ id: 'friend-a', name: '好友甲', enabled: false, until: 0 }],
   })
-  const panel = await tab('指定好友')
-  assert.match(panel.textContent, /已停止回复/)
+  const panel = await tab('指定会话')
+  assert.match(panel.textContent, /自动回复已关闭/)
   assert.doesNotMatch(panel.textContent, /启用|启动|暂停/)
   assert.equal(button('提前恢复'), undefined)
   assert.ok(button('移除'))
@@ -533,8 +551,8 @@ test('removal keeps memory, and both clear actions require confirmation even wit
     phase: 'ready',
     friends: [{ id: 'friend-a', name: '好友甲', enabled: true, until: 0 }],
   })
-  const panel = await tab('指定好友')
-  assert.match(panel.textContent, /移除好友会保留本机记忆/)
+  const panel = await tab('指定会话')
+  assert.match(panel.textContent, /移除会话会保留本机记忆/)
   assert.equal(button('暂停'), undefined)
   const changes = () => ops.filter((op) => ['friend', 'forgetAll'].includes(op.op))
   await click('清空记忆')
@@ -568,7 +586,7 @@ test('closed picker ignores late results and supports retry and refresh without 
     account: '账号',
     mutuals: () => responses.shift(),
   })
-  const panel = await tab('指定好友')
+  const panel = await tab('指定会话')
   await click('选择互关好友')
   assert.match(panel.textContent, /正在从抖音读取/)
   await click('收起')
@@ -598,14 +616,14 @@ test('append mutual friends while replying, but not during takeover or after dis
     friends: [{ ...items[0], enabled: true, until: 0 }],
     mutuals: () => Response.json({ items, partial: false }),
   })
-  const panel = await tab('指定好友')
+  const panel = await tab('指定会话')
   assert.doesNotMatch(panel.textContent, /请先关闭自动回复/)
   await click('选择互关好友')
   const [existing, next] = panel.querySelectorAll('.choices input')
   assert(existing.checked && existing.disabled)
   await act(async () => next.click())
   await click('添加所选好友')
-  assert.match(panel.textContent, /指定好友 2 人.*原好友.*核验后昵称/)
+  assert.match(panel.textContent, /好友.*原好友.*核验后昵称/)
   assert.deepEqual(
     ops.filter((o) => o.op && o.op !== 'catalog'),
     [
@@ -617,11 +635,11 @@ test('append mutual friends while replying, but not during takeover or after dis
   assert.equal(reply.querySelector('[role=switch]').getAttribute('aria-checked'), 'true')
   await tab('账号登录')
   await click('人工接管')
-  await tab('指定好友')
+  await tab('指定会话')
   assert(!button('选择互关好友'))
   await tab('账号登录')
   await click('停止抖音漫游')
-  await tab('指定好友')
+  await tab('指定会话')
   assert(!button('选择互关好友'))
 })
 
@@ -630,10 +648,10 @@ test('left, right, Home and End activate the focused tab and wrap within the nav
   const tabs = [...document.querySelectorAll('[role=tab]')]
   tabs[0].focus()
   for (const [key, index] of [
-    ['ArrowLeft', 6],
+    ['ArrowLeft', 5],
     ['ArrowRight', 0],
     ['ArrowRight', 1],
-    ['End', 6],
+    ['End', 5],
     ['Home', 0],
   ]) {
     await act(async () => {
@@ -1497,7 +1515,7 @@ test('only selected groups are submitted, with a shared switch, separate control
     groupList,
     settings: { ...defaults, workspace: 'w', model: 'm', provider: 'p' },
   })
-  const panel = await tab('指定群聊')
+  const panel = await tab('指定会话')
   assert.equal(
     ops.some((data) => data.op === 'groups'),
     false,
@@ -1512,11 +1530,30 @@ test('only selected groups are submitted, with a shared switch, separate control
     { op: 'addGroups', revision: 0, ids: [groupList[1].id] },
   )
   assert.doesNotMatch(panel.textContent, /654321/)
+  const sharePermission = panel.querySelector('[aria-label="允许向同名群分享作品"]')
+  assert.equal(sharePermission.checked, false)
+  await act(async () => sharePermission.click())
+  assert.equal(sharePermission.checked, true)
+  assert.deepEqual(ops.find((data) => data.op === 'contactPermission'), {
+    op: 'contactPermission',
+    id: groupList[1].id,
+    permission: 'share',
+    enabled: true,
+    revision: 0,
+  })
   const toggle = (await tab('自动回复')).querySelector('[role=switch]')
   assert.equal(toggle.disabled, false)
   await act(async () => toggle.click())
   assert.equal(toggle.getAttribute('aria-checked'), 'true')
-  await tab('指定群聊')
+  await tab('指定会话')
+  const replyPermission = panel.querySelector('[aria-label="允许对同名群自动回复"]')
+  assert.equal(replyPermission.checked, true)
+  await act(async () => replyPermission.click())
+  assert.equal(replyPermission.checked, false)
+  assert.deepEqual(ops.filter((data) => data.op === 'contactPermission').map(({ op: _op, ...data }) => data), [
+    { id: groupList[1].id, permission: 'share', enabled: true, revision: 0 },
+    { id: groupList[1].id, permission: 'reply', enabled: false, revision: 0 },
+  ])
   await click('清空记忆')
   await click('确认清空')
   await click('移除')

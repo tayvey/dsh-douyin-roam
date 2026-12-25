@@ -722,7 +722,7 @@ test('batch add includes all verified friends without turning on global replies'
   await h.engine.addFriends([...ids, ids[1]], revision)
   assert.deepEqual(
     h.saved.friends.slice(2),
-    ids.map((id) => ({ id, name: '主页昵称', enabled: true, until: 0 })),
+    ids.map((id) => ({ id, name: '主页昵称', enabled: true, until: 0, shareEnabled: false })),
   )
   assert.equal(h.engine.view().phase, 'ready')
   assert.equal(h.saved.autoReply, false)
@@ -2070,7 +2070,8 @@ test('retired reply limits and quiet hours disappear on upgrade without losing u
   const legacy = { ...saved.settings, hourly: 1, daily: 1, quietFrom: '00:00', quietTo: '23:59' }
   saved.stats.sent = 60
   const upgraded = schema.parse({ ...saved, settings: legacy, hourly: { [a]: [old.now] } })
-  assert.deepEqual(upgraded, saved)
+  assert.deepEqual(upgraded.friends, saved.friends.map((friend) => ({ ...friend, shareEnabled: false })))
+  assert.deepEqual({ ...upgraded, friends: saved.friends }, saved)
   assert.deepEqual(settings.parse(legacy), saved.settings)
   const h = await harness(undefined, undefined, upgraded)
   for (let i = 0; i < 13; i++) {
@@ -2085,6 +2086,28 @@ test('retired reply limits and quiet hours disappear on upgrade without losing u
   assert.deepEqual(h.calls[13].context, [])
   assert.equal('hourly' in h.saved, false)
   assert.deepEqual(h.saved.settings, saved.settings)
+  await h.engine.dispose()
+})
+test('feed statistics use the selected range and old contacts get sharing disabled', async () => {
+  const h = await harness()
+  const recent = h.now - 2 * 60 * 60 * 1000
+  const older = h.now - 2 * 24 * 60 * 60 * 1000
+  h.state.feedStatsBuckets = [
+    { at: recent, videos: 4, likes: 2, favorites: 1, comments: 1, shares: 1, failures: 1 },
+    { at: older, videos: 7, likes: 3, favorites: 2, comments: 1, shares: 0, failures: 2 },
+  ]
+  assert.deepEqual(h.engine.statistics('24h').feed, {
+    videos: 4,
+    likes: 2,
+    favorites: 1,
+    comments: 1,
+    shares: 1,
+    failures: 1,
+  })
+  assert.equal(h.engine.statistics('3d').feed.videos, 11)
+  assert.equal(h.engine.statistics('7d').feed.failures, 3)
+  const old = { ...initial(), friends: [{ id: a, name: '甲', enabled: true, until: 0 }] }
+  assert.equal(schema.parse(old).friends[0].shareEnabled, false)
   await h.engine.dispose()
 })
 test('model decisions reject sensitive replies and recipient overrides', () => {

@@ -33,6 +33,13 @@ const action = z.union([
   z.strictObject({ op: z.literal('openLogs') }),
   z.strictObject({ op: z.literal('stopFeed') }),
   z.strictObject({ op: z.literal('clearFeedMemory'), revision: z.number().int().nonnegative() }),
+  z.strictObject({
+    op: z.literal('contactPermission'),
+    id: z.union([profileId, groupId]),
+    permission: z.enum(['reply', 'share']),
+    enabled: z.boolean(),
+    revision: z.number().int().nonnegative(),
+  }),
   z.strictObject({ op: z.literal('efforts'), provider: z.string().max(512), model: z.string().max(512) }),
   z.strictObject({ op: z.literal('configure'), settings, revision: z.number().int().nonnegative() }),
   z.strictObject({ op: z.literal('setBrowser'), browser: browserChoice, previous: browserChoice }),
@@ -101,7 +108,7 @@ export function controller(engine: Roam, models: Models) {
       if (!parsed.success) throw new Notice('请检查填写内容后重试。')
       const a = parsed.data
       if (
-        (a.op === 'forgetAll' || a.op === 'clearFeedMemory' || (a.op === 'friend' && a.action === 'forget')) &&
+        (a.op === 'forgetAll' || a.op === 'clearFeedMemory' || a.op === 'contactPermission' || (a.op === 'friend' && a.action === 'forget')) &&
         a.revision !== engine.view().revision
       )
         throw new Notice('账号或设置已变化，请重新确认要清空的记忆。')
@@ -115,6 +122,9 @@ export function controller(engine: Roam, models: Models) {
           break
         case 'clearFeedMemory':
           await engine.clearFeedMemory()
+          break
+        case 'contactPermission':
+          await engine.contactPermission(a.id, a.permission, a.enabled, a.revision)
           break
         case 'catalog':
           return json(await models.catalog())

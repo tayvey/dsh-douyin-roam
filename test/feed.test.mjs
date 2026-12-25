@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
 import { decodeFeed } from '../lib/model.js'
-import { defaults, feedWindow } from '../lib/shared.js'
+import { defaults, feedShareChoices, feedWindow } from '../lib/shared.js'
 import { initial, schema } from '../lib/state.js'
 
 test('feed defaults are disabled and a configured window persists', () => {
@@ -11,7 +11,7 @@ test('feed defaults are disabled and a configured window persists', () => {
   assert.equal(state.settings.feedLike, true)
   assert.equal(state.settings.feedFavorite, true)
   assert.equal(state.settings.feedComment, false)
-  assert.equal(state.settings.feedShare, false)
+  assert.equal('feedShare' in state.settings, false)
   const saved = schema.parse({
     ...state,
     settings: { ...defaults, feedWindows: [{ from: '12:00', to: '14:00' }, { from: '22:00', to: '02:00' }], feedMaxVideos: 20 },
@@ -42,4 +42,13 @@ test('feed model output is strict, bounds share targets, and rejects unsafe comm
     () => decodeFeed(JSON.stringify({ summary: '作品', like: false, favorite: false, comment: '验证码123', shareTargets: [] }), candidates),
     /安全|可用/,
   )
+})
+
+test('only contacts with an explicit sharing permission become feed share candidates', () => {
+  const contacts = [
+    { id: 'friend-a', name: '好友甲', enabled: true, until: 0, shareEnabled: false },
+    { id: 'friend-b', name: '好友乙', enabled: false, until: 0, shareEnabled: true },
+    { id: 'group:123456', name: '群聊', enabled: true, until: 0, shareEnabled: true },
+  ]
+  assert.deepEqual(feedShareChoices(contacts).map((item) => item.id), ['friend-b', 'group:123456'])
 })

@@ -34,7 +34,6 @@ export interface Settings extends ModelSelection {
   feedLike: boolean
   feedFavorite: boolean
   feedComment: boolean
-  feedShare: boolean
 }
 export const defaults: Settings = {
   workspace: '',
@@ -55,9 +54,11 @@ export const defaults: Settings = {
   feedLike: true,
   feedFavorite: true,
   feedComment: false,
-  feedShare: false,
 }
-export type Contact = Choice & { enabled: boolean; until: number }
+export type Contact = Choice & { enabled: boolean; until: number; shareEnabled: boolean }
+export function feedShareChoices(contacts: Contact[]) {
+  return contacts.filter((contact) => contact.shareEnabled)
+}
 export type Choice = { id: string; name: string; members?: number }
 export const isGroup = (id: string) => id.startsWith('group:')
 export type MutualList = { items: Choice[]; partial: boolean }
@@ -75,7 +76,15 @@ export function formatReply(prefix: string, body: string) {
 }
 export type Stats = { day: string; received: number; sent: number; calls: number; tokens: number }
 export type StatsRange = '24h' | '3d' | '7d'
-export type StatsSummary = { received: number; sent: number; calls: number; tokens: number }
+export type FeedStatsSummary = {
+  videos: number
+  likes: number
+  favorites: number
+  comments: number
+  shares: number
+  failures: number
+}
+export type StatsSummary = { received: number; sent: number; calls: number; tokens: number; feed: FeedStatsSummary }
 export type FeedAction = 'like' | 'favorite' | 'comment' | 'share'
 export type FeedActionStatus = 'success' | 'skipped' | 'failed'
 export type FeedActionResult = { action: FeedAction; status: FeedActionStatus; target?: string; note?: string }

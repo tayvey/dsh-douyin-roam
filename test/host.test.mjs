@@ -425,7 +425,9 @@ test('DSH storage keeps roaming and reply choices across plugin reloads', async 
     await h.call({ op: 'addFriends', ids: ['../../../invalid'], revision: current }, 400)
     await h.call({ op: 'addFriends', ids: ['friend-a'], revision: current, enabled: true }, 400)
     const result = await h.call({ op: 'addFriends', ids: ['friend-a'], revision: current })
-    assert.deepEqual(result.friends, [{ id: 'friend-a', name: '测试好友', enabled: true, until: 0 }])
+    assert.deepEqual(result.friends, [
+      { id: 'friend-a', name: '测试好友', enabled: true, until: 0, shareEnabled: false },
+    ])
     assert.equal(result.autoReply, false)
     await h.call({ op: 'add', link: 'https://www.douyin.com/user/friend-c' }, 400)
     assert.deepEqual((await h.call()).friends, result.friends)
