@@ -6,8 +6,7 @@ import { initial, schema } from '../lib/state.js'
 
 test('feed defaults are disabled and a configured window persists', () => {
   const state = schema.parse(initial())
-  assert.equal(state.settings.feedFrom, '')
-  assert.equal(state.settings.feedTo, '')
+  assert.deepEqual(state.settings.feedWindows, [])
   assert.equal(state.settings.feedDedupDays, 30)
   assert.equal(state.settings.feedLike, true)
   assert.equal(state.settings.feedFavorite, true)
@@ -15,14 +14,19 @@ test('feed defaults are disabled and a configured window persists', () => {
   assert.equal(state.settings.feedShare, false)
   const saved = schema.parse({
     ...state,
-    settings: { ...defaults, feedFrom: '22:00', feedTo: '02:00', feedMaxVideos: 20 },
+    settings: { ...defaults, feedWindows: [{ from: '12:00', to: '14:00' }, { from: '22:00', to: '02:00' }], feedMaxVideos: 20 },
   })
   const at = new Date(2026, 11, 22, 23, 30).valueOf()
-  const window = feedWindow(saved.settings.feedFrom, saved.settings.feedTo, at)
-  assert.equal(window?.key, '2026-12-22')
+  const window = feedWindow(saved.settings.feedWindows, at)
+  assert.equal(window?.key, '2026-12-22:22:00-02:00')
   assert.equal(new Date(window.end).getDate(), 23)
   assert.equal(new Date(window.end).getHours(), 2)
-  assert.equal(feedWindow(saved.settings.feedFrom, saved.settings.feedTo, new Date(2026, 11, 22, 3).valueOf()), undefined)
+  const afternoon = new Date(2026, 11, 22, 13).valueOf()
+  assert.match(feedWindow(saved.settings.feedWindows, afternoon)?.key ?? '', /12:00-14:00$/)
+  assert.equal(feedWindow(saved.settings.feedWindows, new Date(2026, 11, 22, 15).valueOf()), undefined)
+  const { feedWindows: _feedWindows, ...oldSettings } = defaults
+  const legacy = schema.parse({ ...initial(), settings: { ...oldSettings, feedFrom: '12:00', feedTo: '14:00' } })
+  assert.deepEqual(legacy.settings.feedWindows, [{ from: '12:00', to: '14:00' }])
 })
 
 test('feed model output is strict, bounds share targets, and rejects unsafe comments', () => {

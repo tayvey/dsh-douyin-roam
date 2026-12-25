@@ -66,8 +66,8 @@ const css = `
 .dy-roam button{cursor:pointer}
 .dy-roam button:hover:not(:disabled){border-color:var(--act)}
 .dy-roam button:disabled{opacity:.48;cursor:default}
-.dy-roam [role=tablist]{display:flex;gap:4px;margin-top:16px;box-shadow:inset 0 -1px var(--line);overflow-x:auto}
-.dy-roam button[role=tab]{position:relative;flex:1 0 auto;display:flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;padding:11px 8px;border:0;border-radius:7px 7px 0 0;color:var(--mute);font-weight:500}
+.dy-roam [role=tablist]{display:flex;flex-wrap:wrap;gap:4px;margin-top:16px;box-shadow:inset 0 -1px var(--line)}
+.dy-roam button[role=tab]{position:relative;flex:1 1 120px;display:flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;padding:11px 8px;border:0;border-radius:7px;color:var(--mute);font-weight:500}
 .dy-roam [role=tab]:hover{color:inherit;background:var(--soft)}
 .dy-roam [role=tab][aria-selected=true]{color:var(--link);box-shadow:inset 0 -2px currentColor;font-weight:600}
 .dy-roam [role=tab]:focus-visible{outline:2px solid var(--act);outline-offset:-3px}
@@ -123,6 +123,7 @@ const css = `
 .dy-roam .notice .grow{flex-basis:250px}
 .dy-roam .notice .bar{margin-left:auto}
 .dy-roam .takeover{display:grid;gap:4px;padding:10px 12px;border-left:3px solid var(--act);border-radius:6px;background:color-mix(in srgb,var(--act) 7%,transparent)}
+.dy-roam .feed-window{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:12px;align-items:end}
 .dy-roam .updates{display:grid;gap:5px}
 .dy-roam .updates button{padding:4px 10px}
 .dy-roam .new-release{margin-top:5px}
@@ -801,14 +802,55 @@ export function Panel({ updates }: { updates: Updates }) {
                   )}
                 </div>
                 <div className="grid">
-                  <label>
-                    开始时间
-                    <input type="time" value={s.feedFrom} onChange={(e) => update('feedFrom', e.target.value)} />
-                  </label>
-                  <label>
-                    结束时间
-                    <input type="time" value={s.feedTo} onChange={(e) => update('feedTo', e.target.value)} />
-                  </label>
+                  {s.feedWindows.map((window, index) => (
+                    <div className="feed-window" key={index}>
+                      <label>
+                        开始时间
+                        <input
+                          aria-label={`第 ${index + 1} 个时间段开始时间`}
+                          type="time"
+                          value={window.from}
+                          onChange={(e) =>
+                            update(
+                              'feedWindows',
+                              s.feedWindows.map((item, i) => (i === index ? { ...item, from: e.target.value } : item)),
+                            )
+                          }
+                        />
+                      </label>
+                      <label>
+                        结束时间
+                        <input
+                          aria-label={`第 ${index + 1} 个时间段结束时间`}
+                          type="time"
+                          value={window.to}
+                          onChange={(e) =>
+                            update(
+                              'feedWindows',
+                              s.feedWindows.map((item, i) => (i === index ? { ...item, to: e.target.value } : item)),
+                            )
+                          }
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        aria-label={`移除第 ${index + 1} 个时间段`}
+                        disabled={busy}
+                        onClick={() => update('feedWindows', s.feedWindows.filter((_, i) => i !== index))}
+                      >
+                        移除
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={busy || s.feedWindows.length >= 12}
+                    onClick={() => update('feedWindows', [...s.feedWindows, { from: '', to: '' }])}
+                  >
+                    添加时间段
+                  </button>
+                </div>
+                <div className="grid">
                   <label>
                     每个时间窗最多处理视频数
                     <input
@@ -832,7 +874,7 @@ export function Panel({ updates }: { updates: Updates }) {
                   </label>
                 </div>
                 <small>
-                  未填写完整时间窗时自动刷流停用。视频数量上限留空或填 0 时，会一直处理到时间窗结束。起止时间相同表示全天运行，支持跨午夜时间窗。
+                  可添加多个时间段，任一完整时间段内都会运行。删除全部时间段或时间未填写完整时自动刷流停用。视频数量上限留空或填 0 时，会一直处理到当前时间段结束。起止时间相同表示全天运行，支持跨午夜时间段。
                 </small>
               </div>
               <div className="box">
@@ -851,22 +893,6 @@ export function Panel({ updates }: { updates: Updates }) {
                   ))}
                 </div>
                 <small>评论和分享默认关闭。分享目标使用「指定好友」和「指定群聊」中已经配置的对象，暂时停用的对象也可能被模型选择。</small>
-              </div>
-              <div className="box">
-                <div className="bar"><h3 className="grow">本次刷流状态</h3><span className="muted">{v.feed.running ? '运行中' : v.feed.paused ? '本时间窗已停止' : v.feed.inWindow ? '等待启动' : '不在时间窗内'}</span></div>
-                <div className="numbers">
-                  <div><small>本时间窗已处理</small><strong>{v.feed.sessionCount.toLocaleString('zh-CN')}{v.feed.limit ? ' / ' + v.feed.limit : ''}</strong></div>
-                  <div><small>最近记录</small><strong>{v.feed.recent.length}</strong></div>
-                </div>
-                {v.feed.lastError && <p className="guide" role="status">{v.feed.lastError}</p>}
-                {!!v.feed.recent.length && (
-                  <div className="row">
-                    {v.feed.recent.slice(0, 8).map((item) => (
-                      <p className="muted" key={item.id + item.at}>{new Date(item.at).toLocaleString('zh-CN')} · {item.summary} · {item.actions.filter((a) => a.status === 'success').length} 个动作成功</p>
-                    ))}
-                  </div>
-                )}
-                <button type="button" disabled={busy || !v.account} onClick={() => setNotice({ kind: 'feedClear', revision: v.revision })}>清空刷流记忆</button>
               </div>
             </>
           )}
@@ -1034,53 +1060,90 @@ export function Panel({ updates }: { updates: Updates }) {
             </div>
           )}
           {tab === 'logs' && (
-            <div className="box">
-              <div className="bar">
-                <h3 className="grow">运行统计</h3>
-                <label>
-                  统计范围
-                  <select value={statsRange} onChange={(e) => setStatsRange(e.target.value as StatsRange)}>
-                    <option value="24h">近24小时</option>
-                    <option value="3d">近3天</option>
-                    <option value="7d">近7天</option>
-                  </select>
-                </label>
-              </div>
-              <div className="numbers">
-                {Object.entries({
-                  收到消息: stats.received,
-                  已回复: stats.sent,
-                  模型调用: stats.calls,
-                  'Token 用量': stats.tokens,
-                }).map(([label, n]) => (
-                  <div key={label}>
-                    <small>{label}</small>
-                    <strong>{n.toLocaleString('zh-CN')}</strong>
-                  </div>
-                ))}
-              </div>
-              {statsError && <small role="status">{statsError}</small>}
-              <div className="row grid">
-                <label>
-                  日志文件上限（MB）
-                  <input
-                    type="number"
-                    min={1}
-                    max={100000}
-                    value={s.logMaxMb}
-                    onChange={(e) => update('logMaxMb', Number(e.target.value))}
-                  />
-                </label>
-                <div>
-                  <small>默认 500 MB。达到上限后会自动删除最旧的日志内容。</small>
-                  <div className="bar" style={{ marginTop: 8 }}>
-                    <button type="button" disabled={busy} onClick={() => void openLogFile()}>
-                      打开运行记录日志文件
-                    </button>
+            <>
+              <div className="box">
+                <div className="bar">
+                  <h3 className="grow">运行统计</h3>
+                  <label>
+                    统计范围
+                    <select value={statsRange} onChange={(e) => setStatsRange(e.target.value as StatsRange)}>
+                      <option value="24h">近24小时</option>
+                      <option value="3d">近3天</option>
+                      <option value="7d">近7天</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="numbers">
+                  {Object.entries({
+                    收到消息: stats.received,
+                    已回复: stats.sent,
+                    模型调用: stats.calls,
+                    'Token 用量': stats.tokens,
+                  }).map(([label, n]) => (
+                    <div key={label}>
+                      <small>{label}</small>
+                      <strong>{n.toLocaleString('zh-CN')}</strong>
+                    </div>
+                  ))}
+                </div>
+                {statsError && <small role="status">{statsError}</small>}
+                <div className="row grid">
+                  <label>
+                    日志文件上限（MB）
+                    <input
+                      type="number"
+                      min={1}
+                      max={100000}
+                      value={s.logMaxMb}
+                      onChange={(e) => update('logMaxMb', Number(e.target.value))}
+                    />
+                  </label>
+                  <div>
+                    <small>默认 500 MB。达到上限后会自动删除最旧的日志内容。</small>
+                    <div className="bar" style={{ marginTop: 8 }}>
+                      <button type="button" disabled={busy} onClick={() => void openLogFile()}>
+                        打开运行记录日志文件
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
+              <div className="box">
+                <div className="bar">
+                  <h3 className="grow">本次刷流状态</h3>
+                  <span className="muted">
+                    {v.feed.running ? '运行中' : v.feed.paused ? '本时间窗已停止' : v.feed.inWindow ? '等待启动' : '不在时间窗内'}
+                  </span>
+                </div>
+                <div className="numbers">
+                  <div>
+                    <small>本时间窗已处理</small>
+                    <strong>{v.feed.sessionCount.toLocaleString('zh-CN')}{v.feed.limit ? ' / ' + v.feed.limit : ''}</strong>
+                  </div>
+                  <div>
+                    <small>最近记录</small>
+                    <strong>{v.feed.recent.length}</strong>
+                  </div>
+                </div>
+                {v.feed.lastError && <p className="guide" role="status">{v.feed.lastError}</p>}
+                {!!v.feed.recent.length && (
+                  <div className="row">
+                    {v.feed.recent.slice(0, 8).map((item) => (
+                      <p className="muted" key={item.id + item.at}>
+                        {new Date(item.at).toLocaleString('zh-CN')} · {item.summary} · {item.actions.filter((a) => a.status === 'success').length} 个动作成功
+                      </p>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || !v.account}
+                  onClick={() => setNotice({ kind: 'feedClear', revision: v.revision })}
+                >
+                  清空刷流记忆
+                </button>
+              </div>
+            </>
           )}
         </SettingsTabs>
       </div>

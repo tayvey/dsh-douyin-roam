@@ -28,8 +28,12 @@ const settingsFields = modelSelection.extend({
   merge: bounded(12),
   takeover: bounded(1440, 1),
   logMaxMb: bounded(100000, 1).default(defaults.logMaxMb),
-  feedFrom: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/).default(defaults.feedFrom),
-  feedTo: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/).default(defaults.feedTo),
+  feedWindows: z.array(z.strictObject({
+    from: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/),
+    to: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/),
+  })).max(12).optional(),
+  feedFrom: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+  feedTo: z.string().regex(/^$|^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
   feedMaxVideos: bounded(100000).default(defaults.feedMaxVideos),
   feedDedupDays: bounded(3650, 1).default(defaults.feedDedupDays),
   feedLike: z.boolean().default(defaults.feedLike),
@@ -86,18 +90,24 @@ function migrateSettings<T extends z.infer<typeof settingsFields>>({
   quietTo,
   hourly,
   daily,
+  feedFrom,
+  feedTo,
   ...s
 }: T) {
+  const feedWindows =
+    s.feedWindows ??
+    (feedFrom || feedTo ? [{ from: feedFrom ?? '', to: feedTo ?? '' }] : [])
+  const migrated = { ...s, feedWindows }
   // Recognize the old template, including profiles that only changed its name.
   // Don't infer a new name from free-form text or override a deliberately blank field.
-  if (s.aiName === undefined) {
-    const match = /^你叫([^，。\n]+)，/.exec(s.persona)
-    if (match && s.persona.slice(match[0].length) === defaults.persona) {
+  if (migrated.aiName === undefined) {
+    const match = /^你叫([^，。\n]+)，/.exec(migrated.persona)
+    if (match && migrated.persona.slice(match[0].length) === defaults.persona) {
       const name = aiName.safeParse(match[1])
-      if (name.success) return { ...s, aiName: name.data, persona: defaults.persona }
+      if (name.success) return { ...migrated, aiName: name.data, persona: defaults.persona }
     }
   }
-  return { ...s, aiName: s.aiName ?? '' }
+  return { ...migrated, aiName: migrated.aiName ?? '' }
 }
 export const settings = settingsFields.transform(({ history: _history, ...current }) =>
   migrateSettings(current),

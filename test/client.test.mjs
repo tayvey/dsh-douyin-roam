@@ -63,6 +63,7 @@ async function renderSettings(
     logs,
     stats: initial().stats,
     uncertain,
+    feed: { configured: false, inWindow: false, running: false, paused: false, sessionCount: 0, limit: 0, recent: [] },
   }
   const ops = []
   const checks = []
@@ -357,6 +358,7 @@ test('top navigation separates login, configuration, friends, replies and statis
   const stats = await tab('统计')
   assert.match(stats.textContent, /运行统计.*近24小时.*收到消息.*已回复.*模型调用.*Token 用量/)
   assert.match(stats.textContent, /日志文件上限（MB）.*默认 500 MB.*打开运行记录日志文件/)
+  assert.match(stats.textContent, /本次刷流状态.*本时间窗已处理.*清空刷流记忆/)
   assert.doesNotMatch(stats.textContent, /已在原会话确认回复/)
   assert.doesNotMatch(stats.textContent, /退出|我同意|清空全部记忆/)
   assert.doesNotMatch((await tab('账号登录')).textContent, /确认清除并退出/)

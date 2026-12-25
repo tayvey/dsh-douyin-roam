@@ -52,6 +52,7 @@ import {
   type View,
   states,
   feedWindow,
+  validFeedSchedules,
   type FeedAction,
   type FeedActionResult,
   type FeedRecent,
@@ -265,10 +266,10 @@ export class Roam {
     return this.state.stats
   }
   private feedWindow() {
-    return feedWindow(this.state.settings.feedFrom, this.state.settings.feedTo, this.clock())
+    return feedWindow(this.state.settings.feedWindows, this.clock())
   }
   private feedConfigured() {
-    return !!this.state.settings.feedFrom && !!this.state.settings.feedTo
+    return validFeedSchedules(this.state.settings.feedWindows).length > 0
   }
   private feedCanRun() {
     const window = this.feedWindow()
@@ -1021,8 +1022,7 @@ export class Roam {
     if (this.state.revision !== revision) throw new Notice('配置已更新，请刷新设置再保存。')
     const previousSettings = this.state.settings
     const feedChanged =
-      settings.feedFrom !== previousSettings.feedFrom ||
-      settings.feedTo !== previousSettings.feedTo ||
+      JSON.stringify(settings.feedWindows) !== JSON.stringify(previousSettings.feedWindows) ||
       settings.feedMaxVideos !== previousSettings.feedMaxVideos ||
       settings.feedDedupDays !== previousSettings.feedDedupDays ||
       settings.feedLike !== previousSettings.feedLike ||

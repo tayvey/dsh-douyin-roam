@@ -28,8 +28,7 @@ export interface Settings extends ModelSelection {
   merge: number
   takeover: number
   logMaxMb: number
-  feedFrom: string
-  feedTo: string
+  feedWindows: FeedSchedule[]
   feedMaxVideos: number
   feedDedupDays: number
   feedLike: boolean
@@ -50,8 +49,7 @@ export const defaults: Settings = {
   merge: 4,
   takeover: 30,
   logMaxMb: 500,
-  feedFrom: '',
-  feedTo: '',
+  feedWindows: [],
   feedMaxVideos: 0,
   feedDedupDays: 30,
   feedLike: true,
@@ -110,6 +108,7 @@ export type FeedView = {
   lastError?: string
 }
 export type FeedWindow = { key: string; start: number; end: number }
+export type FeedSchedule = { from: string; to: string }
 function parseClock(value: string) {
   const match = /^(\d{2}):(\d{2})$/.exec(value)
   if (!match) return
@@ -118,11 +117,7 @@ function parseClock(value: string) {
   if (hour > 23 || minute > 59) return
   return hour * 60 + minute
 }
-export function feedWindow(from: string, to: string, now = Date.now()): FeedWindow | undefined {
-  if (!from || !to) return
-  const startMinute = parseClock(from)
-  const endMinute = parseClock(to)
-  if (startMinute === undefined || endMinute === undefined) return
+export function feedWindow(windows: FeedSchedule[], now = Date.now()): FeedWindow | undefined {
   const current = new Date(now)
   const day = new Date(current)
   day.setHours(0, 0, 0, 0)
@@ -132,20 +127,35 @@ export function feedWindow(from: string, to: string, now = Date.now()): FeedWind
     date.setMinutes(minutes)
     return date.getTime()
   }
-  const todayStart = make(0, startMinute)
-  if (startMinute === endMinute) {
-    return { key: dayKey(day), start: make(0, 0), end: make(1, 0) }
+  const minuteOfDay = current.getHours() * 60 + current.getMinutes()
+  for (const item of windows) {
+    const startMinute = parseClock(item.from)
+    const endMinute = parseClock(item.to)
+    if (startMinute === undefined || endMinute === undefined) continue
+    const range = `${item.from}-${item.to}`
+    if (startMinute === endMinute) {
+      return { key: dayKey(day) + ':' + range, start: make(0, 0), end: make(1, 0) }
+    }
+    if (startMinute < endMinute) {
+      if (minuteOfDay >= startMinute && minuteOfDay < endMinute)
+        return { key: dayKey(day) + ':' + range, start: make(0, startMinute), end: make(0, endMinute) }
+      continue
+    }
+    if (minuteOfDay >= startMinute)
+      return { key: dayKey(day) + ':' + range, start: make(0, startMinute), end: make(1, endMinute) }
+    if (minuteOfDay < endMinute) {
+      const yesterday = new Date(day)
+      yesterday.setDate(yesterday.getDate() - 1)
+      return {
+        key: dayKey(yesterday) + ':' + range,
+        start: make(-1, startMinute),
+        end: make(0, endMinute),
+      }
+    }
   }
-  if (startMinute < endMinute) {
-    const end = make(0, endMinute)
-    if (now < todayStart || now >= end) return
-    return { key: dayKey(day), start: todayStart, end }
-  }
-  if (now >= todayStart) return { key: dayKey(day), start: todayStart, end: make(1, endMinute) }
-  const yesterday = new Date(day)
-  yesterday.setDate(yesterday.getDate() - 1)
-  const yesterdayStart = make(-1, startMinute)
-  if (now < make(0, endMinute)) return { key: dayKey(yesterday), start: yesterdayStart, end: make(0, endMinute) }
+}
+export function validFeedSchedules(windows: FeedSchedule[]) {
+  return windows.filter((item) => parseClock(item.from) !== undefined && parseClock(item.to) !== undefined)
 }
 function dayKey(date: Date) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-')
