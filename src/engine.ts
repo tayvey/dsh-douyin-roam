@@ -755,8 +755,11 @@ export class Roam {
       if (error instanceof LoginRequired) {
         this.feedActive = false
         this.feedRetryAt = this.clock() + 30000
-        this.state.feed.lastError = '推荐流页面需要验证，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
-        this.log(this.state.feed.lastError, 'feed', 'warn')
+        this.state.feed.lastError =
+          error.kind === 'verify'
+            ? '推荐流页面需要验证，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
+            : '推荐流登录状态暂未确认，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
+        this.log(this.state.feed.lastError, 'feed', 'warn', { cause: error.kind })
         await this.save()
         return
       }
@@ -764,7 +767,7 @@ export class Roam {
         this.feedActive = false
         this.feedRetryAt = this.clock() + 30000
         this.state.feed.lastError = '推荐流页面暂时无法读取，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
-        this.log(this.state.feed.lastError, 'feed', 'warn')
+        this.log(this.state.feed.lastError, 'feed', 'warn', { failure: error.message })
         await this.save()
         return
       }

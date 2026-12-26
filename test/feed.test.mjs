@@ -5,6 +5,7 @@ import { defaults, feedShareChoices, feedWindow } from '../lib/shared.js'
 import { initial, schema } from '../lib/state.js'
 import { Roam } from '../lib/engine.js'
 import { LoginRequired } from '../lib/browser.js'
+import { ChatLoading } from '../lib/im.js'
 import { setImmediate as settle } from 'node:timers/promises'
 
 test('feed defaults are disabled and a configured window persists', () => {
@@ -68,6 +69,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
   let open = false
   let reads = 0
   let next = 0
+  const logs = []
   const state = {
     ...initial(),
     account: 'owner',
@@ -90,6 +92,8 @@ test('feed verification pauses only the feed and advertisements skip model proce
     feedRead: async () => {
       reads++
       if (reads === 1) throw new LoginRequired('verify')
+      if (reads === 4) throw new ChatLoading('推荐流尚未加载出作品')
+      if (reads === 5) throw new LoginRequired('login')
       feedItem++
       return feedItem === 1 ? { id: 'ad-1', advertisement: true } : { id: 'live-1', livestream: true }
     },
@@ -107,8 +111,9 @@ test('feed verification pauses only the feed and advertisements skip model proce
     erase: async () => {},
   }
   const models = { check: async () => {}, contextWindow: async () => 8192 }
+  const runLog = { append: (entry) => logs.push(entry), flush: async () => {} }
   let saved = state
-  const engine = new Roam(state, async (value) => (saved = value), browser, models, () => now)
+  const engine = new Roam(state, async (value) => (saved = value), browser, models, () => now, undefined, runLog)
   await engine.control('connect')
   await engine.control('start')
   await engine.tick()
@@ -116,6 +121,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
   assert.equal(engine.view().phase, 'running')
   assert.equal(engine.view().feed.running, false)
   assert.match(engine.view().feed.lastError, /验证/)
+  assert.equal(logs.findLast((entry) => entry.category === 'feed')?.details?.cause, 'verify')
   now += 30000
   await engine.tick()
   await settle()
@@ -130,6 +136,19 @@ test('feed verification pauses only the feed and advertisements skip model proce
   assert.equal(next, 2)
   assert.equal(saved.feed.recent[0].summary, '直播，已跳过')
   assert.equal(saved.feed.sessionCount, 2)
+  now += 1
+  await engine.tick()
+  await settle()
+  assert.equal(
+    logs.findLast((entry) => entry.category === 'feed')?.details?.failure,
+    '推荐流尚未加载出作品',
+  )
+  now += 30000
+  await engine.tick()
+  await settle()
+  assert.match(engine.view().feed.lastError, /登录状态暂未确认/)
+  assert.doesNotMatch(engine.view().feed.lastError, /需要验证/)
+  assert.equal(logs.findLast((entry) => entry.category === 'feed')?.details?.cause, 'login')
   await engine.dispose()
 })
 
