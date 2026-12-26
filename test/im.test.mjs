@@ -643,6 +643,11 @@ test('group snapshots use verified membership, exact IDs, structured mentions an
     Array.from(rows, (r) => r.group.mention),
     [undefined, 'me', 'other', 'all', undefined, undefined, 'me', 'all', 'all', undefined, 'other'],
   )
+  assert.deepEqual(Array.from(rows[2].group.mentionedUsers), ['42'])
+  assert.deepEqual(Array.from(rows[10].group.mentionedUsers), ['42'])
+  assert.equal(rows[1].group.selfUid, owner)
+  assert.equal(rows[10].group.selfUid, owner)
+  assert.equal(rows[9].group.mentionedUsers, undefined)
   assert.equal(rows[1].quote.side, 'out')
   assert.equal(rows[1].quote.sender, owner)
   assert.equal(rows[5].quote.original, incoming.message.serverId)

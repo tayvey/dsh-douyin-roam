@@ -199,6 +199,7 @@ export const schema = z
           reply: id,
           at: z.number().nonnegative(),
           prefixed: z.boolean(),
+          mentions: z.array(id).max(5).optional(),
         }),
       ]),
     ),

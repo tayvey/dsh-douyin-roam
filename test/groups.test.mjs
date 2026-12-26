@@ -9,7 +9,7 @@ import { MediaChanged, MediaFailure } from '../lib/media.js'
 import { DshModels, decodeSelection, replyRequest } from '../lib/model.js'
 import { summaryRequest } from '../lib/compaction.js'
 import { digest, initial, schema } from '../lib/state.js'
-import { DraftPresent, matchesGroupTarget, SendSkipped, SendUnconfirmed } from '../lib/browser.js'
+import { DraftPresent, matchesGroupTarget, receipt, SendSkipped, SendUnconfirmed } from '../lib/browser.js'
 
 const id = 'group:9200000000000000001',
   other = 'group:9200000000000000002'
@@ -23,9 +23,9 @@ const replyToOther = { original: '2', side: 'in', sender: alice, text: '群友�
 const item = (n, text = '消息' + n, mention, sender = alice, extra = {}) => ({
   id: String(n),
   side: sender === me ? 'out' : 'in',
-  group: { sender, sequence: String(n), mention },
   text,
   ...extra,
+  group: { sender, sequence: String(n), mention, ...extra.group },
 })
 const direct = (n, sender = alice) => item(n, '点名' + n, 'me', sender)
 
@@ -66,14 +66,14 @@ async function setup(t, options = {}) {
       if (options.media) return options.media(ref, anchor, vision, target)
       return { kind: 'audio', frames: [], transcript: '测试转写' }
     },
-    async send(id, account, anchor, text, valid, prepare, refs, quotes, target) {
+    async send(id, account, anchor, text, valid, prepare, refs, quotes, target, mentions) {
       assert.equal(account, owner)
       if (target) assert.ok(matchesGroupTarget(rows[id], anchor, target))
       else assert.equal(rows[id].at(-1)?.id ?? 'empty', anchor)
       if (!valid() || (target && !matchesGroupTarget(rows[id], anchor, target))) return false
       await prepare()
       if (!valid()) return false
-      const event = { id, anchor, text }
+      const event = { id, anchor, text, mentions: mentions ?? [] }
       sends.push(event)
       const echo = () => {
         const source = rows[id].find((r) => r.id === anchor)
@@ -214,6 +214,40 @@ test('direct mentions and replies to me outrank talk, interjections cannot cance
   assert.equal(h.state.groups[0].until, 0)
 })
 
+test('group context names exact @ targets and model-selected mentions stay bound to known member IDs', async (t) => {
+  const h = await setup(t, {
+    reply: ({ group }) =>
+      group === 'direct' ? { action: 'reply', text: '问问她吧', mentions: [1, 1, 99] } : undefined,
+  })
+  h.rows[id].push(
+    item(2, '这个方案怎么样？', 'other', alice, { group: { selfUid: me, mentionedUsers: [bob] } }),
+    item(3, '有人熟悉吗？', 'me', bob, { group: { selfUid: me, mentionedUsers: [me] } }),
+  )
+  await h.tick()
+  assert.equal(h.sends.length, 1)
+  assert.deepEqual(h.sends[0].mentions, [bob])
+  const expectedBob = '群友' + digest(owner, id, bob).slice(0, 8)
+  assert.equal(h.calls.at(-1).selfUid, me)
+  assert.match(JSON.stringify(h.calls.at(-1).input), /提及本账号/)
+  assert.match(JSON.stringify(h.calls.at(-1).history), new RegExp('提及' + expectedBob))
+  assert.deepEqual(h.calls.at(-1).mentionCandidates, [
+    expectedBob,
+    '群友' + digest(owner, id, alice).slice(0, 8),
+  ])
+  assert.doesNotMatch(JSON.stringify(h.calls), /987654321012345681/)
+})
+
+test('group send receipts require the selected @ UID as well as the original reply anchor', () => {
+  const anchor = item(1, '请问谁熟悉？')
+  const tagged = item(2, '@群友 answer', undefined, me, {
+    quote: { original: '1', side: 'in', sender: alice, text: anchor.text },
+    group: { mentionedUsers: [bob] },
+  })
+  assert.equal(receipt([anchor], [anchor, tagged], 'answer', [bob]), '2')
+  tagged.group.mentionedUsers = []
+  assert.equal(receipt([anchor], [anchor, tagged], 'answer', [bob]), undefined)
+})
+
 test('an outgoing spark after a confirmed group reply preserves pending mentions and manual takeover', async (t) => {
   const h = await setup(t)
   h.rows[id].push(direct(2), direct(3))
@@ -325,6 +359,12 @@ test('strict selection rejects invented targets and private mode remains distinc
   assert.deepEqual(decodeSelection('{"action":"select","target":1}'), { action: 'select', target: 1 })
   const req = (mode) => replyRequest(h.state.settings, [], '消息', undefined, undefined, mode)
   assert.match(req('direct').system, /必须回应/)
+  const tagged = replyRequest(h.state.settings, [], '消息', undefined, undefined, 'direct', ['群友a'])
+  assert.match(tagged.system, /可@群友/)
+  assert.match(tagged.system, /mentions/)
+  assert.deepEqual(tagged.data['可@群友'], [{ 编号: 1, 群友: '群友a' }])
+  const identified = replyRequest(h.state.settings, [], '消息', undefined, undefined, 'direct', ['群友a'], me)
+  assert.equal(identified.data.本账号UID, me)
   assert.doesNotMatch(req('direct').system, /只回应最新来信/)
   assert.match(req('select').system, /保持沉默/)
   assert.match(req().system, /只回应最新来信/)

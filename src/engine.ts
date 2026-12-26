@@ -31,7 +31,15 @@ import {
 } from './media.js'
 import { videoInfo } from './video.js'
 import { ChatMemory, type MemoryLine } from './memory.js'
-import { ContextOverflow, type FeedDecision, type Line, type Models, restrictedAction, sensitive, type Usage } from './model.js'
+import {
+  ContextOverflow,
+  type FeedDecision,
+  type Line,
+  type Models,
+  restrictedAction,
+  sensitive,
+  type Usage,
+} from './model.js'
 import { RunLogStore, type RunLogCategory, type RunLogLevel } from './runlog.js'
 import { day, digest, freshStats, initial, Notice, reason, type State } from './state.js'
 import {
@@ -60,6 +68,7 @@ import {
 } from './shared.js'
 
 type GroupSource = { row: Bubble; key: string; signature: string }
+type GroupMentionTarget = { uid: string; label: string }
 type GroupEntry = GroupSource & {
   line: MemoryLine
   direct: boolean
@@ -67,7 +76,13 @@ type GroupEntry = GroupSource & {
   covered?: string
 }
 type Batch = {
-  group?: { direct: boolean; candidates: GroupEntry[]; knownOutgoing: string[] }
+  group?: {
+    direct: boolean
+    candidates: GroupEntry[]
+    knownOutgoing: string[]
+    mentionCandidates: GroupMentionTarget[]
+    selfUid?: string
+  }
   target?: GroupTarget
   firstKey: string
   keys: string[]
@@ -114,20 +129,55 @@ function incoming(row: Bubble, member?: (sender: string) => string) {
 function memberLabel(account: string, id: string, uid: string) {
   return `群友${digest(account, id, uid).slice(0, 8)}` as const
 }
-function sentText(account: string, id: string, body: string, sender?: string) {
-  return sender ? '【回复' + memberLabel(account, id, sender) + '】' + body : body
+function sentText(account: string, id: string, body: string, sender?: string, mentions: string[] = []) {
+  const targets = [...new Set(mentions)].filter((uid) => /^[1-9]\d{0,19}$/.test(uid) && uid !== sender)
+  const reply = sender ? '【回复' + memberLabel(account, id, sender) + '】' : ''
+  const mentioned = targets.length
+    ? '【@' + targets.map((uid) => memberLabel(account, id, uid)).join('、') + '】'
+    : ''
+  return reply + mentioned + body
+}
+function matchesPendingReply(account: string, id: string, sent: Bubble, pending: PendingReply) {
+  const mentions = pending.mentions ?? []
+  const actualMentions = sent.group?.mentionedUsers
+  if (
+    mentions.length &&
+    (!isGroup(id) ||
+      actualMentions === undefined ||
+      mentions.some((uid) => !actualMentions.includes(uid)))
+  )
+    return false
+  if (
+    digest(account, id, sent.text) === pending.reply ||
+    digest(account, id, replyText(sent.text)) === pending.reply
+  )
+    return true
+  if (!isGroup(id) || !mentions.length || sent.group?.mentionedUsers === undefined) return false
+  const value = replyText(sent.text)
+  const cuts = [0]
+  for (const match of value.matchAll(/\s+/g)) cuts.push((match.index ?? 0) + match[0].length)
+  for (const cut of cuts) {
+    const prefix = value.slice(0, cut)
+    if ((prefix.match(/@/g)?.length ?? 0) < mentions.length) continue
+    if (digest(account, id, replyText(value.slice(cut))) === pending.reply) return true
+  }
+  return false
 }
 function groupLine(account: string, id: string, row: Bubble, key: string): GroupEntry {
   const member = (uid: string) => memberLabel(account, id, uid)
-  const { sender, mention } = row.group!
+  const group = row.group!
+  const { sender, mention } = group
   const time = row.time ? new Date(row.time).toISOString().slice(5, 19).replace('T', ' ') + ' UTC' : ''
-  const tag =
-    mention === 'me' ? '@本账号' : mention === 'other' ? '@其他成员' : mention === 'all' ? '@所有人' : ''
   const who: MemoryLine['who'] =
-    row.side === 'out'
-      ? '本账号手动发送'
-      : `${member(sender)}${time ? ' · ' + time : ''}${tag ? ' · ' + tag : ''}`
-  const line = { key, who, text: incoming(row, member) }
+    row.side === 'out' ? '本账号手动发送' : `${member(sender)}${time ? ' · ' + time : ''}`
+  const targets =
+    mention === 'all'
+      ? ['所有人']
+      : (group.mentionedUsers ?? []).map((uid) =>
+          uid === (group.selfUid ?? account) ? '本账号' : member(uid),
+        )
+  const content = incoming(row, member)
+  const line = { key, who, text: `${targets.length ? '【提及' + targets.join('、') + '】' : ''}${content}` }
   return {
     row,
     key,
@@ -135,6 +185,31 @@ function groupLine(account: string, id: string, row: Bubble, key: string): Group
     line,
     direct: mention === 'me' || !!(row.quote && row.quote !== 'unavailable' && row.quote.side === 'out'),
   }
+}
+
+function groupMentionCandidates(account: string, id: string, rows: Bubble[], focus: GroupEntry[]) {
+  const result: GroupMentionTarget[] = []
+  const seen = new Set<string>()
+  const self = new Set([
+    account,
+    ...rows
+      .map((row) => row.group?.selfUid)
+      .filter((uid): uid is string => !!uid),
+    ...rows
+      .filter((row) => row.side === 'out')
+      .map((row) => row.group?.sender)
+      .filter(Boolean),
+  ])
+  const add = (uid: string) => {
+    if (!/^[1-9]\d{0,19}$/.test(uid) || self.has(uid) || seen.has(uid) || result.length >= 40) return
+    seen.add(uid)
+    result.push({ uid, label: memberLabel(account, id, uid) })
+  }
+  for (const entry of focus) {
+    add(entry.row.group!.sender)
+    for (const uid of entry.row.group?.mentionedUsers ?? []) add(uid)
+  }
+  return result
 }
 
 // Only link consecutive media from this speaker. A quote, even one we cannot
@@ -478,12 +553,10 @@ export class Roam {
       count++
     }
     if (count)
-      this.log(
-        `已取消 ${count} 个尚未执行的定时任务。`,
-        'send',
-        'info',
-        { count, ...(id && { conversation: id }) },
-      )
+      this.log(`已取消 ${count} 个尚未执行的定时任务。`, 'send', 'info', {
+        count,
+        ...(id && { conversation: id }),
+      })
   }
   private cancelDueSchedules(id: string, note: string) {
     let count = 0
@@ -562,7 +635,10 @@ export class Roam {
       this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
       this.recordFeedStats([], 1)
       await this.save()
-      if (this.state.settings.feedMaxVideos && this.state.feed.sessionCount >= this.state.settings.feedMaxVideos) {
+      if (
+        this.state.settings.feedMaxVideos &&
+        this.state.feed.sessionCount >= this.state.settings.feedMaxVideos
+      ) {
         this.state.feed.pausedWindow = this.state.feed.window
         this.feedActive = false
         return
@@ -573,7 +649,13 @@ export class Roam {
     if (!item.video) throw new MediaChanged()
     this.trimFeedSeen()
     if (this.feedSeen(item.id)) {
-      this.log('推荐流作品已在去重期内处理，已跳过。', 'feed', 'debug', { work: digest(item.id).slice(0, 16) }, true)
+      this.log(
+        '推荐流作品已在去重期内处理，已跳过。',
+        'feed',
+        'debug',
+        { work: digest(item.id).slice(0, 16) },
+        true,
+      )
       await this.browser.feedNext(signal)
       return
     }
@@ -596,28 +678,37 @@ export class Roam {
       抽帧情况: item.video.video.sampling,
       作品资料是否不足: !item.video.video.aiSummary && !item.title && !item.video.frames.length,
     })
-    this.log('开始分析推荐流作品。', 'model', 'debug', {
-      work: digest(item.id).slice(0, 16),
-      mediaCount: item.video.frames.length,
-    }, true)
+    this.log(
+      '开始分析推荐流作品。',
+      'model',
+      'debug',
+      {
+        work: digest(item.id).slice(0, 16),
+        mediaCount: item.video.frames.length,
+      },
+      true,
+    )
     const feedContext: Line[] = [
       ...(context.summary ? [{ who: '刷流' as const, text: '早期刷流记录摘要：' + context.summary }] : []),
       ...context.lines.map((entry) => entry.line),
     ]
     let decision: FeedDecision
     try {
-      decision = await this.models.feed(
-        this.state.settings,
-        feedContext,
-        input,
-        signal,
-        this.feedUsage,
-        { visual: item.video, candidates: shareCandidates, maxTokens: 1024 },
-      )
+      decision = await this.models.feed(this.state.settings, feedContext, input, signal, this.feedUsage, {
+        visual: item.video,
+        candidates: shareCandidates,
+        maxTokens: 1024,
+      })
     } catch (error) {
       if (!(error instanceof MediaFailure)) {
         const note = error instanceof Error ? error.message.slice(0, 200) : '模型调用失败'
-        this.state.feed.recent.unshift({ id: item.id, at: this.clock(), summary: '模型未能完成判断', actions: [], status: 'failed' })
+        this.state.feed.recent.unshift({
+          id: item.id,
+          at: this.clock(),
+          summary: '模型未能完成判断',
+          actions: [],
+          status: 'failed',
+        })
         this.state.feed.recent.length = Math.min(this.state.feed.recent.length, 100)
         this.state.feed.lastError = note
         this.recordFeedStats([], 0, 1)
@@ -628,35 +719,58 @@ export class Roam {
         throw error
       }
       this.log('当前模型未能接收推荐流画面，改用作品文字资料判断。', 'feed', 'warn')
-      decision = await this.models.feed(
-        this.state.settings,
-        feedContext,
-        input,
-        signal,
-        this.feedUsage,
-        { visual: withoutFrames(item.video), candidates: shareCandidates, maxTokens: 1024 },
-      )
+      decision = await this.models.feed(this.state.settings, feedContext, input, signal, this.feedUsage, {
+        visual: withoutFrames(item.video),
+        candidates: shareCandidates,
+        maxTokens: 1024,
+      })
     }
     if (expectedEpoch !== this.epoch || signal.aborted || !this.feedActive) return
     const actions: FeedActionResult[] = []
-    const runAction = async (action: FeedAction, payload: { comment?: string; target?: string } = {}): Promise<FeedOpResult> => {
+    const runAction = async (
+      action: FeedAction,
+      payload: { comment?: string; target?: string } = {},
+    ): Promise<FeedOpResult> => {
       try {
         const result = await this.browser.feedAction(action, payload, signal)
-        actions.push({ action, ...result, ...(payload.target && { target: digest(payload.target).slice(0, 16) }) })
+        actions.push({
+          action,
+          ...result,
+          ...(payload.target && { target: digest(payload.target).slice(0, 16) }),
+        })
         return result
       } catch (error) {
         signal.throwIfAborted()
-        const result = { status: 'failed' as const, note: error instanceof Error ? error.message.slice(0, 200) : '操作失败' }
+        const result = {
+          status: 'failed' as const,
+          note: error instanceof Error ? error.message.slice(0, 200) : '操作失败',
+        }
         actions.push({ action, ...result })
         return result
       }
     }
     if (decision.like && this.state.settings.feedLike) await runAction('like')
-    else actions.push({ action: 'like', status: 'skipped', note: this.state.settings.feedLike ? '模型未选择点赞' : '点赞权限已关闭' })
+    else
+      actions.push({
+        action: 'like',
+        status: 'skipped',
+        note: this.state.settings.feedLike ? '模型未选择点赞' : '点赞权限已关闭',
+      })
     if (decision.favorite && this.state.settings.feedFavorite) await runAction('favorite')
-    else actions.push({ action: 'favorite', status: 'skipped', note: this.state.settings.feedFavorite ? '模型未选择收藏' : '收藏权限已关闭' })
-    if (decision.comment && this.state.settings.feedComment) await runAction('comment', { comment: decision.comment })
-    else actions.push({ action: 'comment', status: 'skipped', note: this.state.settings.feedComment ? '模型未生成评论' : '评论权限默认关闭' })
+    else
+      actions.push({
+        action: 'favorite',
+        status: 'skipped',
+        note: this.state.settings.feedFavorite ? '模型未选择收藏' : '收藏权限已关闭',
+      })
+    if (decision.comment && this.state.settings.feedComment)
+      await runAction('comment', { comment: decision.comment })
+    else
+      actions.push({
+        action: 'comment',
+        status: 'skipped',
+        note: this.state.settings.feedComment ? '模型未生成评论' : '评论权限默认关闭',
+      })
     if (candidateList.length && decision.shareTargets.length) {
       for (const index of decision.shareTargets) {
         const target = candidateList[index - 1]
@@ -698,7 +812,11 @@ export class Roam {
       {
         key: digest('feed-work', this.state.account, item.id),
         who: '刷流',
-        text: JSON.stringify({ 作品: item.video.video.caption ?? item.title, 总结: decision.summary, 动作: actions }),
+        text: JSON.stringify({
+          作品: item.video.video.caption ?? item.title,
+          总结: decision.summary,
+          动作: actions,
+        }),
       },
     ])
     this.log('推荐流作品已完成处理。', 'feed', 'info', {
@@ -707,7 +825,10 @@ export class Roam {
       failures: actions.filter((action) => action.status === 'failed').length,
     })
     await this.save()
-    if (this.state.settings.feedMaxVideos && this.state.feed.sessionCount >= this.state.settings.feedMaxVideos) {
+    if (
+      this.state.settings.feedMaxVideos &&
+      this.state.feed.sessionCount >= this.state.settings.feedMaxVideos
+    ) {
       this.state.feed.pausedWindow = this.state.feed.window
       this.feedActive = false
       this.log('已达到本时间窗的视频数量上限，刷流已停止。', 'feed', 'info')
@@ -1267,7 +1388,8 @@ export class Roam {
     if (action === 'forget') this.memory.clear(this.state.account, id)
     if (action === 'forget' || action === 'remove' || action === 'resolve')
       this.cancelScheduled(id, action === 'remove' ? '会话已从指定名单移除' : '会话或记忆已由用户重置')
-    if (action === 'forget') this.state.scheduled = this.state.scheduled.filter((task) => task.conversation !== id)
+    if (action === 'forget')
+      this.state.scheduled = this.state.scheduled.filter((task) => task.conversation !== id)
     // Re-adding resumes saved context but never imports messages from outside the list.
     if (action === 'forget' || action === 'remove') delete this.state.positions[id]
     if (resolving) {
@@ -1408,12 +1530,11 @@ export class Roam {
     }
     this.state.scheduled.push(task)
     this.finishBatch(id, b)
-    this.log(
-      '已创建一次性定时消息。',
-      'send',
-      'info',
-      { task: taskId, conversation: id, scheduledAt: new Date(at).toISOString() },
-    )
+    this.log('已创建一次性定时消息。', 'send', 'info', {
+      task: taskId,
+      conversation: id,
+      scheduledAt: new Date(at).toISOString(),
+    })
     return 'created' as const
   }
   private scheduledReceipt(task: ScheduledTask, text: string) {
@@ -1438,9 +1559,7 @@ export class Roam {
     })
   }
   private async reconcileSchedule(f: Contact, rows: Bubble[]) {
-    const task = this.state.scheduled.find(
-      (entry) => entry.conversation === f.id && entry.status === 'sending',
-    )
+    const task = this.state.scheduled.find((entry) => entry.conversation === f.id && entry.status === 'sending')
     if (!task) return
     if (task.account !== this.state.account) {
       task.status = 'cancelled'
@@ -1452,9 +1571,7 @@ export class Roam {
     const sent =
       index < 0
         ? undefined
-        : rows
-            .slice(index + 1)
-            .find((row) => row.side === 'out' && this.scheduledReceipt(task, row.text))
+        : rows.slice(index + 1).find((row) => row.side === 'out' && this.scheduledReceipt(task, row.text))
     if (sent) {
       this.confirmSchedule(task, sent.id, sent.text)
       await this.save()
@@ -1475,9 +1592,7 @@ export class Roam {
     const task = this.state.scheduled
       .filter(
         (entry) =>
-          entry.conversation === f.id &&
-          entry.status === 'scheduled' &&
-          entry.account === this.state.account,
+          entry.conversation === f.id && entry.status === 'scheduled' && entry.account === this.state.account,
       )
       .sort((a, b) => a.at - b.at)[0]
     if (!task || task.at > this.clock() || (task.retryAt && task.retryAt > this.clock())) return
@@ -1526,21 +1641,14 @@ export class Roam {
       let prepared = false
       let sent: string | GroupReceipt | false
       try {
-        sent = await this.browser.send(
-          f.id,
-          task.account,
-          expected,
-          text,
-          valid,
-          async () => {
-            prepared = true
-            task.status = 'sending'
-            task.attemptAt = this.clock()
-            task.anchor = expected
-            delete task.retryAt
-            await this.save()
-          },
-        )
+        sent = await this.browser.send(f.id, task.account, expected, text, valid, async () => {
+          prepared = true
+          task.status = 'sending'
+          task.attemptAt = this.clock()
+          task.anchor = expected
+          delete task.retryAt
+          await this.save()
+        })
       } catch (error) {
         if (error instanceof LoginRequired && !prepared) return await this.awaitLogin(error.kind)
         if (error instanceof AccountUnavailable) {
@@ -1635,6 +1743,7 @@ export class Roam {
     const pending = new Set(historyOnly ? [] : previous.unanswered)
     const additions: MemoryLine[] = []
     const available: GroupEntry[] = []
+    const recentEntries: GroupEntry[] = []
     const newRows = new Set(fresh)
     const from = (r: Bubble) => digest(account, id, r.group!.sender)
     for (const row of rows) {
@@ -1661,6 +1770,7 @@ export class Roam {
       }
       if (muted.has(from(row)) || (!row.text && !row.media) || row.text.length > 1500 || sensitive(row.text))
         continue
+      if (recent && row.side === 'in') recentEntries.push(entry)
       if (recent) additions.push(entry.line)
       if (historyOnly || row.side !== 'in') continue
       if (recent) this.recordStat('received')
@@ -1699,6 +1809,7 @@ export class Roam {
       const started = active?.started ?? now
       const candidates = direct ? [direct] : entries
       const knownOutgoing = rows.filter((r) => r.side === 'out' && seen.has(key(r))).map((r) => r.id)
+      const selfUid = rows.find((row) => row.group?.selfUid)?.group?.selfUid
       const b: Batch = {
         firstKey: candidates[0]!.key,
         keys: candidates.map((e) => e.key),
@@ -1708,7 +1819,18 @@ export class Roam {
         input: '',
         media: [],
         quotes: [],
-        group: { direct: !!direct, candidates, knownOutgoing },
+        group: {
+          direct: !!direct,
+          candidates,
+          knownOutgoing,
+          ...(selfUid && { selfUid }),
+          mentionCandidates: groupMentionCandidates(
+            account,
+            id,
+            rows,
+            direct ? [direct, ...recentEntries.filter((entry) => entry !== direct)] : candidates,
+          ),
+        },
       }
       if (direct) selectGroupTarget(b, direct)
       this.batches.set(id, b)
@@ -2018,7 +2140,13 @@ export class Roam {
           this.memory,
           this.state.account,
           id,
-          { ...b, visuals, mode: b.group ? (b.group.direct ? 'direct' : 'participate') : undefined },
+          {
+            ...b,
+            visuals,
+            mode: b.group ? (b.group.direct ? 'direct' : 'participate') : undefined,
+            mentionCandidates: b.group?.mentionCandidates.map((candidate) => candidate.label),
+            selfUid: b.group?.selfUid,
+          },
           s,
           ctrl.signal,
           usage,
@@ -2148,10 +2276,17 @@ export class Roam {
   private async deliver(
     id: string,
     batch: Batch,
-    { text: body, records }: Extract<Generated, { action: 'reply' }>,
+    { text: body, records, mentions }: Extract<Generated, { action: 'reply' }>,
     current: () => boolean,
   ) {
     const { anchor, media, quotes, target } = batch
+    const mentionTargets = [
+      ...new Set(
+        (mentions ?? [])
+          .map((index) => batch.group?.mentionCandidates[index - 1]?.uid)
+          .filter((uid): uid is string => !!uid),
+      ),
+    ]
     const s = this.state
     for (const { index, label, sources, detail } of records ?? [])
       this.log('本轮模型输入（第 ' + index + ' 项，' + label + '）为' + sources + '。' + (detail ?? ''))
@@ -2184,6 +2319,7 @@ export class Roam {
       reply: digest(s.account, id, text),
       at: this.clock(),
       prefixed: !!prefix,
+      ...(mentionTargets.length && { mentions: mentionTargets }),
     })
     const reserved = s.positions[id]?.unanswered
     const prepare = async () => {
@@ -2225,6 +2361,7 @@ export class Roam {
           media.map(({ ref }) => ref),
           quotes,
           target,
+          mentionTargets,
         )
       } catch (e) {
         if (e instanceof SendUnconfirmed || (s.pending[id] && !(e instanceof Notice))) {
@@ -2264,7 +2401,11 @@ export class Roam {
         this.recordStat('sent')
         this.log('已在原会话确认回复。')
         if (current()) {
-          const line: MemoryLine = { key, who: '我', text: sentText(s.account, id, body, target?.sender) }
+          const line: MemoryLine = {
+            key,
+            who: '我',
+            text: sentText(s.account, id, body, target?.sender, mentionTargets),
+          }
           if (typeof ok === 'string') this.memory.append(s.account, id, [line])
           else {
             this.batches.delete(id)
@@ -2326,8 +2467,7 @@ export class Roam {
       outgoing.length === 1 &&
       sent?.side === 'out' &&
       !rows.slice(0, index + 1).some((r) => r.id === sent.id) &&
-      (digest(s.account, id, sent.text) === pending.reply ||
-        digest(s.account, id, replyText(sent.text)) === pending.reply)
+      matchesPendingReply(s.account, id, sent, pending)
     ) {
       const key = digest(s.account, id, sent.id)
       if (!s.seen.includes(key)) {
@@ -2337,7 +2477,17 @@ export class Roam {
               ? sent.text.slice(assistantLabel.length)
               : sent.text
           if (isGroup(id))
-            confirmed = { key, who: '我', text: sentText(s.account, id, text, rows[index]?.group?.sender) }
+            confirmed = {
+              key,
+              who: '我',
+              text: sentText(
+                s.account,
+                id,
+                text,
+                rows[index]?.group?.sender,
+                rows[index]?.group?.mentionedUsers,
+              ),
+            }
           else this.memory.append(s.account, id, [{ key, who: '我', text }])
         }
         this.markSeen([key])
@@ -2427,7 +2577,7 @@ export class Roam {
             this.retries = 0
             if (
               this.feedCanRun() ||
-              ((this.state.autoReply && this.hasTarget()) && this.clock() - this.checked >= 30000)
+              (this.state.autoReply && this.hasTarget() && this.clock() - this.checked >= 30000)
             )
               await this.identify(true)
             return
@@ -2550,7 +2700,9 @@ export class Roam {
             this.cancelWork()
             this.status(
               'ready',
-              this.state.autoReply ? '自动回复已开启，正在等待添加可回复的好友或群聊。' : '当前不在自动刷流时间窗内。',
+              this.state.autoReply
+                ? '自动回复已开启，正在等待添加可回复的好友或群聊。'
+                : '当前不在自动刷流时间窗内。',
             )
             await this.browser.release()
           }

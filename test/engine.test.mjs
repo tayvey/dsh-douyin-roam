@@ -2070,7 +2070,10 @@ test('retired reply limits and quiet hours disappear on upgrade without losing u
   const legacy = { ...saved.settings, hourly: 1, daily: 1, quietFrom: '00:00', quietTo: '23:59' }
   saved.stats.sent = 60
   const upgraded = schema.parse({ ...saved, settings: legacy, hourly: { [a]: [old.now] } })
-  assert.deepEqual(upgraded.friends, saved.friends.map((friend) => ({ ...friend, shareEnabled: false })))
+  assert.deepEqual(
+    upgraded.friends,
+    saved.friends.map((friend) => ({ ...friend, shareEnabled: false })),
+  )
   assert.deepEqual({ ...upgraded, friends: saved.friends }, saved)
   assert.deepEqual(settings.parse(legacy), saved.settings)
   const h = await harness(undefined, undefined, upgraded)
@@ -2114,9 +2117,7 @@ test('model decisions reject sensitive replies and recipient overrides', () => {
   assert.deepEqual(decode('{"action":"reply","text":"验证码123"}'), { action: 'human' })
   assert.deepEqual(decode('{"action":"reply","text":"hello","peer":"other"}'), { action: 'human' })
   assert.deepEqual(
-    decode(
-      '{"action":"schedule","at":"2026-12-23T00:00:00+08:00","text":"到点发送","ack":"记下了"}',
-    ),
+    decode('{"action":"schedule","at":"2026-12-23T00:00:00+08:00","text":"到点发送","ack":"记下了"}'),
     { action: 'schedule', at: '2026-12-23T00:00:00+08:00', text: '到点发送', ack: '记下了' },
   )
   assert.deepEqual(
@@ -2124,6 +2125,15 @@ test('model decisions reject sensitive replies and recipient overrides', () => {
     { action: 'human' },
   )
   assert.deepEqual(decode('{"action":"skip"}'), { action: 'skip' })
+  assert.deepEqual(decode('{"action":"reply","text":"问问他","mentions":[2,1,2,99]}', undefined, 2), {
+    action: 'reply',
+    text: '问问他',
+    mentions: [2, 1],
+  })
+  assert.deepEqual(decode('{"action":"reply","text":"问问他","mentions":[2]}'), {
+    action: 'reply',
+    text: '问问他',
+  })
 })
 test('stale generation cannot supersede a newer message', async () => {
   let resolve

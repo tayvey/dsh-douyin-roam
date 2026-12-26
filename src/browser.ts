@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { chromium, type BrowserContext, type Frame, type Page } from 'playwright-core'
+import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
 import { groupList, groupEditor, selectReply, clearReply } from './groups.js'
 import { isGroup } from './shared.js'
@@ -26,7 +26,13 @@ export { FriendUnavailable }
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 type FeedIdentity = { id: string; title?: string; advertisement: boolean; livestream: boolean }
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
-export type FeedItem = { id: string; title?: string; advertisement?: boolean; livestream?: boolean; video?: VideoPart }
+export type FeedItem = {
+  id: string
+  title?: string
+  advertisement?: boolean
+  livestream?: boolean
+  video?: VideoPart
+}
 export type FeedAction = 'like' | 'favorite' | 'comment' | 'share'
 export type FeedActionResult = { status: 'success' | 'skipped' | 'failed'; note?: string }
 export type Bubble = {
@@ -111,12 +117,17 @@ export interface Channel {
     media?: MediaRef[],
     quotes?: string[],
     target?: GroupTarget,
+    mentions?: string[],
   ): Promise<string | GroupReceipt | false>
   release(id?: string): Promise<void>
   reopenIfEmpty(id: string): Promise<boolean>
   feedRead(signal: AbortSignal, vision?: boolean): Promise<FeedItem>
   feedNext(signal: AbortSignal): Promise<void>
-  feedAction(action: FeedAction, payload: { comment?: string; target?: string }, signal: AbortSignal): Promise<FeedActionResult>
+  feedAction(
+    action: FeedAction,
+    payload: { comment?: string; target?: string },
+    signal: AbortSignal,
+  ): Promise<FeedActionResult>
   alive(): boolean
 }
 export function browserPath(choice?: BrowserChoice) {
@@ -135,6 +146,7 @@ const loginButton = '[data-e2e="top-login-button"],button:text-is("登录"), [ro
 const userInfo = '[data-e2e="user-info"], [data-e2e="user-detail"], [class*="userInfo"]'
 const sendButton =
   '.componentsRightPanelwrapper .messageMsgInputpublishBtn, button:text-is("发送"), [role="button"]:text-is("发送"), [class*="sendButton"]:text-is("发送"), [data-e2e="chat-send"]'
+const mentionItem = '.messageMsgInputmentionContainer .MentionMentionItemcontainer'
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const lastMessage = (messages: Bubble[]) => messages.findLast((m) => !m.ignored)
 export const latest = (messages: Bubble[]) => lastMessage(messages)?.id ?? 'empty'
@@ -150,7 +162,9 @@ async function feedIdentity(page: Page): Promise<FeedIdentity | undefined> {
   return page.evaluate((selector) => {
     const visible = (el: Element) => !!el.getClientRects().length
     const roots = [...document.querySelectorAll<HTMLElement>(selector)].filter(visible)
-    const root = roots.find((el) => el.matches('[data-e2e="feed-active-video"]')) ?? roots.find((el) => el.querySelector('video'))
+    const root =
+      roots.find((el) => el.matches('[data-e2e="feed-active-video"]')) ??
+      roots.find((el) => el.querySelector('video'))
     if (!root) return
     const id = root.getAttribute('data-e2e-vid')
     if (!id || !/^\d{6,22}$/.test(id)) return
@@ -183,7 +197,12 @@ async function feedIdentity(page: Page): Promise<FeedIdentity | undefined> {
       !!work?.liveRoom ||
       !!work?.liveRoomId ||
       visibleText('span,div', /^(?:直播中|正在直播|进入直播间|直播回放)$/)
-    return { id, title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined, advertisement, livestream }
+    return {
+      id,
+      title: typeof work?.desc === 'string' ? work.desc.slice(0, 360) : undefined,
+      advertisement,
+      livestream,
+    }
   }, feedRootSelector)
 }
 
@@ -217,21 +236,62 @@ export function replyText(text: string) {
     .trim()
 }
 
-export function receipt(before: Bubble[], after: Bubble[], text: string) {
+export function receipt(before: Bubble[], after: Bubble[], text: string, mentions: string[] = []) {
   if (!before.length) return
   const anchor = latest(before)
   const i = after.findIndex((m) => m.id === anchor)
   if (i < 0 || after.findLastIndex((m) => m.id === anchor) !== i) return
   const outgoing = after.slice(i + 1).filter(possibleOutgoing)
   const reply = outgoing[0]
+  const expectedMentions = new Set(mentions)
+  const actualMentions = new Set(reply?.group?.mentionedUsers ?? [])
+  const textMatches =
+    !!reply &&
+    (replyText(reply.text) === replyText(text) ||
+      (!!mentions.length && replyText(reply.text).endsWith(replyText(text))))
   if (
     outgoing.length === 1 &&
     reply?.side === 'out' &&
-    replyText(reply.text) === replyText(text) &&
+    textMatches &&
+    [...expectedMentions].every((uid) => actualMentions.has(uid)) &&
     !before.some((m) => m.id === reply.id) &&
     !after.slice(0, i).some((m) => m.id === reply.id)
   )
     return reply.id
+}
+
+async function insertMentions(page: Page, field: Locator, mentions: string[]) {
+  for (const uid of mentions) {
+    await field.press('End')
+    await field.type('@')
+    const candidates = page.locator(mentionItem).filter({ visible: true })
+    await candidates.first().waitFor({ timeout: 2200 }).catch(() => {})
+    const selected = await page.evaluate((target) => {
+      const visible = (el: Element) => !!el.getClientRects().length
+      const nodes = [...document.querySelectorAll<HTMLElement>('.messageMsgInputmentionContainer .MentionMentionItemcontainer')]
+        .filter(visible)
+      for (const node of nodes) {
+        const roots = [node, ...node.querySelectorAll<HTMLElement>('*')]
+        for (const root of roots) {
+          const key = Object.keys(root).find((name) => name.startsWith('__reactFiber$'))
+          type Fiber = { return?: Fiber; memoizedProps?: { mentionItemInfo?: { uid?: unknown } } }
+          let fiber = key ? (root as unknown as Record<string, Fiber>)[key] : undefined
+          for (let depth = 0; fiber && depth < 8; depth++, fiber = fiber.return) {
+            const candidate =
+              fiber.memoizedProps?.mentionItemInfo?.uid ?? fiber.return?.memoizedProps?.mentionItemInfo?.uid
+            if (String(candidate) === target) {
+              node.click()
+              return true
+            }
+          }
+        }
+      }
+      return false
+    }, uid)
+    if (!selected) return false
+    await wait(120)
+  }
+  return true
 }
 
 async function blocked(p: Page) {
@@ -942,16 +1002,23 @@ export class DouyinBrowser implements Channel {
     media: MediaRef[] = [],
     quotes: string[] = [],
     target?: GroupTarget,
+    mentions: string[] = [],
   ) {
     const who = await sendCheck('核对登录账号', () => this.identity(true))
     if (who.kind === 'login' || who.kind === 'verify') throw new LoginRequired(who.kind)
     if (who.kind !== 'ready' || who.id !== account)
       throw new AccountUnavailable('无法核对原账号身份，停止发送。')
     if (!valid()) return false
-    if (!isGroup(id) && target) return false
-    const peer = target || isGroup(id)
-      ? undefined
-      : await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
+    if ((!isGroup(id) && (target || mentions.length)) || (mentions.length && !target)) return false
+    if (
+      mentions.some((uid) => !/^[1-9]\d{0,19}$/.test(uid) || uid === account) ||
+      new Set(mentions).size !== mentions.length
+    )
+      return false
+    const peer =
+      target || isGroup(id)
+        ? undefined
+        : await sendCheck('核对互关关系', () => this.temporary((p) => this.verified(p, id)))
     if (!valid()) return false
     const chat = await sendCheck('打开会话', () => this.chat(id, false, peer))
     if (!target && !isGroup(id) && chat.peer.uid && !peer?.uid)
@@ -1009,11 +1076,12 @@ export class DouyinBrowser implements Channel {
       await field.dispose().catch(() => {})
     }
     let ownsReference = false
+    let expectedDraft = text
     const cleanup = async () => {
       const current = await read().catch(() => undefined)
       if (!current) return false
       const owned = (await untouched()) && (!target || (ownsReference && (await referenced())))
-      if (owned && replyText(current.draft) === text) {
+      if (owned && (replyText(current.draft) === text || replyText(current.draft) === replyText(expectedDraft))) {
         try {
           await field.fill('', { timeout: 1500 })
         } catch {
@@ -1033,13 +1101,25 @@ export class DouyinBrowser implements Channel {
         ownsReference = true
         if (!valid() || !(await referenced(true)) || !valid()) return false
       }
-      await sendCheck('填写回复', () => field.fill(text))
+      if (mentions.length) {
+        if (!(await sendCheck('选择群聊@对象', () => insertMentions(page, input, mentions))))
+          throw new SendSkipped('未能在群聊候选列表中找到指定的@对象')
+        const prefix = await sendCheck('核对群聊@对象', () => input.innerText())
+        if (!prefix.trim()) throw new SendSkipped('群聊@对象未插入输入框')
+        await sendCheck('填写回复正文', async () => {
+          await field.press('End')
+          await page.keyboard.insertText(text)
+        })
+        expectedDraft = await sendCheck('核对回复草稿', () => input.innerText())
+      } else {
+        await sendCheck('填写回复', () => field.fill(text))
+      }
       // One fill can emit several input events for a multiline message.
       await sendCheck('核对输入框', () => guard.evaluate((g) => g.watch()))
       const check = await sendCheck('核对输入内容', read)
       if (!current(check.messages)) return false
       if (!check.draft) throw new SendSkipped('输入框未保留回复')
-      if (replyText(check.draft) !== text || !(await untouched())) return false
+      if (replyText(check.draft) !== replyText(expectedDraft) || !(await untouched())) return false
       const count = await sendCheck('查找发送按钮', () => send.count())
       if (count > 1) throw new SendSkipped('发送按钮不唯一')
       // Wait out transient overlays or disabled buttons before recording an attempt.
@@ -1066,7 +1146,7 @@ export class DouyinBrowser implements Channel {
         await wait(350)
         try {
           const after = await snapshot(page, chat.peer, this.owner)
-          const result = receipt(final.messages, after.messages, text)
+          const result = receipt(final.messages, after.messages, text, mentions)
           if (result) {
             if (target) {
               const quote = after.messages.find((r) => r.id === result)?.quote
@@ -1180,13 +1260,18 @@ export class DouyinBrowser implements Channel {
   }
   async feedAction(action: FeedAction, payload: { comment?: string; target?: string }, signal: AbortSignal) {
     const page = await this.feedPage(signal)
-    const root = page.locator('[data-e2e="feed-active-video"]:visible, [data-e2e-vid]:visible').filter({ has: page.locator('video') }).first()
+    const root = page
+      .locator('[data-e2e="feed-active-video"]:visible, [data-e2e-vid]:visible')
+      .filter({ has: page.locator('video') })
+      .first()
     if ((await root.count()) !== 1) return { status: 'failed' as const, note: '未找到唯一的当前作品' }
     signal.throwIfAborted()
     if (action === 'like' || action === 'favorite') {
       const result = await root.evaluate((element, labels) => {
         const visible = (el: Element) => !!el.getClientRects().length
-        const nodes = [...element.querySelectorAll<HTMLElement>('button,[role="button"],[aria-label],[title]')].filter(visible)
+        const nodes = [
+          ...element.querySelectorAll<HTMLElement>('button,[role="button"],[aria-label],[title]'),
+        ].filter(visible)
         const wanted = nodes.filter((node) => {
           const text = [node.getAttribute('aria-label'), node.getAttribute('title'), node.innerText]
             .filter(Boolean)
@@ -1195,17 +1280,36 @@ export class DouyinBrowser implements Channel {
         })
         if (wanted.length !== 1) return { found: false, active: false }
         const node = wanted[0]!
-        const text = [node.getAttribute('aria-label'), node.getAttribute('title'), node.innerText].filter(Boolean).join(' ')
-        const active = node.getAttribute('aria-pressed') === 'true' || /取消|已(?:点|收)/.test(text) || /active|selected|liked|collected/i.test(node.className)
+        const text = [node.getAttribute('aria-label'), node.getAttribute('title'), node.innerText]
+          .filter(Boolean)
+          .join(' ')
+        const active =
+          node.getAttribute('aria-pressed') === 'true' ||
+          /取消|已(?:点|收)/.test(text) ||
+          /active|selected|liked|collected/i.test(node.className)
         if (!active) node.click()
         return { found: true, active }
       }, feedActionLabels[action])
-      if (!result.found) return { status: 'failed' as const, note: '未找到唯一的' + (action === 'like' ? '点赞' : '收藏') + '控件' }
-      return { status: result.active ? ('skipped' as const) : ('success' as const), ...(result.active && { note: '当前作品已经执行过该操作' }) }
+      if (!result.found)
+        return {
+          status: 'failed' as const,
+          note: '未找到唯一的' + (action === 'like' ? '点赞' : '收藏') + '控件',
+        }
+      return {
+        status: result.active ? ('skipped' as const) : ('success' as const),
+        ...(result.active && { note: '当前作品已经执行过该操作' }),
+      }
     }
     const labels = feedActionLabels[action]
-    const button = page.locator('button,[role="button"],[aria-label],[title]').filter({ visible: true }).filter({ hasText: new RegExp(labels.join('|')) })
-    if ((await button.count()) !== 1) return { status: 'failed' as const, note: '未找到唯一的' + (action === 'comment' ? '评论' : '分享') + '控件' }
+    const button = page
+      .locator('button,[role="button"],[aria-label],[title]')
+      .filter({ visible: true })
+      .filter({ hasText: new RegExp(labels.join('|')) })
+    if ((await button.count()) !== 1)
+      return {
+        status: 'failed' as const,
+        note: '未找到唯一的' + (action === 'comment' ? '评论' : '分享') + '控件',
+      }
     await button.click()
     if (action === 'comment') {
       const text = payload.comment?.trim()
@@ -1213,7 +1317,10 @@ export class DouyinBrowser implements Channel {
       const input = page.locator('textarea:visible,[contenteditable="true"]:visible').last()
       if ((await input.count()) !== 1) return { status: 'failed' as const, note: '未找到评论输入框' }
       await input.fill(text)
-      const publish = page.locator('button,[role="button"]').filter({ visible: true }).filter({ hasText: /发布|发送|评论/ })
+      const publish = page
+        .locator('button,[role="button"]')
+        .filter({ visible: true })
+        .filter({ hasText: /发布|发送|评论/ })
       if ((await publish.count()) !== 1) return { status: 'failed' as const, note: '未找到评论发布按钮' }
       await publish.click()
       return { status: 'success' as const }
@@ -1223,7 +1330,10 @@ export class DouyinBrowser implements Channel {
     const recipient = page.getByText(target, { exact: true }).filter({ visible: true })
     if ((await recipient.count()) !== 1) return { status: 'failed' as const, note: '未找到分享目标' }
     await recipient.click()
-    const send = page.locator('button,[role="button"]').filter({ visible: true }).filter({ hasText: /发送|分享/ })
+    const send = page
+      .locator('button,[role="button"]')
+      .filter({ visible: true })
+      .filter({ hasText: /发送|分享/ })
     if ((await send.count()) !== 1) return { status: 'failed' as const, note: '未找到分享发送按钮' }
     await send.click()
     return { status: 'success' as const }

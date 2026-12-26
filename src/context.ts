@@ -110,7 +110,15 @@ export async function replyWithMemory(
   memory: ChatMemory,
   account: string,
   id: string,
-  batch: { mode?: GroupMode; candidates?: Line[]; firstKey: string; input: string; visuals?: MediaPart[] },
+  batch: {
+    mode?: GroupMode
+    candidates?: Line[]
+    firstKey: string
+    input: string
+    visuals?: MediaPart[]
+    mentionCandidates?: string[]
+    selfUid?: string
+  },
   settings: Settings,
   signal: AbortSignal,
   usage: Usage,
@@ -162,7 +170,19 @@ export async function replyWithMemory(
     if (!history.more) historyRoom = history.tokens
   }
   const fits = (parts: MediaPart[], frames: number) =>
-    overhead(replyRequest(settings, [], input, undefined, fitFrames(parts, frames), mode)) + frames * 900 <=
+    overhead(
+      replyRequest(
+        settings,
+        [],
+        input,
+        undefined,
+        fitFrames(parts, frames),
+        mode,
+        batch.mentionCandidates,
+        batch.selfUid,
+      ),
+    ) +
+      frames * 900 <=
     budget - historyRoom
   const frameLimit = (parts: MediaPart[], target: number) => {
     const hostLimit = models.maxImageCount?.()
@@ -191,7 +211,7 @@ export async function replyWithMemory(
     visuals = visuals.slice()
     for (const [i, part] of visuals.entries()) {
       if (part.kind !== 'audio' || !part.transcript) continue
-      if (overhead(replyRequest(settings, [], input, undefined, visuals, mode)) <= budget) break
+      if (overhead(replyRequest(settings, [], input, undefined, visuals, mode, batch.mentionCandidates, batch.selfUid)) <= budget) break
       visuals[i] = { ...part, transcript: undefined }
     }
   }
@@ -201,7 +221,7 @@ export async function replyWithMemory(
   }
   const imageBudget = visuals?.reduce((total, v) => total + 900 * v.frames.length, 0) ?? 0
   const replyBase = (summary?: string) =>
-    overhead(replyRequest(settings, [], input, summary, visuals, mode)) + imageBudget
+    overhead(replyRequest(settings, [], input, summary, visuals, mode, batch.mentionCandidates, batch.selfUid)) + imageBudget
   // A checkpoint from a much larger model may not fit. Rebuild from the retained
   // originals instead of losing those turns or permanently blocking this friend.
   if (cursor.summary && replyBase(cursor.summary) > budget) {
@@ -226,7 +246,14 @@ export async function replyWithMemory(
           input,
           signal,
           usage,
-          { summary, maxTokens, visuals, ...(mode && { group: mode }) },
+          {
+            summary,
+            maxTokens,
+            visuals,
+            ...(mode && { group: mode }),
+            ...(batch.mentionCandidates?.length && { mentionCandidates: batch.mentionCandidates }),
+            ...(batch.selfUid && { selfUid: batch.selfUid }),
+          },
         )
         if (result.action === 'select' && result.target < firstCandidate) return { action: 'skip' }
         if (result.action === 'skip' && visuals?.some(unavailable)) {

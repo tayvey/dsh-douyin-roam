@@ -97,7 +97,15 @@ type Card = Pick<
   refMessageStatus: number
   parsedContent?: { text?: unknown; itemId?: unknown; name?: unknown; content_title?: unknown }
 }
-export type GroupInfo = { sender: string; mention?: 'me' | 'other' | 'all'; sequence: string }
+export type GroupInfo = {
+  sender: string
+  // Verified from the logged-in profile once per browser session. It lets the
+  // engine distinguish a real @ of this account from an @ of another member.
+  selfUid?: string
+  mention?: 'me' | 'other' | 'all'
+  mentionedUsers?: string[]
+  sequence: string
+}
 export type Quote = { original: string; side: 'in' | 'out'; text?: string; sender?: string } | 'unavailable'
 
 // A partially rendered IM panel must never be mistaken for a legacy or empty conversation.
@@ -382,7 +390,11 @@ export async function imSnapshot(
         // A stranger-marked or recalled row contributes only its position.
         const { text = '', media } = !ignored && normal(msg) ? decode(msg, msg.serverId, !msg.isFromMe) : {}
         const reference = text && (group || !msg.isFromMe) ? quoted(node, msg) : undefined
-        const mentions = group && Array.isArray(msg.mentionedUsers) ? msg.mentionedUsers : []
+        const mentions =
+          group && Array.isArray(msg.mentionedUsers)
+            ? [...new Set(msg.mentionedUsers.filter((uid) => typeof uid === 'string'))]
+            : []
+        const mentionedUsers = mentions.filter((uid) => /^[1-9]\d{0,19}$/.test(uid))
         const mention: GroupInfo['mention'] = mentions.includes(owner)
           ? 'me'
           : mentions.some((v) => v !== '0' && v !== '-1' && v !== 'all')
@@ -392,7 +404,15 @@ export async function imSnapshot(
               : undefined
         rows.push({
           raw: msg.serverId,
-          ...(group && { group: { sender: msg.sender, mention, sequence: index } }),
+          ...(group && {
+            group: {
+              sender: msg.sender,
+              ...(owner && { selfUid: owner }),
+              mention,
+              ...(mentionedUsers.length && { mentionedUsers }),
+              sequence: index,
+            },
+          }),
           ignored,
           side: msg.isFromMe ? 'out' : 'in',
           text,

@@ -44,12 +44,42 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
         }
         main.firstElementChild.append(item)
       }
+      const mentionMembers=[{uid:'${sender}',name:'目标群友'},{uid:'987654321012345',name:'另一个群友'}]
+      function showMentions(){
+        let list=panel.querySelector('.messageMsgInputmentionContainer')
+        if(list) list.remove()
+        list=document.createElement('div')
+        list.className='messageMsgInputmentionContainer'
+        for(const member of mentionMembers){
+          const item=document.createElement('div')
+          item.className='MentionMentionItemcontainer'
+          item.textContent=member.name
+          item.__reactFiber$mention={memoizedProps:{mentionItemInfo:{uid:member.uid}}}
+          item.onclick=()=>{
+            list.remove()
+            box.innerHTML=''
+            const outer=document.createElement('span')
+            outer.dataset.fakeText=' '
+            outer.contentEditable='false'
+            const inner=document.createElement('span')
+            inner.dataset.uuid='mention2'
+            inner.dataset.apmAction='输入框@'
+            inner.textContent='@'+member.name+' '
+            outer.append(inner)
+            box.append(outer)
+            box.dataset.mentions=member.uid
+          }
+          list.append(item)
+        }
+        panel.append(list)
+      }
+      box.addEventListener('input',()=>{if(box.innerText.endsWith('@')) showMentions()})
       function add(n,text,isFromMe,source){
         const serverId=String(n)
         const message={serverId,conversationType:2,conversationId:selected.id,indexInConversation:serverId,type:7,
           isNormalMsg:true,isStrangerMessage:false,isRecalled:false,serverStatus:0,isFromMe,
           sender:isFromMe?'${owner}':'${sender}',createdAt:new Date(),content:JSON.stringify({text}),
-          mentionedUsers:n===11?['${owner}']:[]}
+          mentionedUsers:n===11?['${owner}']:isFromMe&&box.dataset.mentions?[box.dataset.mentions]:[]}
         const row=document.createElement('div')
         row.dataset.messageServerId=serverId
         bind(row,{message})
@@ -65,7 +95,7 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
           body.querySelector('img').src=canvas.toDataURL('image/webp')
         }
         row.append(body)
-        if(n===15){
+        if(n===15 || n===21){
           message.type=1
           message.content=JSON.stringify({aweType:255,scene:'continued_chat',tips:text})
           row.className='messageMessageBoxisFullRowCenterMessage'
@@ -103,9 +133,10 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
       }
       panel.querySelector('.messageMsgInputpublishBtn').onclick=()=>{
         window.sends++
-        add(14,box.innerText,true,active)
-        add(15,'已连续互聊 3 天，点亮 “聊天火花”',true)
+        add(window.sends===1?14:20,box.innerText,true,active)
+        add(window.sends===1?15:21,'已连续互聊 3 天，点亮 “聊天火花”',true)
         box.innerText=''
+        delete box.dataset.mentions
         panel.querySelector('.MsgInputReferenceref_box')?.remove()
       }
     </script>`,
@@ -168,6 +199,32 @@ export async function checkGroupBrowser(channel, context, account, owner, sender
     assert.equal(after.at(-2).text, '离线回复')
     assert.equal(await send(async () => {}), false)
     assert.equal(await page.evaluate(() => window.sends), 1)
+    await page.evaluate(() => add(16, '请点名回复', false))
+    const mentionBefore = await channel.read(id)
+    const mentionAnchor = mentionBefore.at(-1)
+    const mentionTarget = {
+      sender,
+      signature: groupSignature(mentionAnchor),
+      knownOutgoing: [],
+    }
+    const mentioned = await channel.send(
+      id,
+      account,
+      mentionAnchor.id,
+      '点名回复',
+      () => valid,
+      async () => {},
+      [],
+      [],
+      mentionTarget,
+      [sender],
+    )
+    assert.equal(mentioned.id, '20')
+    const mentionedRows = await channel.read(id)
+    const echoed = mentionedRows.find((row) => row.id === mentioned.id)
+    assert.deepEqual(echoed.group.mentionedUsers, [sender])
+    assert.match(echoed.text, /点名回复$/)
+    assert.equal(await page.evaluate(() => window.sends), 2)
     await channel.release(id)
   } finally {
     await context.unroute(path, fixture)

@@ -28,6 +28,7 @@ let account = 'myaccount',
   mutual = true,
   group = false,
   manual = false,
+  initialProfileApi = true,
   chatPage,
   context
 const uid = 'uid_test123'
@@ -67,6 +68,26 @@ chromium.launchPersistentContext = async (profile, settings) => {
   context = await launch(profile, { ...settings, headless: true, serviceWorkers: 'block' })
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url())
+    if (!initialProfileApi) return route.fallback()
+    if (
+      initialProfileApi &&
+      url.origin === 'https://www.douyin.com' &&
+      url.pathname === '/aweme/v1/web/user/profile/self/'
+    ) {
+      return route.fulfill({
+        json: {
+          status_code: 0,
+          user: {
+            uid: '9007199254740992',
+            sec_uid: 'self_test',
+            unique_id: account,
+            nickname: '测试账号',
+            follow_status: 2,
+            follower_status: 1,
+          },
+        },
+      })
+    }
     if (url.origin !== 'https://www.douyin.com' || route.request().resourceType() !== 'document')
       return route.abort()
     return route.fulfill({
@@ -473,6 +494,7 @@ try {
   const pagesRead = []
   let challengeList = false
   let profileFromPage = false
+  initialProfileApi = false
   const conversation = '0:1:' + ownerUid + ':' + friendUid
   const calls = []
   await context.route('**/*', async (route) => {
