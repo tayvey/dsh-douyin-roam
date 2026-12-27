@@ -19,11 +19,11 @@ jobs:
           make_latest: false
           generate_release_notes: false
           body: |
-            修复 alpha.30 隐藏后台浏览器时启动 PowerShell、窗口未隐藏的问题。Windows 窗口控制改为进程内调用，不再启动外部脚本。窗口隐藏失败时停止后台运行并显示错误。
+            携带 Koffi 3.1.1 的 Windows x64 原生模块，安装时不再需要运行 Koffi 构建脚本。保留进程内窗口控制，并修复 alpha.30 的后台窗口隐藏问题。
 
             人工接管会显示同一个浏览器窗口，切到推荐流标签或账号页。接管时所有自动操作暂停，恢复后台后再次隐藏窗口。启动或追加指定会话时，最多并行准备 3 个会话页。推荐流停止、离开时间窗或达到视频上限时会关闭推荐流标签。
 
-            本地构建和离线安装包生成已通过。Windows DSH 的实际窗口隐藏和恢复仍需在 alpha.31 安装后确认。
+            构建、Koffi 运行包检查和离线安装包生成已通过。Windows DSH 的窗口隐藏和恢复需在安装后确认。
 
             本版本安装地址
             github:tayvey/dsh-douyin-roam#${{ github.sha }}
