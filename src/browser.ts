@@ -623,7 +623,7 @@ export class DouyinBrowser implements Channel {
     } catch (error) {
       await this.close()
       if (error instanceof Notice) throw error
-      throw new Notice('浏览器启动、隐藏或加载失败，请检查网络和浏览器，确认专用目录未被占用。')
+      throw new Notice('浏览器启动或加载失败，请检查网络和浏览器，确认专用目录未被占用。')
     }
   }
   async close() {
@@ -1196,13 +1196,52 @@ export class DouyinBrowser implements Channel {
         await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
       signal.throwIfAborted()
       if (!(await this.hasSession())) throw new LoginRequired('login')
-      const recommendation = page.getByRole('link', { name: '推荐', exact: true }).filter({ visible: true })
-      await recommendation.first().waitFor({ state: 'visible', timeout: 7000 })
-      if ((await recommendation.count()) !== 1) throw new ChatLoading('未找到唯一的推荐流入口')
-      await recommendation.click()
-      signal.throwIfAborted()
-      await page.locator('.recommend-slidelist').waitFor({ state: 'visible', timeout: 7000 })
-      this.feedReady = true
+      const feed = page.locator('.recommend-slidelist')
+      if (await feed.isVisible().catch(() => false)) {
+        this.feedReady = true
+      } else {
+        const recommendation = page.getByRole('link', { name: '推荐', exact: true }).filter({ visible: true })
+        try {
+          await recommendation.first().waitFor({ state: 'visible', timeout: 7000 })
+        } catch {
+          signal.throwIfAborted()
+          if (!(await this.hasSession())) throw new LoginRequired('login')
+          if (await feed.isVisible().catch(() => false)) {
+            this.feedReady = true
+          } else {
+            // A timed-out root navigation can leave the SPA at `/` without its
+            // navigation shell. Reload the shell once before giving up so the
+            // next scheduled retry does not wait forever on the stale document.
+            try {
+              await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
+            } catch {
+              signal.throwIfAborted()
+              throw new ChatLoading('推荐页首页重新加载失败，将自动复查')
+            }
+            signal.throwIfAborted()
+            if (!(await this.hasSession())) throw new LoginRequired('login')
+            try {
+              await recommendation.first().waitFor({ state: 'visible', timeout: 12000 })
+            } catch {
+              signal.throwIfAborted()
+              if (await feed.isVisible().catch(() => false)) this.feedReady = true
+              else throw new ChatLoading('抖音首页未显示推荐入口，已自动重新加载并继续复查')
+            }
+          }
+        }
+        if (!this.feedReady) {
+          if ((await recommendation.count()) !== 1) throw new ChatLoading('未找到唯一的推荐流入口')
+          await recommendation.click()
+          signal.throwIfAborted()
+          try {
+            await feed.waitFor({ state: 'visible', timeout: 12000 })
+          } catch {
+            signal.throwIfAborted()
+            throw new ChatLoading('推荐入口已打开，但推荐流列表尚未加载出来')
+          }
+          this.feedReady = true
+        }
+      }
     }
     if (!(await this.hasSession())) throw new LoginRequired('login')
     // Do not use the account-wide blocked() detector on the background feed

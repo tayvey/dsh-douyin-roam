@@ -30,6 +30,9 @@ class FixtureLocator {
   async count() {
     return this.elements().length
   }
+  async isVisible() {
+    return this.elements().length > 0
+  }
   async waitFor({ state = 'visible', timeout = 1000 } = {}) {
     const end = Date.now() + timeout
     while (Date.now() < end) {
@@ -52,6 +55,7 @@ class FixtureLocator {
 class FixturePage {
   constructor() {
     this.dom = undefined
+    this.rootLoads = 0
     this.keyboard = {
       press: async (key) =>
         this.dom?.window.document.dispatchEvent(
@@ -62,8 +66,12 @@ class FixturePage {
   }
   async goto(url) {
     const target = new URL(url)
+    if (target.pathname === '/') this.rootLoads++
     let body
-    if (target.pathname === '/user/self') body = '<div data-e2e="user-info">测试账号</div>'
+    if (target.pathname === '/' && this.omitRecommendationOnce) {
+      this.omitRecommendationOnce = false
+      body = '<main>首页入口尚未加载</main>'
+    } else if (target.pathname === '/user/self') body = '<div data-e2e="user-info">测试账号</div>'
     else if (target.searchParams.has('recommend')) body = '<main data-e2e="curated-grid">精选网格</main>'
     else
       body = `<nav><a href="/">推荐</a></nav><main id="surface"></main><script>
@@ -125,12 +133,15 @@ class FixturePage {
 class FixtureContext {
   constructor() {
     this.openPages = [new FixturePage()]
+    this.omitRecommendationOnce = false
   }
   pages() {
     return this.openPages.filter((page) => !page.isClosed())
   }
   async newPage() {
     const page = new FixturePage()
+    page.omitRecommendationOnce = this.omitRecommendationOnce
+    this.omitRecommendationOnce = false
     this.openPages.push(page)
     return page
   }
@@ -168,10 +179,12 @@ test('background feed is headless and manual takeover restarts a visible browser
     assert.equal(launchOptions.headless, true)
     assert.equal(launchOptions.args.includes('--start-minimized'), false)
     const backgroundContext = context
+    backgroundContext.omitRecommendationOnce = true
     const first = await browser.feedRead(new AbortController().signal, false)
     assert.equal(first.advertisement, true)
     const feed = context.pages().find((page) => new URL(page.url()).pathname === '/')
     assert.ok(feed)
+    assert.equal(feed.rootLoads, 2)
     const home = context.pages()[0]
     assert.equal(new URL(home.url()).pathname, '/user/self')
     await home.evaluate(() => {
