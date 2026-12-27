@@ -2611,7 +2611,34 @@ export class Roam {
             if (epoch !== this.epoch) return
             await this.identify(true)
           }
-          for (const f of this.state.autoReply ? this.targets() : []) {
+          const targets = this.state.autoReply ? this.targets() : []
+          const preparation = new Map<string, { ok: true } | { ok: false; error: unknown }>()
+          const now = this.clock()
+          const prepareChat = this.browser.prepareChat?.bind(this.browser)
+          const due = targets.filter((f) => {
+            const retry = this.retrying.get(f.id)
+            return this.active && f.enabled && f.until <= now && (!retry || now >= retry.at)
+          })
+          if (prepareChat && due.length) {
+            let next = 0
+            const prepareWorker = async () => {
+              while (epoch === this.epoch) {
+                const f = due[next++]
+                if (!f) return
+                try {
+                  await prepareChat(f.id, !!this.retrying.get(f.id)?.at)
+                  preparation.set(f.id, { ok: true })
+                } catch (error) {
+                  preparation.set(f.id, { ok: false, error })
+                }
+              }
+            }
+            await Promise.all(
+              Array.from({ length: Math.min(3, due.length) }, () => prepareWorker()),
+            )
+            if (epoch !== this.epoch) return
+          }
+          for (const f of targets) {
             if (epoch !== this.epoch) return
             const group = isGroup(f.id)
             const pending = this.state.pending[f.id]
@@ -2625,6 +2652,8 @@ export class Roam {
             }
             let rows: Bubble[]
             try {
+              const prepared = preparation.get(f.id)
+              if (prepared && !prepared.ok) throw prepared.error
               rows = await this.browser.read(
                 f.id,
                 !!pending || f.until > 0 || !this.listening.has(f.id),

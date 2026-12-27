@@ -10,7 +10,7 @@ dsh-douyin-roam 是一款 DeepSeek Harness（dsh）插件。你可以用抖音�
 
 设置「自动刷流」后，可以配置多个本机时间段读取推荐视频，例如 `12:00-14:00` 和 `16:00-18:00`。抖音 AI 总结优先用于理解，没有总结时固定抽取 20 帧。每个抖音账号维护一份独立的刷流上下文，接近模型容量时使用 DSH 压缩。作品 ID 默认保留 30 天，已处理作品在去重期内跳过。点赞和收藏默认允许模型逐条决定，评论默认关闭。每条会话默认不接收刷流分享，需逐个授权。视频数量上限留空时，会运行到当前时间段结束。
 
-**[v0.1.0-alpha.30 预发布版](https://github.com/tayvey/dsh-douyin-roam/releases/tag/v0.1.0-alpha.30)** 在 Windows 后台隐藏专用浏览器窗口，人工接管时恢复原窗口和标签页。接管会暂停自动操作，恢复后台后再次隐藏。刷流停止或离开时间窗时会关闭推荐流标签，下次启动时重新打开。
+**[v0.1.0-alpha.31 预发布版](https://github.com/tayvey/dsh-douyin-roam/releases/tag/v0.1.0-alpha.31)** 修复 alpha.30 隐藏后台浏览器时启动 PowerShell、窗口未隐藏的问题。Windows 窗口控制改为进程内调用，人工接管显示同一浏览器窗口和标签页，恢复后台后再次隐藏。启动或追加指定会话时，最多并行准备 3 个会话页，减少逐个打开的等待。
 
 已用测试账号在 Windows Edge 中验证后台启动、重连、自动打开指定单聊、群聊定位、识别 @ 和引用、发送群聊原生引用回复及核对回执。在 Chrome 中验证专用窗口登录、互关识别和单聊文字收发。抖音页面和接口可能变化，尚未用真实模型验证后台自动收发的完整流程。建议先用「试聊」确认语气，再用小号和一位知情好友测试自动回复。使用前请确认符合[抖音用户服务协议](https://www.douyin.com/draft/douyin_agreement/douyin_agreement_user.html?id=6773906068725565448)和账号授权范围。
 
@@ -336,7 +336,7 @@ npm test
 
 - `npm run test:browser` 使用本机浏览器和独立临时目录测试模拟页面，不登录真实账号。
 - `npm run preview` 生成可离线打开的 `artifacts/preview.html`、`artifacts/friends.html`、`artifacts/groups.html` 和 `artifacts/reply.html`，使用模拟数据演示设置、自动回复开关和更新流程。
-- 如需离线安装，可运行 `npm run pack` 生成只附带 `playwright-core` 和 `zod` 的安装包。用 DSH 自带的 Windows Node.js 或装有 pnpm 的 Linux 环境运行 `node test/install-windows.mjs`，在临时目录验证离线安装并用开发依赖模拟 DSH 提供的公共包。通过 GitHub 发布无需打包。
+- 如需离线安装，可运行 `npm run pack` 生成附带 `koffi`、当前平台的 Koffi 原生绑定、`playwright-core` 和 `zod` 的安装包。用 DSH 自带的 Windows Node.js 或装有 pnpm 的 Linux 环境运行 `node test/install-windows.mjs`，在临时目录验证离线安装并用开发依赖模拟 DSH 提供的公共包。通过 GitHub 发布无需打包。
 
 `src/browser.ts` 负责登录和页面交互，`src/im.ts` 核对网页版资料、私聊和群聊消息，`src/groups.ts` 负责选群和原生引用，`src/engine.ts` 处理会话和待发回复，`src/memory.ts` 保存原文和摘要，`src/context.ts` 组织各会话的上下文，`src/compaction.ts` 调用 DSH 的压缩服务，`src/model.ts` 调用模型并应用内置规则。`src/client.tsx` 注册设置页，`src/client/updates.ts` 检查版本并调用 dsh 插件管理器。设计和验收清单见[首版方案](docs/first-release.md)。
 

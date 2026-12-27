@@ -1,5 +1,4 @@
 import { rm } from 'node:fs/promises'
-import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
@@ -27,66 +26,61 @@ export { FriendUnavailable }
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 type FeedIdentity = { id: string; title?: string; advertisement: boolean; livestream: boolean }
 
-function setWindowsBrowserWindowVisible(profile: string, visible: boolean) {
-  if (process.platform !== 'win32') return Promise.resolve(false)
-  const encodedProfile = Buffer.from(profile, 'utf16le').toString('base64')
-  const show = visible ? '$true' : '$false'
-  const script = `
-$profile = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encodedProfile}'))
-$show = ${show}
-$processes = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe' OR Name='chromium.exe' OR Name='chromium-browser.exe'" | Where-Object {
-  $_.CommandLine -and
-  $_.CommandLine.IndexOf($profile, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-  $_.CommandLine -notmatch '(?:^|\\s)--type='
-} | ForEach-Object { [uint32]$_.ProcessId })
-if ($processes.Count -eq 0) { Write-Output 'missing'; exit 2 }
-Add-Type @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class DshBrowserWindow {
-  public delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
-  public static long[] FindBrowserWindows(uint[] processIds) {
-    var ids = new HashSet<uint>(processIds);
-    var windows = new List<long>();
-    EnumWindowsProc callback = (window, data) => {
-      uint processId;
-      GetWindowThreadProcessId(window, out processId);
-      if (ids.Contains(processId)) {
-        var className = new StringBuilder(256);
-        GetClassName(window, className, className.Capacity);
-        if (className.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) windows.Add(window.ToInt64());
-      }
-      return true;
-    };
-    EnumWindows(callback, IntPtr.Zero);
-    GC.KeepAlive(callback);
-    return windows.ToArray();
-  }
-  public static void SetVisible(long[] windows, bool visible) {
-    foreach (var value in windows) ShowWindow(new IntPtr(value), visible ? 9 : 0);
+type WindowsWindowApi = {
+  findWindowEx: (parent: bigint | null, childAfter: bigint | null, className: string, title: string | null) => bigint | null
+  isWindow: (window: bigint) => number
+  isWindowVisible: (window: bigint) => number
+  showWindow: (window: bigint, command: number) => number
+}
+
+let windowsApi: Promise<WindowsWindowApi> | undefined
+function getWindowsWindowApi() {
+  if (process.platform !== 'win32') return
+  return (windowsApi ??= import('koffi').then(({ default: koffi }) => {
+    const user32 = koffi.load('user32.dll')
+    return {
+      findWindowEx: user32.func(
+        'void * __stdcall FindWindowExW(void *parent, void *childAfter, const char16_t *className, const char16_t *title)',
+      ),
+      isWindow: user32.func('int __stdcall IsWindow(void *window)'),
+      isWindowVisible: user32.func('int __stdcall IsWindowVisible(void *window)'),
+      showWindow: user32.func('int __stdcall ShowWindow(void *window, int command)'),
+    }
+  }))
+}
+
+async function listBrowserWindows() {
+  const api = await getWindowsWindowApi()
+  if (!api) return []
+  const result: bigint[] = []
+  let childAfter: bigint | null = null
+  while (true) {
+    const window = api.findWindowEx(null, childAfter, 'Chrome_WidgetWin_1', null) as bigint | null
+    if (window === null || window === 0n) return result
+    result.push(window)
+    childAfter = window
   }
 }
-'@
-$windows = [DshBrowserWindow]::FindBrowserWindows([uint32[]]$processes)
-if ($windows.Length -eq 0) { Write-Output 'missing'; exit 3 }
-[DshBrowserWindow]::SetVisible($windows, $show)
-Write-Output 'ok'
-`
-  const encodedScript = Buffer.from(script, 'utf16le').toString('base64')
-  return new Promise<boolean>((resolve) => {
-    execFile(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encodedScript],
-      { windowsHide: true, timeout: 8000, encoding: 'utf8' },
-      (error, stdout) => resolve(!error && stdout.trim() === 'ok'),
-    )
-  })
+
+async function findNewBrowserWindows(previous: Set<bigint>) {
+  if (process.platform !== 'win32') return []
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const windows = (await listBrowserWindows()).filter((window) => !previous.has(window))
+    if (windows.length) return windows
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return []
+}
+
+async function setBrowserWindowsVisible(windows: bigint[], visible: boolean) {
+  const api = await getWindowsWindowApi()
+  if (!api || !windows.length) return false
+  for (const window of windows) {
+    if (!api.isWindow(window)) return false
+    api.showWindow(window, visible ? 9 : 0)
+    if (Boolean(api.isWindowVisible(window)) !== visible) return false
+  }
+  return true
 }
 
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
@@ -162,6 +156,7 @@ export interface Channel {
   groups(account: string, valid: () => boolean): Promise<MutualList>
   mutuals(account: string, valid: () => boolean): Promise<MutualList>
   inspect(id: string): Promise<string>
+  prepareChat?(id: string, refresh?: boolean): Promise<void>
   read(id: string, catchUp?: boolean, refresh?: boolean): Promise<Bubble[]>
   media(
     id: string,
@@ -647,7 +642,7 @@ export class DouyinBrowser implements Channel {
   private feedReady = false
   private manual = false
   private kind?: BrowserKind
-  private profilePath?: string
+  private nativeWindowHandles: bigint[] = []
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
@@ -657,6 +652,7 @@ export class DouyinBrowser implements Channel {
   private async foreground(page: Page) {
     const context = this.context
     if (!context || page.isClosed()) return
+    await this.setWindowVisible(true)
     const session = await context.newCDPSession(page).catch(() => undefined)
     if (session) {
       try {
@@ -672,12 +668,11 @@ export class DouyinBrowser implements Channel {
     if (!page.isClosed()) await page.bringToFront()
   }
   private async setWindowVisible(visible: boolean) {
-    if (process.platform !== 'win32' || !this.profilePath) return
-    const changed = await setWindowsBrowserWindowVisible(this.profilePath, visible)
-    if (!changed)
-      console.warn(
-        `[douyin-roam] Could not ${visible ? 'show' : 'hide'} the dedicated browser window.`,
-      )
+    if (process.platform !== 'win32') return
+    if (!(await setBrowserWindowsVisible(this.nativeWindowHandles, visible))) {
+      if (!visible) await this.close()
+      throw new Notice(visible ? '无法显示专用浏览器窗口，请重新接管。' : '无法隐藏专用浏览器窗口，后台运行已停止。')
+    }
   }
   alive() {
     return !!this.context && !!this.context.pages().length
@@ -687,7 +682,6 @@ export class DouyinBrowser implements Channel {
       this.manual = manual
       if (manual) {
         const page = this.feed && !this.feed.isClosed() ? this.feed : this.home
-        await this.setWindowVisible(true)
         await Promise.all(
           this.context.pages().map((tab) =>
             tab
@@ -705,6 +699,7 @@ export class DouyinBrowser implements Channel {
     const { path: executablePath, kind } = resolveBrowser(choice)
     try {
       const path = await profilePath(join(this.root, directory), kind)
+      const previousWindows = new Set(await listBrowserWindows())
       const ctx = await chromium.launchPersistentContext(path, {
         executablePath,
         headless: false,
@@ -723,13 +718,13 @@ export class DouyinBrowser implements Channel {
       this.context = ctx
       this.manual = manual
       this.kind = kind
-      this.profilePath = path
+      this.nativeWindowHandles = await findNewBrowserWindows(previousWindows)
       ctx.setDefaultTimeout(4500)
       ctx.setDefaultNavigationTimeout(20000)
       ctx.on('close', () => {
         if (this.context === ctx) {
           this.context = undefined
-          this.profilePath = undefined
+          this.nativeWindowHandles = []
         }
       })
       const page = ctx.pages()[0] ?? (await ctx.newPage())
@@ -743,9 +738,10 @@ export class DouyinBrowser implements Channel {
       if (manual) await this.foreground(page)
       else await this.setWindowVisible(false)
       return kind
-    } catch {
+    } catch (error) {
       await this.close()
-      throw new Notice('浏览器启动或加载失败，请检查网络和浏览器，确认专用目录未被占用。')
+      if (error instanceof Notice) throw error
+      throw new Notice('浏览器启动、隐藏或加载失败，请检查网络和浏览器，确认专用目录未被占用。')
     }
   }
   async close() {
@@ -758,7 +754,7 @@ export class DouyinBrowser implements Channel {
     this.feedReady = false
     this.manual = false
     this.kind = undefined
-    this.profilePath = undefined
+    this.nativeWindowHandles = []
     this.home = undefined
     if (ctx) await ctx.close()
   }
@@ -990,6 +986,9 @@ export class DouyinBrowser implements Channel {
     }
     await this.release(id)
     return true
+  }
+  async prepareChat(id: string, refresh = false) {
+    await this.chat(id, refresh)
   }
   private async chat(id: string, refresh = false, verified?: Peer): Promise<Chat> {
     const existing = this.chats.get(id)
