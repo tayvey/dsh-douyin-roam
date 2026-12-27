@@ -26,63 +26,6 @@ export { FriendUnavailable }
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 type FeedIdentity = { id: string; title?: string; advertisement: boolean; livestream: boolean }
 
-type WindowsWindowApi = {
-  findWindowEx: (parent: bigint | null, childAfter: bigint | null, className: string, title: string | null) => bigint | null
-  isWindow: (window: bigint) => number
-  isWindowVisible: (window: bigint) => number
-  showWindow: (window: bigint, command: number) => number
-}
-
-let windowsApi: Promise<WindowsWindowApi> | undefined
-function getWindowsWindowApi() {
-  if (process.platform !== 'win32') return
-  return (windowsApi ??= import('koffi').then(({ default: koffi }) => {
-    const user32 = koffi.load('user32.dll')
-    return {
-      findWindowEx: user32.func(
-        'void * __stdcall FindWindowExW(void *parent, void *childAfter, const char16_t *className, const char16_t *title)',
-      ),
-      isWindow: user32.func('int __stdcall IsWindow(void *window)'),
-      isWindowVisible: user32.func('int __stdcall IsWindowVisible(void *window)'),
-      showWindow: user32.func('int __stdcall ShowWindow(void *window, int command)'),
-    }
-  }))
-}
-
-async function listBrowserWindows() {
-  const api = await getWindowsWindowApi()
-  if (!api) return []
-  const result: bigint[] = []
-  let childAfter: bigint | null = null
-  while (true) {
-    const window = api.findWindowEx(null, childAfter, 'Chrome_WidgetWin_1', null) as bigint | null
-    if (window === null || window === 0n) return result
-    result.push(window)
-    childAfter = window
-  }
-}
-
-async function findNewBrowserWindows(previous: Set<bigint>) {
-  if (process.platform !== 'win32') return []
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const windows = (await listBrowserWindows()).filter((window) => !previous.has(window))
-    if (windows.length) return windows
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  return []
-}
-
-async function setBrowserWindowsVisible(windows: bigint[], visible: boolean) {
-  const api = await getWindowsWindowApi()
-  if (!api || !windows.length) return false
-  for (const window of windows) {
-    if (!api.isWindow(window)) return false
-    api.showWindow(window, visible ? 9 : 0)
-    if (Boolean(api.isWindowVisible(window)) !== visible) return false
-  }
-  return true
-}
-
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
 export type FeedItem = {
   id: string
@@ -640,103 +583,42 @@ export class DouyinBrowser implements Channel {
   private home?: Page
   private feed?: Page
   private feedReady = false
-  private manual = false
-  private kind?: BrowserKind
-  private nativeWindowHandles: bigint[] = []
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
   private authAt = 0
   private probeAt = 0
   constructor(private root = dataRoot()) {}
-  private async foreground(page: Page) {
-    const context = this.context
-    if (!context || page.isClosed()) return
-    await this.setWindowVisible(true)
-    const session = await context.newCDPSession(page).catch(() => undefined)
-    if (session) {
-      try {
-        const { windowId } = await session.send('Browser.getWindowForTarget')
-        await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
-      } catch {
-        // Tab activation below remains useful if the browser does not expose
-        // window controls through this CDP session.
-      } finally {
-        await session.detach().catch(() => {})
-      }
-    }
-    if (!page.isClosed()) await page.bringToFront()
-  }
-  private async setWindowVisible(visible: boolean) {
-    if (process.platform !== 'win32') return
-    if (!(await setBrowserWindowsVisible(this.nativeWindowHandles, visible))) {
-      if (!visible) await this.close()
-      throw new Notice(visible ? '无法显示专用浏览器窗口，请重新接管。' : '无法隐藏专用浏览器窗口，后台运行已停止。')
-    }
-  }
   alive() {
     return !!this.context && !!this.context.pages().length
   }
   async open(directory: string, manual: boolean, choice: BrowserChoice = { mode: 'auto' }) {
-    if (this.context && this.context.pages().length) {
-      this.manual = manual
-      if (manual) {
-        const page = this.feed && !this.feed.isClosed() ? this.feed : this.home
-        await Promise.all(
-          this.context.pages().map((tab) =>
-            tab
-              .evaluate(() => {
-                for (const video of document.querySelectorAll<HTMLVideoElement>('video')) video.pause()
-              })
-              .catch(() => {}),
-          ),
-        )
-        if (page && !page.isClosed()) await this.foreground(page)
-      } else await this.setWindowVisible(false)
-      if (this.kind) return this.kind
-    }
     await this.close()
     const { path: executablePath, kind } = resolveBrowser(choice)
     try {
       const path = await profilePath(join(this.root, directory), kind)
-      const previousWindows = new Set(await listBrowserWindows())
       const ctx = await chromium.launchPersistentContext(path, {
         executablePath,
-        headless: false,
+        headless: !manual,
         acceptDownloads: false,
         viewport: { width: 1320, height: 840 },
-        args: [
-          '--mute-audio',
-          '--disable-notifications',
-          '--no-first-run',
-          '--disable-session-crashed-bubble',
-          '--start-minimized',
-        ],
+        args: ['--mute-audio', '--disable-notifications', '--no-first-run', '--disable-session-crashed-bubble'],
         ignoreDefaultArgs: manual ? ['--mute-audio'] : [],
         timeout: 20000,
       })
       this.context = ctx
-      this.manual = manual
-      this.kind = kind
-      this.nativeWindowHandles = await findNewBrowserWindows(previousWindows)
       ctx.setDefaultTimeout(4500)
       ctx.setDefaultNavigationTimeout(20000)
       ctx.on('close', () => {
-        if (this.context === ctx) {
-          this.context = undefined
-          this.nativeWindowHandles = []
-        }
+        if (this.context === ctx) this.context = undefined
       })
       const page = ctx.pages()[0] ?? (await ctx.newPage())
       for (const extra of ctx.pages().slice(1)) await extra.close()
       this.home = page
       this.probeAt = 0
       this.authAt = 0
-      if (!manual) await this.setWindowVisible(false)
       if (!manual) this.selfData.set(page, webProfile(page))
       await page.goto(base + '/user/self', { waitUntil: 'domcontentloaded' })
-      if (manual) await this.foreground(page)
-      else await this.setWindowVisible(false)
       return kind
     } catch (error) {
       await this.close()
@@ -752,9 +634,6 @@ export class DouyinBrowser implements Channel {
     this.chats.clear()
     this.feed = undefined
     this.feedReady = false
-    this.manual = false
-    this.kind = undefined
-    this.nativeWindowHandles = []
     this.home = undefined
     if (ctx) await ctx.close()
   }

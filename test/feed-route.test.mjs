@@ -146,7 +146,7 @@ class FixtureContext {
   }
 }
 
-test('feed uses the visible recommendation entry and keeps that page for later videos', async () => {
+test('background feed is headless and manual takeover restarts a visible browser on the same profile', async () => {
   const root = await mkdtemp(join(tmpdir(), 'douyin-feed-route-test-'))
   const executable = join(root, 'chrome')
   await writeFile(executable, '')
@@ -155,16 +155,19 @@ test('feed uses the visible recommendation entry and keeps that page for later v
   let context
   let launchOptions
   let launches = 0
+  const profiles = []
   chromium.launchPersistentContext = async (_profile, options) => {
     launches++
     launchOptions = options
+    profiles.push(_profile)
     return (context = new FixtureContext())
   }
   const browser = new DouyinBrowser(root)
   try {
     await browser.open('fixture-profile', false, { mode: 'custom', path: executable })
-    assert.equal(launchOptions.headless, false)
-    assert.ok(launchOptions.args.includes('--start-minimized'))
+    assert.equal(launchOptions.headless, true)
+    assert.equal(launchOptions.args.includes('--start-minimized'), false)
+    const backgroundContext = context
     const first = await browser.feedRead(new AbortController().signal, false)
     assert.equal(first.advertisement, true)
     const feed = context.pages().find((page) => new URL(page.url()).pathname === '/')
@@ -178,11 +181,6 @@ test('feed uses the visible recommendation entry and keeps that page for later v
     assert.equal(await feed.evaluate(() => window.recommendClicks), 1)
     assert.equal(await feed.locator('[data-e2e="recommend-guide-mask"]').count(), 0)
 
-    await browser.open('fixture-profile', true, { mode: 'custom', path: executable })
-    assert.equal(launches, 1)
-    assert.equal(feed.broughtToFront, true)
-    assert.equal(context.pages().includes(feed), true)
-
     await browser.feedNext(new AbortController().signal)
     assert.equal(await home.evaluate(() => window.keyCount), 0)
     await feed.evaluate(() => window.setKind('live'))
@@ -194,10 +192,26 @@ test('feed uses the visible recommendation entry and keeps that page for later v
     assert.equal(feed.isClosed(), true)
     const restarted = await browser.feedRead(new AbortController().signal, false)
     assert.equal(restarted.id, '9900000000000000000')
-    const freshFeed = context.pages().find((page) => new URL(page.url()).pathname === '/')
+    const freshFeed = backgroundContext.pages().find((page) => new URL(page.url()).pathname === '/')
     assert.ok(freshFeed)
     assert.notEqual(freshFeed, feed)
     assert.equal(await freshFeed.evaluate(() => window.recommendClicks), 1)
+
+    await browser.open('fixture-profile', true, { mode: 'custom', path: executable })
+    assert.equal(launches, 2)
+    assert.equal(launchOptions.headless, false)
+    assert.equal(feed.isClosed(), true)
+    const manualContext = context
+    const manualHome = manualContext.pages()[0]
+    assert.equal(manualContext.pages().length, 1)
+    assert.equal(new URL(manualHome.url()).pathname, '/user/self')
+
+    await browser.open('fixture-profile', false, { mode: 'custom', path: executable })
+    assert.equal(launches, 3)
+    assert.equal(launchOptions.headless, true)
+    assert.equal(manualHome.isClosed(), true)
+    assert.equal(new URL(context.pages()[0].url()).pathname, '/user/self')
+    assert.ok(profiles.every((profile) => profile === join(root, 'fixture-profile')))
   } finally {
     chromium.launchPersistentContext = launch
     await browser.close()

@@ -13,7 +13,7 @@ try {
     join(stage, 'package.json'),
     JSON.stringify({ ...manifest, bundleDependencies: Object.keys(manifest.dependencies) }, null, 2),
   )
-  for (const entry of ['lib', 'locale', 'cordis.patch.yml', 'README.md', 'LICENSE', 'vendor']) {
+  for (const entry of ['lib', 'locale', 'cordis.patch.yml', 'README.md', 'LICENSE']) {
     await cp(entry, join(stage, entry), { recursive: true })
   }
   // Only stage the plugin's runtime dependencies. DSH supplies its own shared packages.

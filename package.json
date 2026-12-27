@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-roam",
-  "version": "0.1.0-alpha.32",
+  "version": "0.1.0-alpha.33",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tayvey/dsh-douyin-roam.git"
@@ -18,8 +18,7 @@
   "files": [
     "lib",
     "locale/*.json",
-    "cordis.patch.yml",
-    "vendor/koffi"
+    "cordis.patch.yml"
   ],
   "dsh": {
     "bundle": {
@@ -44,7 +43,6 @@
     "format": "prettier --write src test scripts"
   },
   "dependencies": {
-    "koffi": "file:vendor/koffi",
     "playwright-core": "1.66.0",
     "zod": "4.6.6"
   },
