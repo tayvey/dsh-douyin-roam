@@ -17,23 +17,25 @@ const initialId = '9900000000000000000'
 const html = (url) => {
   if (url.pathname === '/user/self')
     return '<div data-e2e="user-info"><h1>测试账号</h1><p>抖音号：feed-test-account</p><button>编辑资料</button></div>'
-  if (url.pathname === '/' && url.searchParams.get('recommend') === '1') {
-    const id = initialId
-    return `<main class="recommend-slidelist"><article data-e2e="feed-item"><div data-e2e="feed-active-video" data-e2e-vid="${id}">
-      <video muted></video>
-      <div data-e2e="recommend-guide-mask"><p>滚动鼠标或点按键盘上下键查看更多推荐视频</p><button>我知道了</button></div>
-      <span>${feedKind === 'live' ? '直播中' : feedKind === 'ad' ? '广告' : '普通作品'}</span>
-    </div></article></main>
+  if (url.pathname === '/' && url.searchParams.has('recommend'))
+    return '<main data-e2e="curated-grid">精选网格</main>'
+  if (url.pathname === '/')
+    return `<nav><a href="/">推荐</a></nav><main id="surface"></main>
     <script>
-      const card=document.querySelector('[data-e2e="feed-active-video"]')
       window.feedKind=${JSON.stringify(feedKind)}
-      const update=()=>{const id=card.getAttribute('data-e2e-vid');card.__reactFiber$fixture={memoizedProps:{awemeInfo:{awemeId:id,isAds:window.feedKind==='ad',cellRoom:window.feedKind==='live'?{roomId:'live-room'}:undefined,desc:'测试作品'}}}}
-      window.setFeedKind=value=>{window.feedKind=value;update()}
-      update()
-      document.querySelector('[data-e2e="recommend-guide-mask"] button').onclick=()=>document.querySelector('[data-e2e="recommend-guide-mask"]').remove()
-      window.addEventListener('keydown',event=>{if(event.key==='ArrowDown'){card.setAttribute('data-e2e-vid',String(BigInt(card.getAttribute('data-e2e-vid'))+1n));update()}})
+      window.recommendClicks=0
+      window.renderFeed=()=>{
+        document.querySelector('#surface').innerHTML='<main class="recommend-slidelist"><article data-e2e="feed-item"><div data-e2e="feed-active-video" data-e2e-vid="${initialId}"><video muted></video><div data-e2e="recommend-guide-mask"><p>滚动鼠标或点按键盘上下键查看更多推荐视频</p><button>我知道了</button></div><span></span></div></article></main>'
+        const card=document.querySelector('[data-e2e="feed-active-video"]')
+        const update=()=>{const id=card.getAttribute('data-e2e-vid');card.querySelector('span').textContent=window.feedKind==='live'?'直播中':window.feedKind==='ad'?'广告':'普通作品';card.__reactFiber$fixture={memoizedProps:{awemeInfo:{awemeId:id,isAds:window.feedKind==='ad',cellRoom:window.feedKind==='live'?{roomId:'live-room'}:undefined,desc:'测试作品'}}}}
+        window.setFeedKind=value=>{window.feedKind=value;update()}
+        update()
+        document.querySelector('[data-e2e="recommend-guide-mask"] button').onclick=()=>document.querySelector('[data-e2e="recommend-guide-mask"]').remove()
+        window.addEventListener('keydown',event=>{if(event.key==='ArrowDown'){card.setAttribute('data-e2e-vid',String(BigInt(card.getAttribute('data-e2e-vid'))+1n));update()}})
+      }
+      document.querySelector('a').addEventListener('click',event=>{event.preventDefault();window.recommendClicks++;history.replaceState({},'', '/');window.renderFeed()})
     </script>`
-  }
+  if (url.pathname === '/jingxuan') return '<main data-e2e="curated-grid">精选网格</main>'
   return '<main>fixture page</main>'
 }
 
@@ -65,9 +67,9 @@ try {
   const first = await browser.feedRead(new AbortController().signal, false)
   assert.equal(first.id, initialId)
   assert.equal(first.advertisement, true)
-  const feed = context.pages().find((page) => new URL(page.url()).searchParams.get('recommend') === '1')
+  const feed = context.pages().find((page) => new URL(page.url()).pathname === '/')
   assert.ok(feed)
-  assert.equal(new URL(feed.url()).searchParams.get('from_nav'), '1')
+  assert.equal(await feed.evaluate(() => window.recommendClicks), 1)
   assert.equal(await feed.locator('[data-e2e="recommend-guide-mask"]').count(), 0)
 
   await browser.feedNext(new AbortController().signal)
@@ -76,8 +78,14 @@ try {
   assert.equal(second.id, '9900000000000000001')
   assert.equal(second.livestream, true)
   await browser.feedNext(new AbortController().signal)
-  assert.equal(await feed.locator('[data-e2e="feed-active-video"]').getAttribute('data-e2e-vid'), '9900000000000000002')
-  console.log('Passed offline recommendation route, tutorial dismissal, ad/live detection, and keyboard navigation.')
+  assert.equal(
+    await feed.locator('[data-e2e="feed-active-video"]').getAttribute('data-e2e-vid'),
+    '9900000000000000002',
+  )
+  assert.equal(await feed.evaluate(() => window.recommendClicks), 1)
+  console.log(
+    'Passed offline recommendation route, tutorial dismissal, ad/live detection, and keyboard navigation.',
+  )
 } finally {
   await browser.close()
   await rm(root, { recursive: true, force: true, maxRetries: 4 })

@@ -579,6 +579,7 @@ export class DouyinBrowser implements Channel {
   private context?: BrowserContext
   private home?: Page
   private feed?: Page
+  private feedReady = false
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
@@ -628,6 +629,7 @@ export class DouyinBrowser implements Channel {
     this.owner = undefined
     this.chats.clear()
     this.feed = undefined
+    this.feedReady = false
     this.home = undefined
     if (ctx) await ctx.close()
   }
@@ -1175,11 +1177,26 @@ export class DouyinBrowser implements Channel {
     if (!page || page.isClosed()) {
       page = await this.context.newPage()
       this.feed = page
+      this.feedReady = false
     }
     signal.throwIfAborted()
     const url = new URL(page.url())
-    if (url.origin !== base || url.pathname !== '/' || url.searchParams.get('recommend') !== '1')
-      await page.goto(base + '/?recommend=1&from_nav=1', { waitUntil: 'domcontentloaded' })
+    if (this.feedReady && (url.origin !== base || url.pathname !== '/')) this.feedReady = false
+    if (!this.feedReady) {
+      // The old query route now lands on Douyin's curated grid. Start at the
+      // site shell and use its actual recommendation navigation entry instead.
+      if (url.origin !== base || url.pathname !== '/')
+        await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
+      signal.throwIfAborted()
+      if (!(await this.hasSession())) throw new LoginRequired('login')
+      const recommendation = page.getByRole('link', { name: '推荐', exact: true }).filter({ visible: true })
+      await recommendation.first().waitFor({ state: 'visible', timeout: 7000 })
+      if ((await recommendation.count()) !== 1) throw new ChatLoading('未找到唯一的推荐流入口')
+      await recommendation.click()
+      signal.throwIfAborted()
+      await page.locator('.recommend-slidelist').waitFor({ state: 'visible', timeout: 7000 })
+      this.feedReady = true
+    }
     if (!(await this.hasSession())) throw new LoginRequired('login')
     // Do not use the account-wide blocked() detector on the background feed
     // page. Douyin can leave a stale captcha iframe or challenge marker in a
@@ -1193,7 +1210,7 @@ export class DouyinBrowser implements Channel {
     const result = await page.evaluate(() => {
       const visible = (el: Element) => el.getClientRects().length > 0
       const root = document.querySelector('.recommend-slidelist')
-      if (!root || new URL(location.href).searchParams.get('recommend') !== '1') return { found: false }
+      if (!root) return { found: false }
       const masks = [...root.querySelectorAll<HTMLElement>('[data-e2e="recommend-guide-mask"]')].filter(visible)
       if (!masks.length) return { found: false }
       if (masks.length !== 1) return { found: true, dismissed: false }
