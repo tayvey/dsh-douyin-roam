@@ -69,6 +69,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
   let open = false
   let reads = 0
   let next = 0
+  let feedCloses = 0
   const logs = []
   const state = {
     ...initial(),
@@ -100,6 +101,9 @@ test('feed verification pauses only the feed and advertisements skip model proce
     },
     feedNext: async () => {
       next++
+    },
+    closeFeedTab: async () => {
+      feedCloses++
     },
     feedAction: async () => ({ status: 'skipped' }),
     groups: async () => ({ items: [], partial: false }),
@@ -157,6 +161,8 @@ test('feed verification pauses only the feed and advertisements skip model proce
   assert.equal(unexpected?.message, '推荐流处理失败，将继续复查。')
   assert.equal(unexpected?.details?.errorType, 'TypeError')
   assert.equal(unexpected?.details?.error, '读取失败 [链接]')
+  await engine.stopFeed()
+  assert.equal(feedCloses, 1)
   await engine.dispose()
 })
 

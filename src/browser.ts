@@ -1,4 +1,5 @@
 import { rm } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright-core'
 import { profilePath, resolveBrowser } from './browser-choice.js'
@@ -25,6 +26,69 @@ export { FriendUnavailable }
 
 type LoginStep = { kind: 'login' } | { kind: 'verify' }
 type FeedIdentity = { id: string; title?: string; advertisement: boolean; livestream: boolean }
+
+function setWindowsBrowserWindowVisible(profile: string, visible: boolean) {
+  if (process.platform !== 'win32') return Promise.resolve(false)
+  const encodedProfile = Buffer.from(profile, 'utf16le').toString('base64')
+  const show = visible ? '$true' : '$false'
+  const script = `
+$profile = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encodedProfile}'))
+$show = ${show}
+$processes = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe' OR Name='chromium.exe' OR Name='chromium-browser.exe'" | Where-Object {
+  $_.CommandLine -and
+  $_.CommandLine.IndexOf($profile, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+  $_.CommandLine -notmatch '(?:^|\\s)--type='
+} | ForEach-Object { [uint32]$_.ProcessId })
+if ($processes.Count -eq 0) { Write-Output 'missing'; exit 2 }
+Add-Type @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class DshBrowserWindow {
+  public delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+  public static long[] FindBrowserWindows(uint[] processIds) {
+    var ids = new HashSet<uint>(processIds);
+    var windows = new List<long>();
+    EnumWindowsProc callback = (window, data) => {
+      uint processId;
+      GetWindowThreadProcessId(window, out processId);
+      if (ids.Contains(processId)) {
+        var className = new StringBuilder(256);
+        GetClassName(window, className, className.Capacity);
+        if (className.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) windows.Add(window.ToInt64());
+      }
+      return true;
+    };
+    EnumWindows(callback, IntPtr.Zero);
+    GC.KeepAlive(callback);
+    return windows.ToArray();
+  }
+  public static void SetVisible(long[] windows, bool visible) {
+    foreach (var value in windows) ShowWindow(new IntPtr(value), visible ? 9 : 0);
+  }
+}
+'@
+$windows = [DshBrowserWindow]::FindBrowserWindows([uint32[]]$processes)
+if ($windows.Length -eq 0) { Write-Output 'missing'; exit 3 }
+[DshBrowserWindow]::SetVisible($windows, $show)
+Write-Output 'ok'
+`
+  const encodedScript = Buffer.from(script, 'utf16le').toString('base64')
+  return new Promise<boolean>((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encodedScript],
+      { windowsHide: true, timeout: 8000, encoding: 'utf8' },
+      (error, stdout) => resolve(!error && stdout.trim() === 'ok'),
+    )
+  })
+}
+
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
 export type FeedItem = {
   id: string
@@ -119,6 +183,7 @@ export interface Channel {
     target?: GroupTarget,
     mentions?: string[],
   ): Promise<string | GroupReceipt | false>
+  closeFeedTab?(): Promise<void>
   release(id?: string): Promise<void>
   reopenIfEmpty(id: string): Promise<boolean>
   feedRead(signal: AbortSignal, vision?: boolean): Promise<FeedItem>
@@ -580,42 +645,103 @@ export class DouyinBrowser implements Channel {
   private home?: Page
   private feed?: Page
   private feedReady = false
+  private manual = false
+  private kind?: BrowserKind
+  private profilePath?: string
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
   private authAt = 0
   private probeAt = 0
   constructor(private root = dataRoot()) {}
+  private async foreground(page: Page) {
+    const context = this.context
+    if (!context || page.isClosed()) return
+    const session = await context.newCDPSession(page).catch(() => undefined)
+    if (session) {
+      try {
+        const { windowId } = await session.send('Browser.getWindowForTarget')
+        await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
+      } catch {
+        // Tab activation below remains useful if the browser does not expose
+        // window controls through this CDP session.
+      } finally {
+        await session.detach().catch(() => {})
+      }
+    }
+    if (!page.isClosed()) await page.bringToFront()
+  }
+  private async setWindowVisible(visible: boolean) {
+    if (process.platform !== 'win32' || !this.profilePath) return
+    const changed = await setWindowsBrowserWindowVisible(this.profilePath, visible)
+    if (!changed)
+      console.warn(
+        `[douyin-roam] Could not ${visible ? 'show' : 'hide'} the dedicated browser window.`,
+      )
+  }
   alive() {
     return !!this.context && !!this.context.pages().length
   }
   async open(directory: string, manual: boolean, choice: BrowserChoice = { mode: 'auto' }) {
+    if (this.context && this.context.pages().length) {
+      this.manual = manual
+      if (manual) {
+        const page = this.feed && !this.feed.isClosed() ? this.feed : this.home
+        await this.setWindowVisible(true)
+        await Promise.all(
+          this.context.pages().map((tab) =>
+            tab
+              .evaluate(() => {
+                for (const video of document.querySelectorAll<HTMLVideoElement>('video')) video.pause()
+              })
+              .catch(() => {}),
+          ),
+        )
+        if (page && !page.isClosed()) await this.foreground(page)
+      } else await this.setWindowVisible(false)
+      if (this.kind) return this.kind
+    }
     await this.close()
     const { path: executablePath, kind } = resolveBrowser(choice)
     try {
       const path = await profilePath(join(this.root, directory), kind)
       const ctx = await chromium.launchPersistentContext(path, {
         executablePath,
-        headless: !manual,
+        headless: false,
         acceptDownloads: false,
         viewport: { width: 1320, height: 840 },
-        args: ['--mute-audio', '--disable-notifications', '--no-first-run', '--disable-session-crashed-bubble'],
+        args: [
+          '--mute-audio',
+          '--disable-notifications',
+          '--no-first-run',
+          '--disable-session-crashed-bubble',
+          '--start-minimized',
+        ],
         ignoreDefaultArgs: manual ? ['--mute-audio'] : [],
         timeout: 20000,
       })
       this.context = ctx
+      this.manual = manual
+      this.kind = kind
+      this.profilePath = path
       ctx.setDefaultTimeout(4500)
       ctx.setDefaultNavigationTimeout(20000)
       ctx.on('close', () => {
-        if (this.context === ctx) this.context = undefined
+        if (this.context === ctx) {
+          this.context = undefined
+          this.profilePath = undefined
+        }
       })
       const page = ctx.pages()[0] ?? (await ctx.newPage())
       for (const extra of ctx.pages().slice(1)) await extra.close()
       this.home = page
       this.probeAt = 0
       this.authAt = 0
+      if (!manual) await this.setWindowVisible(false)
       if (!manual) this.selfData.set(page, webProfile(page))
       await page.goto(base + '/user/self', { waitUntil: 'domcontentloaded' })
+      if (manual) await this.foreground(page)
+      else await this.setWindowVisible(false)
       return kind
     } catch {
       await this.close()
@@ -630,6 +756,9 @@ export class DouyinBrowser implements Channel {
     this.chats.clear()
     this.feed = undefined
     this.feedReady = false
+    this.manual = false
+    this.kind = undefined
+    this.profilePath = undefined
     this.home = undefined
     if (ctx) await ctx.close()
   }
@@ -1204,6 +1333,12 @@ export class DouyinBrowser implements Channel {
     // considered readable only when feedIdentity/feedRead can find a work.
     await this.dismissFeedGuide(page, signal)
     return page
+  }
+  async closeFeedTab() {
+    const page = this.feed
+    this.feed = undefined
+    this.feedReady = false
+    if (page && !page.isClosed()) await page.close()
   }
   private async dismissFeedGuide(page: Page, signal: AbortSignal) {
     signal.throwIfAborted()

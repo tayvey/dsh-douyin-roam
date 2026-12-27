@@ -842,6 +842,7 @@ export class Roam {
       this.feedActive = false
       this.log('已达到本时间窗的视频数量上限，刷流已停止。', 'feed', 'info')
       await this.save()
+      await this.browser.closeFeedTab?.()
       return
     }
     if (!this.feedCanRun()) {
@@ -929,6 +930,7 @@ export class Roam {
     this.feedController?.abort()
     this.feedController = undefined
     this.feedRetryAt = 0
+    await this.browser.closeFeedTab?.()
     this.log('已停止本时间窗的自动刷流，下一时间窗会自动恢复。', 'feed', 'info')
     await this.save()
   }
@@ -1141,7 +1143,7 @@ export class Roam {
     this.activeBrowser = kind
     this.checkSince = this.clock()
     if (mode === 'manualLogin') this.waitForWindowLogin()
-    else if (mode === 'manual') this.status(mode, '你可以继续使用专用窗口。')
+    else if (mode === 'manual') this.status(mode, '自动操作已停止，你可以检查专用浏览器中的标签页。')
     else {
       this.connected = true
       await this.identify(this.active)
@@ -1275,6 +1277,7 @@ export class Roam {
       this.feedController?.abort()
       this.feedController = undefined
       this.feedActive = false
+      await this.browser.closeFeedTab?.()
       this.state.feed.window = undefined
       this.state.feed.pausedWindow = undefined
       this.state.feed.sessionCount = 0
@@ -2578,6 +2581,7 @@ export class Roam {
           // Revisit the profile once if a stale sign-in prompt survived the startup grace period.
           await this.identify(this.phase === 'restoring' && elapsed >= restoreGrace)
         } else if (this.phase === 'ready' || (this.phase === 'running' && this.active)) {
+          if (!this.feedCanRun()) await this.browser.closeFeedTab?.()
           if (!this.browser.alive()) throw new Error('closed')
           const session = await this.browser.hasSession()
           if (epoch !== this.epoch) return

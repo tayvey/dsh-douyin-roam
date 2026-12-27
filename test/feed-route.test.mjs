@@ -84,6 +84,7 @@ class FixturePage {
       pretendToBeVisual: true,
       beforeParse(window) {
         window.HTMLElement.prototype.getClientRects = () => [{ width: 1, height: 1 }]
+        window.HTMLMediaElement.prototype.pause = function () {}
         Object.defineProperty(window.HTMLElement.prototype, 'innerText', {
           get() {
             return this.textContent || ''
@@ -104,6 +105,9 @@ class FixturePage {
   async close() {
     this.closed = true
     this.dom?.window.close()
+  }
+  async bringToFront() {
+    this.broughtToFront = true
   }
   getByRole(role, { name }) {
     if (role !== 'link') throw new Error(`Unsupported role ${role}`)
@@ -149,23 +153,51 @@ test('feed uses the visible recommendation entry and keeps that page for later v
   await chmod(executable, 0o755)
   const launch = chromium.launchPersistentContext
   let context
-  chromium.launchPersistentContext = async () => (context = new FixtureContext())
+  let launchOptions
+  let launches = 0
+  chromium.launchPersistentContext = async (_profile, options) => {
+    launches++
+    launchOptions = options
+    return (context = new FixtureContext())
+  }
   const browser = new DouyinBrowser(root)
   try {
-    await browser.open('fixture-profile', true, { mode: 'custom', path: executable })
+    await browser.open('fixture-profile', false, { mode: 'custom', path: executable })
+    assert.equal(launchOptions.headless, false)
+    assert.ok(launchOptions.args.includes('--start-minimized'))
     const first = await browser.feedRead(new AbortController().signal, false)
     assert.equal(first.advertisement, true)
     const feed = context.pages().find((page) => new URL(page.url()).pathname === '/')
     assert.ok(feed)
+    const home = context.pages()[0]
+    assert.equal(new URL(home.url()).pathname, '/user/self')
+    await home.evaluate(() => {
+      window.keyCount = 0
+      window.onkeydown = () => window.keyCount++
+    })
     assert.equal(await feed.evaluate(() => window.recommendClicks), 1)
     assert.equal(await feed.locator('[data-e2e="recommend-guide-mask"]').count(), 0)
 
+    await browser.open('fixture-profile', true, { mode: 'custom', path: executable })
+    assert.equal(launches, 1)
+    assert.equal(feed.broughtToFront, true)
+    assert.equal(context.pages().includes(feed), true)
+
     await browser.feedNext(new AbortController().signal)
+    assert.equal(await home.evaluate(() => window.keyCount), 0)
     await feed.evaluate(() => window.setKind('live'))
     const second = await browser.feedRead(new AbortController().signal, false)
     assert.equal(second.livestream, true)
     assert.equal(second.id, '9900000000000000001')
     assert.equal(await feed.evaluate(() => window.recommendClicks), 1)
+    await browser.closeFeedTab()
+    assert.equal(feed.isClosed(), true)
+    const restarted = await browser.feedRead(new AbortController().signal, false)
+    assert.equal(restarted.id, '9900000000000000000')
+    const freshFeed = context.pages().find((page) => new URL(page.url()).pathname === '/')
+    assert.ok(freshFeed)
+    assert.notEqual(freshFeed, feed)
+    assert.equal(await freshFeed.evaluate(() => window.recommendClicks), 1)
   } finally {
     chromium.launchPersistentContext = launch
     await browser.close()
