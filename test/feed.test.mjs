@@ -94,6 +94,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
       if (reads === 1) throw new LoginRequired('verify')
       if (reads === 4) throw new ChatLoading('推荐流尚未加载出作品')
       if (reads === 5) throw new LoginRequired('login')
+      if (reads === 6) throw new TypeError('读取失败 https://www.douyin.com/video/1234567890123456789')
       feedItem++
       return feedItem === 1 ? { id: 'ad-1', advertisement: true } : { id: 'live-1', livestream: true }
     },
@@ -149,6 +150,13 @@ test('feed verification pauses only the feed and advertisements skip model proce
   assert.match(engine.view().feed.lastError, /登录状态暂未确认/)
   assert.doesNotMatch(engine.view().feed.lastError, /需要验证/)
   assert.equal(logs.findLast((entry) => entry.category === 'feed')?.details?.cause, 'login')
+  now += 30000
+  await engine.tick()
+  await settle()
+  const unexpected = logs.findLast((entry) => entry.category === 'feed')
+  assert.equal(unexpected?.message, '推荐流处理失败，将继续复查。')
+  assert.equal(unexpected?.details?.errorType, 'TypeError')
+  assert.equal(unexpected?.details?.error, '读取失败 [链接]')
   await engine.dispose()
 })
 

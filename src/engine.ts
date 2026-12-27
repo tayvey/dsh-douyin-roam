@@ -107,6 +107,15 @@ type FeedOpResult = { status: 'success' | 'skipped' | 'failed'; note?: string }
 const feedMemoryId = '__douyin_roam_feed__'
 const optOut = /别再?自动回|不要自动回|停止自动回|别回了|别再发了|别用AI回/i
 
+function feedErrorDetails(error: unknown): Record<string, string> {
+  if (!(error instanceof Error)) return { errorType: typeof error }
+  const message = error.message
+    .replace(/https?:\/\/[^\s)\]}>,]+/gi, '[链接]')
+    .replace(/[A-Za-z]:\\[^\s]+/g, '[本机路径]')
+    .slice(0, 240)
+  return { errorType: error.name.slice(0, 80), error: message }
+}
+
 function incoming(row: Bubble, member?: (sender: string) => string) {
   const { text, quote, media } = row
   const label =
@@ -899,7 +908,7 @@ export class Roam {
         return
       }
       this.state.feed.lastError = error instanceof Notice ? error.message.slice(0, 240) : '推荐流处理失败'
-      this.log(this.state.feed.lastError + '，将继续复查。', 'feed', 'warn')
+      this.log(this.state.feed.lastError + '，将继续复查。', 'feed', 'warn', feedErrorDetails(error))
       await this.save()
       if (this.feedActive && this.feedCanRun()) {
         try {
