@@ -1218,6 +1218,23 @@ test('stable installations never offer previews even when main points to one', a
   assert.equal(button('复制安装地址'), undefined)
 })
 
+test('a stale running client can advance a pinned older installation to a newer release', async (t) => {
+  const manager = pluginManager()
+  manager.bundle.version = '0.1.0-alpha.34'
+  const latest = '0.1.0-alpha.35'
+  const { click, checks } = await renderSettings(t, {
+    installed: '0.1.0-alpha.33',
+    manager,
+    github: githubFixture(latest, [tag('v' + latest)]),
+  })
+
+  assert.match(document.body.textContent, /更新至 v0\.1\.0-alpha\.35/)
+  assert.deepEqual(checks, [firstTags, manifest])
+  await click('更新至')
+  assert.deepEqual(manager.calls, [[pkg.name, latest, { spec: pinned }]])
+  assert.match(document.body.textContent, /已安装 v0\.1\.0-alpha\.35.*重启 DSH/)
+})
+
 test('selects the highest numeric tag across pages and installs its exact commit once on click', async (t) => {
   const manager = pluginManager()
   manager.bundle.version = '0.1.0'
@@ -1368,7 +1385,7 @@ test('tag failures, invalid metadata, downgrades and a pending restart cannot tr
       : good(path.replace(previous, head), options)
   manager.bundle.version = nextVersion
   await click('检查更新')
-  assert.match(document.body.textContent, /重启 DSH 后再检查/)
+  assert.match(document.body.textContent, /已安装版本不低于可用更新.*重启 DSH 后再检查/)
   assert.ok(!checks.includes('/git/ref/heads/main'))
   assert.deepEqual(manager.calls, [])
 })

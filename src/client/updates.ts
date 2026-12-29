@@ -261,14 +261,22 @@ export function createUpdates(manager: () => PluginManager | undefined) {
       if (lifetime.signal.aborted) return
       const service = manager()
       const result = await service?.listBundles({ names: [pluginId] })
-      const bundle = result?.ok && result.value.find((item) => item.name === pluginId)
-      if (bundle && bundle.version && bundle.version !== currentVersion) {
-        return message('已安装的版本与当前运行版本不同，请重启 DSH 后再检查。')
+      const bundle = result?.ok ? result.value.find((item) => item.name === pluginId) : undefined
+      let newerThanInstalled = false
+      if (bundle?.version) {
+        try {
+          newerThanInstalled = compareVersions(release.version, bundle.version) > 0
+        } catch {
+          // An unrecognized installed version cannot safely be replaced here.
+        }
+      }
+      if (bundle?.version && bundle.version !== currentVersion && !newerThanInstalled) {
+        return message('已安装版本不低于可用更新，请重启 DSH 后再检查。')
       }
       if (
         service &&
         bundle &&
-        bundle.version === currentVersion &&
+        (bundle.version === currentVersion || newerThanInstalled) &&
         bundle.update === 'git' &&
         pinnedGitHub.exec(bundle.source ?? '')?.[1] === repository &&
         typeof service.updateBundle === 'function'
