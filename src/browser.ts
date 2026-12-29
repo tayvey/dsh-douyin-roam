@@ -209,6 +209,68 @@ async function feedIdentity(page: Page): Promise<FeedIdentity | undefined> {
   }, feedRootSelector)
 }
 
+type FeedNavigationProbe = {
+  path: string
+  readyState: string
+  navigationRoots: number
+  recommendationLabels: number
+  feedRoots: number
+  loginPrompt: boolean
+  verificationPrompt: boolean
+  clicked: boolean
+  httpStatus?: number
+  pageErrors?: number
+  failedRequests?: number
+}
+
+async function probeRecommendationNavigation(page: Page, click: boolean): Promise<FeedNavigationProbe> {
+  return page.evaluate((shouldClick) => {
+    const visible = (element: Element) => element.getClientRects().length > 0
+    const roots = [...document.querySelectorAll('nav, header, aside, [role="navigation"]')].filter(visible)
+    const matches = new Set<HTMLElement>()
+    const scoped = new Set<HTMLElement>()
+    for (const root of roots) {
+      for (const element of root.querySelectorAll<HTMLElement>('*')) scoped.add(element)
+    }
+    for (const element of document.querySelectorAll<HTMLElement>(
+      'a, button, [role="link"], [role="button"], [role="tab"]',
+    )) {
+      scoped.add(element)
+    }
+    for (const element of scoped) {
+      const text = (element.innerText || element.textContent || '').replace(/\s+/g, '').trim()
+      if (
+        visible(element) &&
+        (text === '推荐' || element.getAttribute('aria-label')?.replace(/\s+/g, '').trim() === '推荐')
+      )
+        matches.add(element)
+    }
+    const leaves = [...matches].filter(
+      (element) => ![...element.querySelectorAll<HTMLElement>('*')].some((child) => matches.has(child)),
+    )
+    const exactButtonText = (selector: string, label: string) =>
+      [...document.querySelectorAll<HTMLElement>(selector)].some(
+        (element) => visible(element) && (element.innerText || element.textContent || '').trim() === label,
+      )
+    const feedRoots = [...document.querySelectorAll('.recommend-slidelist')].filter(visible).length
+    const clicked = shouldClick && leaves.length === 1 ? (leaves[0]!.click(), true) : false
+    return {
+      path: location.pathname,
+      readyState: document.readyState,
+      navigationRoots: roots.length,
+      recommendationLabels: leaves.length,
+      feedRoots,
+      loginPrompt: exactButtonText('button, a, [role="button"]', '登录'),
+      verificationPrompt: /验证码|安全验证|滑动验证/.test(document.body?.innerText || ''),
+      clicked,
+    }
+  }, click)
+}
+
+function describeFeedNavigation(probe: FeedNavigationProbe) {
+  return `路径 ${probe.path}，文档 ${probe.readyState}，首页 HTTP ${probe.httpStatus ?? '未知'}，导航区 ${probe.navigationRoots}，推荐文本项 ${probe.recommendationLabels}，推荐流 ${probe.feedRoots}，登录提示 ${probe.loginPrompt ? '有' : '无'}，验证提示 ${probe.verificationPrompt ? '有' : '无'}，页面脚本错误 ${probe.pageErrors ?? 0}，页面/脚本请求失败 ${probe.failedRequests ?? 0}`
+}
+
 // The send action has not been attempted. The caller can safely release any reservation.
 export class SendSkipped extends Notice {}
 export class SendUnconfirmed extends Notice {}
@@ -583,12 +645,28 @@ export class DouyinBrowser implements Channel {
   private home?: Page
   private feed?: Page
   private feedReady = false
+  private feedDiagnostics = new WeakMap<Page, { pageErrors: number; failedRequests: number }>()
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
   private authAt = 0
   private probeAt = 0
   constructor(private root = dataRoot()) {}
+  private observeFeedPage(page: Page) {
+    let diagnostics = this.feedDiagnostics.get(page)
+    if (!diagnostics) {
+      diagnostics = { pageErrors: 0, failedRequests: 0 }
+      this.feedDiagnostics.set(page, diagnostics)
+      if (typeof page.on === 'function') {
+        page.on('pageerror', () => diagnostics!.pageErrors++)
+        page.on('requestfailed', (request) => {
+          if (request.resourceType() === 'document' || request.resourceType() === 'script')
+            diagnostics!.failedRequests++
+        })
+      }
+    }
+    return diagnostics
+  }
   alive() {
     return !!this.context && !!this.context.pages().length
   }
@@ -1186,14 +1264,25 @@ export class DouyinBrowser implements Channel {
       this.feed = page
       this.feedReady = false
     }
+    const diagnostics = this.observeFeedPage(page)
+    let homeHttpStatus: number | undefined
+    const describe = (probe: FeedNavigationProbe) =>
+      describeFeedNavigation({
+        ...probe,
+        httpStatus: homeHttpStatus,
+        pageErrors: diagnostics.pageErrors,
+        failedRequests: diagnostics.failedRequests,
+      })
     signal.throwIfAborted()
     const url = new URL(page.url())
     if (this.feedReady && (url.origin !== base || url.pathname !== '/')) this.feedReady = false
     if (!this.feedReady) {
       // The old query route now lands on Douyin's curated grid. Start at the
       // site shell and use its actual recommendation navigation entry instead.
-      if (url.origin !== base || url.pathname !== '/')
-        await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
+      if (url.origin !== base || url.pathname !== '/') {
+        const response = await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
+        homeHttpStatus = response?.status()
+      }
       signal.throwIfAborted()
       if (!(await this.hasSession())) throw new LoginRequired('login')
       const feed = page.locator('.recommend-slidelist')
@@ -1201,45 +1290,74 @@ export class DouyinBrowser implements Channel {
         this.feedReady = true
       } else {
         const recommendation = page.getByRole('link', { name: '推荐', exact: true }).filter({ visible: true })
-        try {
-          await recommendation.first().waitFor({ state: 'visible', timeout: 7000 })
-        } catch {
-          signal.throwIfAborted()
-          if (!(await this.hasSession())) throw new LoginRequired('login')
-          if (await feed.isVisible().catch(() => false)) {
-            this.feedReady = true
-          } else {
-            // A timed-out root navigation can leave the SPA at `/` without its
-            // navigation shell. Reload the shell once before giving up so the
-            // next scheduled retry does not wait forever on the stale document.
-            try {
-              await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
-            } catch {
-              signal.throwIfAborted()
-              throw new ChatLoading('推荐页首页重新加载失败，将自动复查')
-            }
-            signal.throwIfAborted()
-            if (!(await this.hasSession())) throw new LoginRequired('login')
-            try {
-              await recommendation.first().waitFor({ state: 'visible', timeout: 12000 })
-            } catch {
-              signal.throwIfAborted()
-              if (await feed.isVisible().catch(() => false)) this.feedReady = true
-              else throw new ChatLoading('抖音首页未显示推荐入口，已自动重新加载并继续复查')
-            }
-          }
-        }
-        if (!this.feedReady) {
-          if ((await recommendation.count()) !== 1) throw new ChatLoading('未找到唯一的推荐流入口')
-          await recommendation.click()
+        const waitForFeed = async () => {
           signal.throwIfAborted()
           try {
             await feed.waitFor({ state: 'visible', timeout: 12000 })
+            this.feedReady = true
           } catch {
             signal.throwIfAborted()
             throw new ChatLoading('推荐入口已打开，但推荐流列表尚未加载出来')
           }
-          this.feedReady = true
+        }
+        const initialNavigation = await probeRecommendationNavigation(page, true)
+        if (initialNavigation.clicked) {
+          await waitForFeed()
+        } else {
+          try {
+            await recommendation.first().waitFor({ state: 'visible', timeout: 7000 })
+          } catch {
+            signal.throwIfAborted()
+            if (!(await this.hasSession())) throw new LoginRequired('login')
+            if (await feed.isVisible().catch(() => false)) {
+              this.feedReady = true
+            } else {
+              const alternate = await probeRecommendationNavigation(page, true)
+              if (alternate.clicked) {
+                await waitForFeed()
+              } else {
+                // A timed-out root navigation can leave the SPA at `/` without its
+                // navigation shell. Reload the shell once before giving up so the
+                // next scheduled retry does not wait forever on the stale document.
+                try {
+                  const response = await page.goto(base + '/', { waitUntil: 'domcontentloaded' })
+                  homeHttpStatus = response?.status()
+                } catch {
+                  signal.throwIfAborted()
+                  throw new ChatLoading('推荐页首页重新加载失败，将自动复查')
+                }
+                signal.throwIfAborted()
+                if (!(await this.hasSession())) throw new LoginRequired('login')
+                try {
+                  await recommendation.first().waitFor({ state: 'visible', timeout: 12000 })
+                } catch {
+                  signal.throwIfAborted()
+                  if (await feed.isVisible().catch(() => false)) this.feedReady = true
+                  else {
+                    const fallback = await probeRecommendationNavigation(page, true)
+                    if (!fallback.clicked)
+                      throw new ChatLoading(
+                        '抖音首页未显示推荐入口，已自动重新加载并继续复查（' +
+                          describe(fallback) +
+                          '）',
+                      )
+                    await waitForFeed()
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (!this.feedReady) {
+          if ((await recommendation.count()) === 1) {
+            await recommendation.click()
+            await waitForFeed()
+          } else {
+            const alternate = await probeRecommendationNavigation(page, true)
+            if (!alternate.clicked)
+              throw new ChatLoading('未找到唯一的推荐流入口（' + describe(alternate) + '）')
+            await waitForFeed()
+          }
         }
       }
     }

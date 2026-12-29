@@ -372,6 +372,7 @@ test('DSH storage keeps roaming and reply choices across plugin reloads', async 
     alive: () => opened,
     identity: async () => ({ kind: 'ready', id: 'owner', label: '测试账号' }),
     hasSession: async () => true,
+    prepareChat: async () => {},
     release: async () => {},
     mutuals: async () => ({
       items: [
@@ -390,7 +391,7 @@ test('DSH storage keeps roaming and reply choices across plugin reloads', async 
     assert.equal(opened, false)
     h = await boot(dir)
     // The plugin starts its background connection after registering the route.
-    await t.waitFor(async () => !['starting', 'restoring'].includes((await h.call()).phase))
+    await t.waitFor(async () => assert.ok(!['starting', 'restoring'].includes((await h.call()).phase)))
     return h.call()
   }
   try {
@@ -437,10 +438,10 @@ test('DSH storage keeps roaming and reply choices across plugin reloads', async 
     await tick()
     rows.push({ id: 'one', side: 'in', text: '只写入本机记忆' })
     await tick()
-    await t.waitFor(() => replies.length === 1)
+    await t.waitFor(() => assert.equal(replies.length, 1))
     // A provider call can start before the decision is committed. Restart after
     // the skip was recorded, then verify that it is never retried as unfinished.
-    await t.waitFor(async () => (await h.call()).logs.some((entry) => entry.message === '本轮未回复。'))
+    await t.waitFor(async () => assert.ok((await h.call()).logs.some((entry) => entry.message === '本轮未回复。')))
     await tick()
     const resumed = await reload()
     assert.equal(resumed.phase, 'running')
@@ -452,14 +453,14 @@ test('DSH storage keeps roaming and reply choices across plugin reloads', async 
     await h.call({ op: 'forgetAll', revision: current - 1 }, 400)
     rows.push({ id: 'two', side: 'in', text: '接着聊' })
     await tick()
-    await t.waitFor(() => replies.length === 2)
+    await t.waitFor(() => assert.equal(replies.length, 2))
     assert.deepEqual(replies[1], { context: [{ who: '好友', text: '只写入本机记忆' }], input: '接着聊' })
     await h.call(forget)
     await reload()
     await tick()
     rows.push({ id: 'three', side: 'in', text: '从头开始' })
     await tick()
-    await t.waitFor(() => replies.length === 3)
+    await t.waitFor(() => assert.equal(replies.length, 3))
     assert.deepEqual(replies[2], { context: [], input: '从头开始' })
     assert.deepEqual(await h.call({ op: 'mutuals', revision: current }), list)
     const added = await h.call({ op: 'addFriends', ids: ['friend-b'], revision: current })

@@ -34,6 +34,8 @@ class FixtureLocator {
     return this.elements().length > 0
   }
   async waitFor({ state = 'visible', timeout = 1000 } = {}) {
+    if (this.selector === 'role:link' && this.page.noRecommendation)
+      throw new Error('The recommendation link is absent in this fixture')
     const end = Date.now() + timeout
     while (Date.now() < end) {
       const present = this.elements().length > 0
@@ -53,8 +55,10 @@ class FixtureLocator {
 }
 
 class FixturePage {
-  constructor() {
+  constructor(buttonRecommendation = false, noRecommendation = false) {
     this.dom = undefined
+    this.buttonRecommendation = buttonRecommendation
+    this.noRecommendation = noRecommendation
     this.rootLoads = 0
     this.keyboard = {
       press: async (key) =>
@@ -68,13 +72,15 @@ class FixturePage {
     const target = new URL(url)
     if (target.pathname === '/') this.rootLoads++
     let body
-    if (target.pathname === '/' && this.omitRecommendationOnce) {
+    if (target.pathname === '/' && this.noRecommendation) {
+      body = '<main>安全诊断正文不应进入日志</main>'
+    } else if (target.pathname === '/' && this.omitRecommendationOnce) {
       this.omitRecommendationOnce = false
       body = '<main>首页入口尚未加载</main>'
     } else if (target.pathname === '/user/self') body = '<div data-e2e="user-info">测试账号</div>'
     else if (target.searchParams.has('recommend')) body = '<main data-e2e="curated-grid">精选网格</main>'
     else
-      body = `<nav><a href="/">推荐</a></nav><main id="surface"></main><script>
+      body = `<nav>${this.buttonRecommendation ? '<button type="button">推荐</button>' : '<a href="/">推荐</a>'}</nav><main id="surface"></main><script>
         window.kind='ad'; window.recommendClicks=0;
         window.renderFeed=()=>{
           document.querySelector('#surface').innerHTML='<main class="recommend-slidelist"><div data-e2e="feed-active-video" data-e2e-vid="9900000000000000000"><video></video><div data-e2e="recommend-guide-mask"><p>查看更多推荐视频，键盘上下键</p><button>我知道了</button></div><span></span></div></main>';
@@ -84,7 +90,7 @@ class FixturePage {
           document.querySelector('[data-e2e="recommend-guide-mask"] button').onclick=()=>document.querySelector('[data-e2e="recommend-guide-mask"]').remove();
           window.onkeydown=event=>{if(event.key==='ArrowDown'){card.setAttribute('data-e2e-vid',String(BigInt(card.getAttribute('data-e2e-vid'))+1n));update()}};
         };
-        document.querySelector('a').onclick=event=>{event.preventDefault();window.recommendClicks++;history.replaceState({},'', '/');window.renderFeed()};
+        document.querySelector('nav a, nav button').onclick=event=>{event.preventDefault();window.recommendClicks++;history.replaceState({},'', '/');window.renderFeed()};
       </script>`
     this.dom = new JSDOM(`<!doctype html>${body}`, {
       url: target.href,
@@ -134,12 +140,13 @@ class FixtureContext {
   constructor() {
     this.openPages = [new FixturePage()]
     this.omitRecommendationOnce = false
+    this.noRecommendation = false
   }
   pages() {
     return this.openPages.filter((page) => !page.isClosed())
   }
   async newPage() {
-    const page = new FixturePage()
+    const page = new FixturePage(this.buttonRecommendation, this.noRecommendation)
     page.omitRecommendationOnce = this.omitRecommendationOnce
     this.omitRecommendationOnce = false
     this.openPages.push(page)
@@ -209,6 +216,25 @@ test('background feed is headless and manual takeover restarts a visible browser
     assert.ok(freshFeed)
     assert.notEqual(freshFeed, feed)
     assert.equal(await freshFeed.evaluate(() => window.recommendClicks), 1)
+
+    backgroundContext.buttonRecommendation = true
+    await browser.closeFeedTab()
+    const alternate = await browser.feedRead(new AbortController().signal, false)
+    assert.equal(alternate.advertisement, true)
+    const alternateFeed = backgroundContext
+      .pages()
+      .find((page) => page !== home && page.url() !== 'about:blank')
+    assert.ok(alternateFeed)
+    assert.equal(await alternateFeed.evaluate(() => window.recommendClicks), 1)
+
+    backgroundContext.noRecommendation = true
+    await browser.closeFeedTab()
+    await assert.rejects(browser.feedRead(new AbortController().signal, false), (error) => {
+      assert.match(error.message, /导航区 0，推荐文本项 0，推荐流 0/)
+      assert.match(error.message, /登录提示 无，验证提示 无/)
+      assert.doesNotMatch(error.message, /安全诊断正文/)
+      return true
+    })
 
     await browser.open('fixture-profile', true, { mode: 'custom', path: executable })
     assert.equal(launches, 2)
