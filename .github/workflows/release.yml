@@ -25,6 +25,8 @@ jobs:
           make_latest: false
           generate_release_notes: false
           body: |
+            将 Koffi 改为插件内置的 vendor 依赖，发布包自带 Windows 原生模块，不再要求 DSH 安装时执行 Koffi 构建脚本，修复 alpha.39 安装被安全策略阻止的问题。
+
             更换 Windows 后台浏览器实现。后台使用有界面浏览器内核并通过 Koffi 隐藏窗口，避免无头 Chromium 在抖音首页停留在 JSVM 空壳页。
 
             Windows 人工接管复用同一个浏览器和已有标签页，不再重启另一套浏览器。刷流页不再使用通用验证检测直接触发「需要验证」，异常仍只重建刷流标签页，不影响账号页和聊天页。
