@@ -148,6 +148,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
     logs.findLast((entry) => entry.category === 'feed')?.details?.failure,
     '推荐流尚未加载出作品',
   )
+  assert.equal(feedCloses, 1)
   now += 30000
   await engine.tick()
   await settle()
@@ -162,7 +163,7 @@ test('feed verification pauses only the feed and advertisements skip model proce
   assert.equal(unexpected?.details?.errorType, 'TypeError')
   assert.equal(unexpected?.details?.error, '读取失败 [链接]')
   await engine.stopFeed()
-  assert.equal(feedCloses, 1)
+  assert.equal(feedCloses, 2)
   await engine.dispose()
 })
 

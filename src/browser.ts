@@ -221,6 +221,12 @@ type FeedNavigationProbe = {
   httpStatus?: number
   pageErrors?: number
   failedRequests?: number
+  bodyChildren: number
+  bodyTextLength: number
+  appMounts: number
+  iframeCount: number
+  failedRequestsByType?: Record<string, number>
+  httpErrorsByType?: Record<string, number>
 }
 
 async function probeRecommendationNavigation(page: Page, click: boolean): Promise<FeedNavigationProbe> {
@@ -262,13 +268,21 @@ async function probeRecommendationNavigation(page: Page, click: boolean): Promis
       feedRoots,
       loginPrompt: exactButtonText('button, a, [role="button"]', '登录'),
       verificationPrompt: /验证码|安全验证|滑动验证/.test(document.body?.innerText || ''),
+      bodyChildren: document.body?.children.length ?? 0,
+      bodyTextLength: document.body?.innerText?.length ?? 0,
+      appMounts: [...document.querySelectorAll('#root, #app, #__next, main')].filter(visible).length,
+      iframeCount: document.querySelectorAll('iframe').length,
       clicked,
     }
   }, click)
 }
 
 function describeFeedNavigation(probe: FeedNavigationProbe) {
-  return `路径 ${probe.path}，文档 ${probe.readyState}，首页 HTTP ${probe.httpStatus ?? '未知'}，导航区 ${probe.navigationRoots}，推荐文本项 ${probe.recommendationLabels}，推荐流 ${probe.feedRoots}，登录提示 ${probe.loginPrompt ? '有' : '无'}，验证提示 ${probe.verificationPrompt ? '有' : '无'}，页面脚本错误 ${probe.pageErrors ?? 0}，页面/脚本请求失败 ${probe.failedRequests ?? 0}`
+  const counts = (values?: Record<string, number>) => {
+    const entries = Object.entries(values ?? {}).sort(([a], [b]) => a.localeCompare(b))
+    return entries.length ? entries.map(([key, count]) => `${key}=${count}`).join(',') : '0'
+  }
+  return `路径 ${probe.path}，文档 ${probe.readyState}，首页 HTTP ${probe.httpStatus ?? '未知'}，导航区 ${probe.navigationRoots}，推荐文本项 ${probe.recommendationLabels}，推荐流 ${probe.feedRoots}，登录提示 ${probe.loginPrompt ? '有' : '无'}，验证提示 ${probe.verificationPrompt ? '有' : '无'}，页面根元素 ${probe.bodyChildren}，可见文字长度 ${probe.bodyTextLength}，应用挂载点 ${probe.appMounts}，iframe ${probe.iframeCount}，页面脚本错误 ${probe.pageErrors ?? 0}，请求失败 ${counts(probe.failedRequestsByType)}，HTTP错误 ${counts(probe.httpErrorsByType)}`
 }
 
 // The send action has not been attempted. The caller can safely release any reservation.
@@ -645,7 +659,15 @@ export class DouyinBrowser implements Channel {
   private home?: Page
   private feed?: Page
   private feedReady = false
-  private feedDiagnostics = new WeakMap<Page, { pageErrors: number; failedRequests: number }>()
+  private feedDiagnostics = new WeakMap<
+    Page,
+    {
+      pageErrors: number
+      failedRequests: number
+      failedRequestsByType: Record<string, number>
+      httpErrorsByType: Record<string, number>
+    }
+  >()
   private chats = new Map<string, Chat>()
   private owner?: string
   private selfData = new WeakMap<Page, Promise<WebProfile | undefined>>()
@@ -655,13 +677,27 @@ export class DouyinBrowser implements Channel {
   private observeFeedPage(page: Page) {
     let diagnostics = this.feedDiagnostics.get(page)
     if (!diagnostics) {
-      diagnostics = { pageErrors: 0, failedRequests: 0 }
+      diagnostics = {
+        pageErrors: 0,
+        failedRequests: 0,
+        failedRequestsByType: {},
+        httpErrorsByType: {},
+      }
       this.feedDiagnostics.set(page, diagnostics)
       if (typeof page.on === 'function') {
         page.on('pageerror', () => diagnostics!.pageErrors++)
         page.on('requestfailed', (request) => {
-          if (request.resourceType() === 'document' || request.resourceType() === 'script')
+          const type = request.resourceType()
+          if (type === 'document' || type === 'script' || type === 'xhr' || type === 'fetch') {
             diagnostics!.failedRequests++
+            diagnostics!.failedRequestsByType[type] = (diagnostics!.failedRequestsByType[type] ?? 0) + 1
+          }
+        })
+        page.on('response', (response) => {
+          if (response.status() < 400) return
+          const type = response.request().resourceType()
+          if (type === 'document' || type === 'script' || type === 'xhr' || type === 'fetch')
+            diagnostics!.httpErrorsByType[type] = (diagnostics!.httpErrorsByType[type] ?? 0) + 1
         })
       }
     }
@@ -1272,6 +1308,8 @@ export class DouyinBrowser implements Channel {
         httpStatus: homeHttpStatus,
         pageErrors: diagnostics.pageErrors,
         failedRequests: diagnostics.failedRequests,
+        failedRequestsByType: diagnostics.failedRequestsByType,
+        httpErrorsByType: diagnostics.httpErrorsByType,
       })
     signal.throwIfAborted()
     const url = new URL(page.url())
@@ -1289,6 +1327,7 @@ export class DouyinBrowser implements Channel {
       if (await feed.isVisible().catch(() => false)) {
         this.feedReady = true
       } else {
+        if (await blocked(page)) throw new LoginRequired('verify')
         const recommendation = page.getByRole('link', { name: '推荐', exact: true }).filter({ visible: true })
         const waitForFeed = async () => {
           signal.throwIfAborted()

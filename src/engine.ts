@@ -900,6 +900,9 @@ export class Roam {
         this.state.feed.lastError = '推荐流页面暂时无法读取，已暂停刷流，30 秒后自动复查。聊天回复不受影响。'
         this.log(this.state.feed.lastError, 'feed', 'warn', { failure: error.message })
         await this.save()
+        // A stale page shell can remain unusable across the scheduled retry.
+        // Recreate only the dedicated feed tab and leave chat pages/session alive.
+        await this.browser.closeFeedTab?.().catch(() => {})
         return
       }
       if (error instanceof SummaryFailure) {

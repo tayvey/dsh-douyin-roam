@@ -21,6 +21,11 @@ class FixtureLocator {
   }
   elements() {
     if (!this.page.dom) return []
+    if (this.selector === 'text')
+      return [...this.page.dom.window.document.querySelectorAll('*')].filter((el) => {
+        const text = (el.innerText || el.textContent || '').trim()
+        return this.name instanceof RegExp ? this.name.test(text) : text.includes(this.name)
+      })
     if (this.selector === 'role:link')
       return [...this.page.dom.window.document.querySelectorAll('a')].filter(
         (el) => (el.innerText || el.textContent || '').trim() === this.name,
@@ -51,6 +56,9 @@ class FixtureLocator {
   }
   async getAttribute(name) {
     return this.elements()[0]?.getAttribute(name) ?? null
+  }
+  async evaluateAll(fn) {
+    return fn(this.elements())
   }
 }
 
@@ -110,6 +118,9 @@ class FixturePage {
       },
     })
   }
+  async title() {
+    return this.dom?.window.document.title ?? ''
+  }
   url() {
     return this.dom?.window.location.href ?? 'about:blank'
   }
@@ -126,6 +137,9 @@ class FixturePage {
   getByRole(role, { name }) {
     if (role !== 'link') throw new Error(`Unsupported role ${role}`)
     return new FixtureLocator(this, 'role:link', name)
+  }
+  getByText(text) {
+    return new FixtureLocator(this, 'text', text)
   }
   locator(selector) {
     return new FixtureLocator(this, selector)
