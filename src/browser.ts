@@ -84,6 +84,22 @@ async function setBrowserWindowsVisible(windows: bigint[], visible: boolean) {
   return true
 }
 
+async function browserWindowHandle(page: Page) {
+  const context = page.context()
+  if (typeof context.newCDPSession !== 'function' || page.isClosed()) return
+  const session = await context.newCDPSession(page).catch(() => undefined)
+  if (!session) return
+  try {
+    const result = await session.send('Browser.getWindowForTarget')
+    const id = Number((result as { windowId?: unknown }).windowId)
+    return Number.isSafeInteger(id) && id > 0 ? BigInt(id) : undefined
+  } catch {
+    return
+  } finally {
+    await session.detach().catch(() => {})
+  }
+}
+
 export type Identity = { kind: 'ready'; id: string; label: string } | { kind: 'unconfirmed' } | LoginStep
 export type FeedItem = {
   id: string
@@ -757,9 +773,21 @@ export class DouyinBrowser implements Channel {
   }
   private async setWindowVisible(visible: boolean) {
     if (process.platform !== 'win32') return
+    const page = this.feed && !this.feed.isClosed() ? this.feed : this.home
+    const refreshHandle = async () => {
+      if (!page || page.isClosed()) return false
+      const handle = await browserWindowHandle(page)
+      if (!handle) return false
+      this.nativeWindowHandles = [handle]
+      return true
+    }
+    if (!this.nativeWindowHandles.length) await refreshHandle()
     if (!(await setBrowserWindowsVisible(this.nativeWindowHandles, visible))) {
-      if (!visible) return
-      throw new Notice('无法显示专用浏览器窗口，请重新接管。')
+      if (!(await refreshHandle()) || !(await setBrowserWindowsVisible(this.nativeWindowHandles, visible))) {
+        throw new Notice(
+          visible ? '无法显示专用浏览器窗口，请重新接管。' : '无法隐藏专用浏览器窗口，后台运行已停止。',
+        )
+      }
     }
   }
   private observeFeedPage(page: Page) {
@@ -828,7 +856,7 @@ export class DouyinBrowser implements Channel {
       this.context = ctx
       this.manual = manual
       this.kind = kind
-      this.nativeWindowHandles = await findNewBrowserWindows(previousWindows)
+      const discoveredWindows = await findNewBrowserWindows(previousWindows)
       ctx.setDefaultTimeout(4500)
       ctx.setDefaultNavigationTimeout(20000)
       ctx.on('close', () => {
@@ -840,6 +868,8 @@ export class DouyinBrowser implements Channel {
       const page = ctx.pages()[0] ?? (await ctx.newPage())
       for (const extra of ctx.pages().slice(1)) await extra.close()
       this.home = page
+      const windowHandle = process.platform === 'win32' ? await browserWindowHandle(page) : undefined
+      this.nativeWindowHandles = windowHandle ? [windowHandle] : discoveredWindows
       this.probeAt = 0
       this.authAt = 0
       if (!manual) await this.setWindowVisible(false)
