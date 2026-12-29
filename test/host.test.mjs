@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -26,6 +27,16 @@ test('Git installs resolve plugin dependencies without a bundled node_modules', 
       assert.ok(bundled !== true && !(Array.isArray(bundled) && bundled.includes(name)))
     }
   }
+})
+
+test('the bundled Koffi loader includes both module formats and the Windows native binary', () => {
+  const root = new URL('../vendor/koffi/', import.meta.url)
+  for (const file of [
+    'src/koffi/src/static.js',
+    'src/koffi/src/static.cjs',
+    'build/koffi/win32_x64/koffi.node',
+  ])
+    assert.equal(existsSync(new URL(file, root)), true, file)
 })
 
 test('DSH supplies the shared runtime for Git and offline installs, including indirect dependencies', () => {
