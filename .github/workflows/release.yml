@@ -12,6 +12,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - name: 检出发布标签
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: 检查客户端版本号
+        run: node scripts/check-release-version.mjs
       - name: 创建 GitHub 预发布
         uses: softprops/action-gh-release@v2
         with:
@@ -19,11 +25,11 @@ jobs:
           make_latest: false
           generate_release_notes: false
           body: |
-            修复无头模式刷流时首页已打开、但推荐入口未加载导致持续超时的问题。插件先检查推荐视频列表，导航入口超时后重新加载首页，再继续检查入口或已加载的视频列表。
+            修复 alpha.34 发布包的编译客户端仍标记 alpha.33，导致重启后版本号依然显示 33 的问题。新增发布前校验，确保 package.json 和编译客户端运行版本号一致。
 
-            保持无头后台运行，移除 Koffi 原生模块依赖。人工接管仍会暂停自动操作，并以同一登录目录重新启动有界面浏览器。
+            保留无头刷流时推荐入口超时后自动重新加载首页的恢复修复。人工接管仍会暂停自动操作，并以同一登录目录重新启动有界面浏览器。
 
-            构建、推荐流路由回归和离线 Chromium 集成测试已通过。完整单元测试仍有一项 DSH 存储测试失败，在 alpha.31 基线上也可复现。
+            构建、版本号检查和推荐流路由回归已通过。完整单元测试仍有一项 DSH 存储测试失败，在 alpha.31 基线上也可复现。
 
             本版本安装地址
             github:tayvey/dsh-douyin-roam#${{ github.sha }}
